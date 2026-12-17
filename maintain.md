@@ -642,6 +642,12 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-17 antigravity（阶段一 P0 可靠性整改 + ESP32-S31 1000 轮非破坏性真机回归）
+
+- **消灭误报成功路径（P0-07 / P0-08 / P0-09 / P0-05 上位机防线）**：`mdl/tools/mdl_proto.py` 强制校验响应帧 CRC32；`mdl/tools/harness/transport.py` 与 `core.py` 强制校验具名卸载回复与前后回读（目标消失、CRC32 一致、持久化清单与邻居完好），拒绝在旧 ARM 固件上静默降级为全量卸载，并修复长会话 500 行日志环形截断导致 `console_command()` 返回空串的 Bug；`mdl/tools/watch.py` 传播全部失败至非 0 退出码；`mdl/tools/mcp_server/device.py` 与 `server.py` 同步补齐 CRC 校验与错误传播。新增 `mdl/tools/harness/test_p0_reliability.py`（15 项失败模式用例），全套 Harness 单测 **33/33 OK**。
+- **ESP32-S31 真机非破坏性 100 轮 + 1000 轮验证**（`COM7`，`esp32s31-springboard-v2` `fd12acd7f`，全程未写 Flash/未复位/未触碰 3 个用户持久化 App）：复测 `unload("audit_absent")` 正确返回 `ok=False, code=device_refused`；完成 **1000/1000 轮** K01 RAM 加载/具名卸载 + 5/5 `-42` 初始化失败回滚状态连续性验证，IRAM/DMA/PSRAM/Flash 空闲与最大连续块差值全部 **`0 B`**；同步如实记录 554,755 次 1 kHz 心跳中出现 3 次 `1104~1142 µs` 抖动。全部原始证据归档于 `docs/evidence/` 并在 `docs/mdl_audit.md` §4 登记 SHA256。
+- **文档诚实化（P0-01 / P1-04）**：更新 `docs/mdl_framework_design.md`，撤下未实装的 RV32 硬件沙箱声明，标注当前为「可信原生插件」。
+
 ### 2026-12-17 antigravity（ESP32-S31 RV32 移植、版本化字典、Harness SDK、动态 LVGL UI 与物理字节双 Bank 持久化）
 
 - **跨架构 RV32 加载器与打包器**：新增 `mdl/arch/rv32/`（`R_RISCV_RELATIVE` 重定位 + `esp_cache_msync` + `fence.i`），扩展 `mdl/tools/packer.py` 同时支持 ARMv7-M 与 RV32 及 `.mdl_dict_meta` 紧凑元数据段。

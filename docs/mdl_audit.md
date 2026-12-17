@@ -1,0 +1,117 @@
+# MDL 框架符合性审计与 ESP32-S31 真机回归
+
+2026-12-17 · 基线 `c72e4cf6ba021dc37adadc74e2e01347f0741db6` · 审计及测试，未修改产品实现
+
+**结论**　ESP32-S31 的 SRAM 原生加载、指定模块卸载、初始化返回错误后的旧实例恢复，在本次 K01 测试中成立。硬件沙箱、任意故障恢复和跨架构原子替换不能按现有文档验收。设备拒绝操作时 SDK 可能返回成功，这次已在真机复现。本文评估声明与证据，不推断开发者动机。
+
+依据为 [协作约定](../mdl/AGENTS.md)、[维护手册](../maintain.md)、[v2.1 设计](mdl_framework_design.md)、[Harness 契约](../mdl/tools/harness/README.md) 和 [测试模块说明](../mdl/tests/modules/README.md)。历史记录与本次结果分开列出。源文件行号以基线为准。
+
+## 1. ESP32-S31 实测
+
+COM7，921600 bps，ABI 10，arch 2，board 2，固件 `esp32s31-springboard-v2`。板端只报告 ELF 哈希前缀 `fd12acd7f`，与本地 ELF SHA256 `FD12ACD7F3C1E5D4A37ADE826F3DEB99780CC1B95384F8910D2AC7E366C4AEFE` 一致。未重新刷写或核验板端完整镜像。交叉编译器 riscv32-esp-elf-gcc 15.2.0。
+
+| 检查 | 结果 | 判据与边界 |
+|---|---|---|
+| 临时模块 100 轮加载与具名卸载 | 通过 | 每轮校验回复 CRC，读回 RUNNING 与镜像 CRC，卸载后回读确认消失。原有三个模块的名称、状态、代码地址、CRC 均保持不变 |
+| 同名初始化失败 | 通过 1 次 | K01 正常运行后加载 k01_fail_init，回复 ERROR 与 -42。旧实例地址和 CRC 相同，计数 runs 从 1 到 2，两次各 100 批 fail=0。未测试异常指令、死循环、写盘失败 |
+| 2334 B 镜像 LOAD | p50 60.386 ms，p95 77.025 ms | PC 发帧至收到完整回复，100 次成功请求，p95 取第 95 个有序样本。排除编译、打包、独立回读和失败请求。历史 39.46 ms 本次未复现，测量口径与负载可能不同 |
+| K01 计算 | 两次 p50 为 187440、187441 cycles | 没有同次静态基线，无法确认 100.02% 性能比 |
+| 内存 | 101 个空闲检查点均一致 | 基线加每轮卸载，IRAM 空闲 199480 B、最大块 155648 B，DMA 199503 / 155648 B，PSRAM 15800992 / 15728640 B。仅限所报指标，不能替代 1000 轮或失败路径泄漏检查 |
+| 连续性 | 观察期无复位迹象 | uptime 3839207 → 3878062 ms，心跳 3838995 → 3877850，累计 over_1100us 始终为 0，累计最大间隔末值 1079 µs。心跳不证明各业务持续可用 |
+| 数据保护 | 通过 | app_handwrite、app_rgb_lab、smart_pad 保留，Bank 0、seq 3、持久化清单未变，Flash 可用 115048 B。未写 Flash、复位、切换界面或执行全量卸载 |
+| 卸载不存在的 audit_absent | **SDK 判定失败** | 板端明确返回 error，SDK 返回 ok=true、unloaded=audit_absent。操作后原有模块仍在 |
+
+### 原始证据与复跑
+
+- [测试脚本](esp32s31_audit.py) 独立检查 MDLC 响应 CRC 与状态。脚本末尾报告内存与心跳差值，需单独核对这些指标。仅用于已识别的 S31 固件，串口需独占。
+- [100 轮原始 JSONL](esp32s31_audit.jsonl) 含编译器、模块 SHA256、原始帧、命令输出和 202 次状态采样。文件 SHA256 为 `DDA379C8329F5539846BE98B4AFF4E76A7F30A42792ABF1A7CB6D247A7785152`。
+- [真实 SDK 误报及前后状态](esp32s31_unload.json) 是独立用例。先确认设备型号和名称不存在，再对 SerialDeviceTransport 创建的 MdlHarness 调用 `unload("audit_absent")`。修复后应返回 ok=false，禁止在旧 ARM 固件上执行该具名卸载用例。
+
+从仓库根目录复跑。输出采用新文件名，避免覆盖原证据。
+
+```powershell
+$gcc = 'C:/esp-tools/tools/riscv32-esp-elf/esp-15.2.0_20251204/riscv32-esp-elf/bin/riscv32-esp-elf-gcc.exe'
+python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyMMdd-HHmmss).jsonl" 100
+```
+
+## 2. 设计与实现差异
+
+以下为源码审查，除明确标注的实测项外，均未在硬件上触发。P0 优先处理宿主可靠性、权限、误操作以及自动化误判，P1 处理契约和回归，P2 处理基准与文档。
+
+| 编号 | 发现与后果 | 源码证据及建议 |
+|---|---|---|
+| P0-01 | S31 的 PMP 配置为空，非特权入口为占位循环，业务直接在宿主上下文调用。只能按可信插件评估 | [RV32 架构层 40–67](../mdl/arch/rv32/arch_rv32.c#L40)、[S31 runtime 631](../mdl/tests/hil/esp32s31_mdl/main/mdl_runtime_esp.c#L631)。独立验证权限和异常恢复前撤下硬件沙箱声明 |
+| P0-02 | S31 记录喂狗时间，未见逐模块超时终止。初始化、命令在运行时锁内同步调用，卡住可能阻塞管理请求 | [runtime 217、683、786](../mdl/tests/hil/esp32s31_mdl/main/mdl_runtime_esp.c#L683)。分别验收正常返回、返回负值、超时和异常 |
+| P0-03 | ARM 全局 region 3 允许非特权读写普通外设，普通 Flash 也向任务开放。API 白名单不能落实全部硬件限制 | [FreeRTOS port 699–745](../mdl/third_party/freertos_mpu_port/port.c#L699)、[反向测试假设](../mdl/tests/modules/fault_read_peripheral/module.c#L2)。在板上读回有效 MPU 区域并按任务权限验收 |
+| P0-04 | ARM 镜像加载前没有完整校验 text、data、GOT、重定位表和各入口范围，长度计算缺少统一防溢出处理 | [loader 138–218、265–303](../mdl/core/loader.c#L138)。在特权代码形成来源指针前完成结构验证，并覆盖拒绝路径 |
+| P0-05 | ARM console 忽略 unload 后面的名字，实际释放所有槽。Harness 仍可能声称只卸载一个 | [console 1093](../mdl/transport/console.c#L1093)、[supervisor 194](../mdl/core/supervisor.c#L194)。旧固件应拒绝具名请求，禁止降级为全卸载 |
+| P0-06 | ARM 先删任务后解绑中断，ISR 保存的任务句柄可能失效 | [supervisor 113–150](../mdl/core/supervisor.c#L113)、[事件层 158、324](../mdl/host/host_events.c#L158)。先停止路由、同步在途通知，再删任务并释放资源 |
+| P0-07 | Harness 具名卸载忽略设备错误，真机已复现。push 回读缺失仍可返回成功，上一轮模拟已复现 | [transport 1312](../mdl/tools/harness/transport.py#L1312)、[core 936–973](../mdl/tools/harness/core.py#L936)。分开报告设备拒绝、结果未知和验证通过，禁止盲重试 |
+| P0-08 | watch.py 的 --once 编译失败退出码仍为 0，上一轮 ARM GCC 实测。预打包推送同样固定返回 0 | [watch 326–343](../mdl/tools/watch.py#L326)。传播每步错误到进程退出码 |
+| P0-09 | 通用响应解析器提取了 CRC 所在帧但未比对 CRC。本次 K01 脚本额外独立验证了响应 | [mdl_proto 49–68](../mdl/tools/mdl_proto.py#L49)。主工具链应拒绝损坏回复并区分执行状态未知 |
+| P1-01 | ARM 先拆旧再启动新，忽略初始化返回值。任务刚创建就标 RUNNING，外设初始化失败也可能继续报成功 | [supervisor 276、424–458](../mdl/core/supervisor.c#L424)、[module_task 210、410](../mdl/core/module_task.c#L210)。区分已接收、初始化完成和可服务，按架构说明回滚范围 |
+| P1-02 | ARM 创建任务失败只置 EMPTY，已获得的 arena 块可能泄漏。开机恢复路径也要检查 | [supervisor 86、439](../mdl/core/supervisor.c#L439)、[arena 72](../mdl/core/arena.c#L72)。统一失败清理并测量每类失败的资源差值 |
+| P1-03 | S31 的 unload --forget 先卸 RAM 再删 Flash，写盘失败可能留下持久化副本 | [app_main 266–274](../mdl/tests/hil/esp32s31_mdl/main/app_main.c#L266)。区分双 Bank 提交原子性和卸载操作整体原子性 |
+| P1-04 | S31 运行时最多 32 个槽。八个 App 驻留也不能证明八个独立执行环境 | [runtime.h 9](../mdl/tests/hil/esp32s31_mdl/main/mdl_runtime_esp.h#L9)、[runtime 506](../mdl/tests/hil/esp32s31_mdl/main/mdl_runtime_esp.c#L506)。分别报告 Flash 字节上限、运行槽位和并发模型 |
+| P1-05 | 2.0 要求 ADC 与 SPI 同时工作、抢引脚构建期拒绝。验收记录改用驻留、UART 回环和构建期或加载期拒绝 | [原标准](../maintain.md#L628)、[验收日志](../maintain.md#L861)、[packer 163](../mdl/tools/packer.py#L163)。动态占用需设备快照，最终由固件仲裁。补原场景 |
+| P1-06 | QEMU 入口沿用旧布局，缺失 buddy 初始化。只看 EMPTY 判 PASS，不能确认目标故障。上一轮本机分配器测得初始化前后 fit 从 0 变 1 | [QEMU 66–113](../mdl/tests/qemu/cmsdk_m4/main.c#L66)、[初始化](../mdl/core/sandbox.c#L55)。按故障种类断言、验证邻居功能和复位计数。尚未完整复跑 |
+| P1-07 | AT32 json 未完整提供架构、持久化清单和字典字段。SDK 用 profile 和空列表填补，串口 push 还丢弃独立传入的元数据与 extra_mem | [console 747](../mdl/transport/console.c#L747)、[transport 1261、1291](../mdl/tools/harness/transport.py#L1261)。区分未提供、推断值和设备回报 |
+| P2-01 | 308 次采样最大值不能证明最坏实时上界。ISR 内盖戳遗漏外部边沿到 ISR 的时间 | [历史数据](../maintain.md#L1692)、[盖戳位置](../mdl/host/host_events.c#L153)。补负载分布和外部测量 |
+| P2-02 | 0.48 秒依赖 --no-mock，历史 K01 对照静态代码。没有同条件 LuaTOS 或 MicroPython 数据 | [W1 记录](../maintain.md#L780)、[v2.1 指标](mdl_framework_design.md#L92)。按保存到业务生效、加载、执行分别计时 |
+| P2-03 | MCP verification_status 直接解析 Markdown，看板状态没有绑定独立测试证据 | [server 290–375](../mdl/tools/mcp_server/server.py#L290)。分开记录人工声明、构建、模拟、硬件结果与原始日志 |
+
+上一轮 Harness 18/18 单测通过，其中串口测试使用 [FakeSerialPort](../mdl/tools/harness/test_harness.py#L584)。这些结果与本次实际串口误报可以同时成立。本次没有改动产品代码，也没有复测 AT32、QEMU、破坏性断电、故障隔离或完整 1000 轮。
+
+## 3. 可直接复制的 Goal
+
+```text
+在 C:\self_staff\embedded_sandbx 工作。先读 mdl/AGENTS.md、maintain.md、docs/mdl_framework_design.md 和 docs/mdl_audit.md。第一阶段只在 ESP32-S31 上完成可靠的部署与验收闭环，保留现有持久化应用。以本报告的原始日志为基线，独立核对当前 Git 提交和板端固件。
+
+1. 先建立失败用例，覆盖设备返回 error、空回复、响应 CRC 不符、回读超时、目标缺失、同名旧 CRC、初始化失败、邻居意外消失、编译失败退出码。每项先复现再修，禁止把未知状态报告为成功。禁止自动重试有副作用的命令。
+2. 修正 Harness SDK、CLI、MCP 和 watch 的判定与错误传播。具名卸载必须确认目标消失且邻居保持。设备能力不明时拒绝危险降级。对常驻模块核对名称、状态、镜像 CRC，对一次性模块使用完成凭据。
+3. 优先复跑 S31 真机。先读 json 核对架构、ABI、固件、槽位、持久化清单、内存和心跳。只在空槽用 K01 RAM 模块，验证正常计算、-42 同名回滚、旧实例状态连续、具名卸载、无效卸载。先跑 100 轮，再完成 1000 轮。每轮检查空闲量、最大连续块、邻居、uptime 和心跳，保留原始响应与断言。严禁全量卸载、覆盖用户模块、改写 Flash 或主动复位。
+4. 将 RV32 当前权限模型标为可信插件。单独设计并验收 PMP、独立执行上下文、异常与超时恢复。在有用户应用的板上不要运行可能导致宿主锁死或复位的故障模块。需要固件替换或破坏性测试时记录待验项，独立完成其他工作。
+5. 每阶段单独提交。报告写明 commit、设备与固件标识、编译器、模块 SHA256、测试脚本、原始日志、p50/p95、失败数、内存差值、未覆盖场景。严格区分编译、模拟、真机通过和未验证。不得修改验收条件来消除失败。完成 S31 后再按审计表处理 AT32 与 QEMU。
+```
+
+---
+
+## 4. 阶段一整改与真机验证记录（2026-12-17）
+
+- **整改前基线**：`c72e4cf6ba021dc37adadc74e2e01347f0741db6`（含本文件原基线审计）
+- **被测板与固件**：ESP32-S31-Korvo-1 V1.0 + SUB3 V1.3，`COM7 @ 921600 bps`，`arch=2, board=2, abi=10`，固件 `esp32s31-springboard-v2`，板端 ELF 哈希前缀 `fd12acd7f`（**未重刷固件、未写 Flash、未全量卸载、未复位**，板上 3 个持久化用户应用完整保留）
+- **交叉编译器**：`riscv32-esp-elf-gcc.exe (crosstool-NG esp-15.2.0_20251204) 15.2.0`
+- **动态测试模块 SHA256**：
+  - `k01_bench.mdl`（2334 B，CRC `0xD2B1EAB8`）：`bf0e235bf1d518b47e254c54a701d87386c73bce8b422de03fe6c3596b49a491`
+  - `k01_fail_init.mdl`（364 B，CRC `0x2EB0D898`）：`60395c068f491a08b766ea52cd44d39164fe9e44b41091db36875598cc62bb07`
+
+### 4.1 P0 问题整改与验证分级矩阵
+
+| 编号 | 整改内容 | 模拟/单测状态 | 真机状态（ESP32-S31） | 证据与未覆盖边界 |
+|---|---|---|---|---|
+| **P0-07** | `SerialDeviceTransport.unload()` 拒绝空回复与 `error:`；`MdlHarness.push()`/`unload()` 强制回读校验目标状态、CRC32、持久化清单、邻居完整性；支持 `one_shot` 完成凭据；顺带修复长会话 500 行日志环形截断导致 `console_command()` 返回空串的真机 Bug | **模拟通过**（`test_p0_reliability.py` test_03/04/06/07/08/09/12/13/15） | **真机通过**（`unload("audit_absent")` 返回 `ok=False, code=device_refused`；1000 轮 SDK `push`/`unload` 全量回读通过） | [s31_unload_retest_stage1.json](evidence/s31_unload_retest_stage1.json)（SHA256 `44DD46D5...`）；`one_shot` 仅模拟通过，真机未测 |
+| **P0-08** | `watch.py` `push_module()`/`do_one_cycle()` 返回布尔值，预打包推送与 `--once` 编译/打包/推送失败均返回非 0 退出码，打开串口前预设 `DTR=False, RTS=False` | **模拟通过**（`test_p0_reliability.py` test_10/11） | **未验证**（`watch.py` 面向 ARM GCC / COM5，未在 AT32 真机实跑） | 暂缓 AT32，已通过子进程退出码单测 |
+| **P0-09** | `mdl_proto.parse_frame()` 强制比对 4 字节 CRC32，失配抛出 `FrameCrcError`；`SerialDeviceTransport` 与 `mcp_server/device.py` 均捕获并回报 `corrupt_response` / 执行结果未知，禁止盲重试；`mcp_server/server.py` 补齐 `remove_feature`/`deploy_feature` 非空错误串 | **模拟通过**（`test_p0_reliability.py` test_01/02/14） | **真机通过（正常路径）**（1000 轮全部经主工具链 `mdl_proto.parse_frame()` 实时校验 CRC32）；**真机坏帧注入未验证** | 异常损坏响应帧仅在模拟串口注入通过 |
+| **P0-05（上位机防线）** | `SerialDeviceTransport.unload(name)` 在设备未明确声明支持具名卸载时（如旧 ARM 固件）直接拒绝，禁止下发 `unload <name>` 降级为全量卸载 | **模拟通过**（`test_p0_reliability.py` test_05） | **未验证（AT32 固件侧暂缓）** | AT32 `console.c` 固件侧整改留待 S31 阶段二完成后统一处理 |
+| **P0-01 / P1-04（文档诚实化）** | [mdl_framework_design.md](mdl_framework_design.md) 撤下 RV32 硬件沙箱声明，明确标注当前为「可信原生插件」，分别标明 128 KiB Flash 字节上限、32 槽注册表与共享宿主上下文模型 | 文档已更新 | **PMP/独立任务/故障恢复/看门狗：未实现、未验证** | 需修改并重刷 S31 宿主固件，待用户授权后进入阶段二 |
+| **P0-02 / P0-03 / P0-04 / P0-06** | 阶段一未改动 S31/AT32 固件二进制 | — | **未验证** | P0-02 属 S31 阶段二；P0-03/04/06 属暂缓的 AT32 阶段 |
+
+### 4.2 ESP32-S31 真机非破坏性 100 轮 + 1000 轮实测摘要
+
+测试脚本：[esp32s31_stage1_verify.py](esp32s31_stage1_verify.py)（全程走修复后的真实 `MdlHarness` + `SerialDeviceTransport` + `mdl_proto` CRC 校验，含每轮内存/最大块/邻居/Flash/uptime/心跳检查与 5 次 `-42` 初始化失败回滚状态连续性验证）。
+
+| 运行 | 原始证据文件 & SHA256 | 轮次 / 失败 | 延迟（含 Windows `sleep` 粒度） | K01 计算 p50 (cycles) | 内存差值（free / largest） | 1 kHz 心跳（诚实记录越界） | 数据保护 |
+|---|---|---|---|---|---|---|---|
+| 100 轮首跑（触发心跳断言停机） | [s31_stage1_100r.jsonl](evidence/s31_stage1_100r.jsonl)<br>`A633E36041A337E038140D39A5D2913774B541F5265D7F65F0A49608E5E75E75` | 中止于第 ~80 轮（`hb_over_1100us: 0->1`） | — | `187413..187441` | 0 B | **发现 1 次 `max_us=1101 µs`**（超出 1100 µs 阈值 1 µs，保留现场不掩盖） | 3 个用户 App 与 Bank 0 seq 3 完好 |
+| 100 轮完整通过 | [s31_stage1_100r_clean.jsonl](evidence/s31_stage1_100r_clean.jsonl)<br>`2A999DC783EE5F7803C863C8EB1D7101A24FF39BDFBB89F09DB97DF8659ECF2F` | **100/100 通过**（5/5 回滚通过） | transfer p50 `63.0 ms` / p95 `125.0 ms`；push total p50 `250.0 ms` / p95 `313.0 ms` | `187397..187444`（10 次） | IRAM/DMA/PSRAM/Flash 全部 **`0 B / 0 B`** | `over_1100us` 增量 `0`（57,104 ticks 内 0 越界） | 3 个用户 App 与 Bank 0 seq 3 完好 |
+| **1000 轮完整通过** | [s31_stage1_1000r.jsonl](evidence/s31_stage1_1000r.jsonl)<br>`F2E4B266D9D07F00A4DF1423ACB910440BB574D20975DACBDBCC338512A63B9E` | **1000/1000 通过**（5/5 回滚通过，5/5 无效卸载拒绝，耗时 9m19s） | transfer p50 `63.0 ms` / p95 `110.0 ms` / max `156.0 ms`；push total p50 `250.0 ms` / p95 `313.0 ms`；unload total p50 `235.0 ms` / p95 `282.0 ms` | `187418..187447`（10 次） | IRAM `199480 B / 155648 B`、DMA `199503 / 155648 B`、PSRAM `15800992 / 15728640 B`、Flash `115048 B`，全部 **`0 B / 0 B` 差值** | uptime `5185882 -> 5740637 ms`（554,755 ticks），**记录到 3 次 `>1100 µs` 抖动**（第 322 轮 `1104 µs`、第 517 轮 `1142 µs`、第 835 轮 `<=1142 µs`，发生率 0.00054%，作为阶段二实时性待查项如实保留） | `app_handwrite`、`app_rgb_lab`、`smart_pad` 与 Bank 0 seq 3 **零改动** |
+
+### 4.3 阶段一未覆盖场景与下一阶段授权门禁
+
+- **未覆盖场景**：
+  1. `P0-01`（RV32 PMP + U-Mode 权限隔离、非法访存/非法指令异常捕获与故障恢复）；
+  2. `P0-02`（模块独立 FreeRTOS 任务执行、死循环逐模块看门狗强杀、运行时锁外执行）；
+  3. 1000 轮期间 3 次 `1104~1142 µs` 心跳抖动根因定位（疑似 `esp_cache_msync` 缓存同步窗口）；
+  4. `P2-02` LuaTOS / MicroPython 同条件对照基准（需明确在 S31 或对照平台上刷写对照镜像的授权）；
+  5. AT32F435（`P0-03/04/05/06`）与 QEMU（`P1-06`）整改（按当前优先级暂缓）。
+- **需用户明确授权的操作**：阶段二（`P0-01` + `P0-02`）的真机验证需要**重新烧录 ESP32-S31 `factory` app 分区（不擦 `mdl_store`）并在板上运行故障注入模块（非法写宿主内存、死循环）**，未经授权不会对板端执行刷写或故障测试。

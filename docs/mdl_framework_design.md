@@ -1,6 +1,10 @@
 # MDL 跨架构动态固件加载框架功能设计（v2.1）
 
 > 本文档固化当前已完成真机验证的 MDL 框架能力边界、跨架构（ARMv7-M + RISC-V RV32）设计、版本化字典自描述协议、Agent-Ready 上位机 Harness SDK、物理字节容量双 Bank Flash 持久化机制，以及下一阶段“极简微内核宿主瘦身 + 通用外设/两段式中断”演进路线。
+>
+> **当前权限与验证边界声明（依 `docs/mdl_audit.md` 审计基线严格标注）**：
+> - **ESP32-S31（RV32）当前执行模型为「可信原生插件（Trusted Native Plugin）」**：`mdl/arch/rv32/arch_rv32.c` 的 PMP 隔离与非特权入口尚未在硬件上实装，模块在宿主上下文同步调用，尚不具备任意异常/死循环故障隔离与逐模块硬件看门狗强杀能力。硬件沙箱验收须在独立阶段二完成真机反向故障测试后方可成立。
+> - **容量口径**：Flash 持久化受限于 `128 KiB/Bank` 物理字节上限；运行时注册表当前有 `32` 个槽位上限；并发模型当前为共享宿主任务/LVGL 线程，并非 32 个独立隔离执行环境。
 
 ---
 
@@ -56,7 +60,7 @@ flowchart TB
 
 - **统一线格式**：[mdl_format.h](file:///C:/self_staff/embedded_sandbx/mdl/core/mdl_format.h) 96 字节 `mdl_header_t` + `[.text][.data][.got][relocs][resources][.mdl_dict_meta]`，带全负载 CRC32 与 `abi_ver` / `arch` 强校验。
 - **ARMv7-M（`arch=1`）**：`-fPIC -msingle-pic-base -mpic-register=r9`，`R_ARM_RELATIVE (23)` 重定位，MPU 区域隔离 + SVC 提权门。
-- **RISC-V RV32（`arch=2`）**：[mdl/arch/rv32/](file:///C:/self_staff/embedded_sandbx/mdl/arch/rv32/reloc_rv32.c)，`-march=rv32imafcb_zicsr_zifencei -fPIC -mno-relax`，`R_RISCV_RELATIVE (3)` 重定位，加载后执行 `esp_cache_msync()` D-Cache 写回 / I-Cache 失效 + `fence.i` 指令同步。
+- **RISC-V RV32（`arch=2`）**：[mdl/arch/rv32/](file:///C:/self_staff/embedded_sandbx/mdl/arch/rv32/reloc_rv32.c)，`-march=rv32imafcb_zicsr_zifencei -fPIC -mno-relax`，`R_RISCV_RELATIVE (3)` 重定位，加载后执行 `esp_cache_msync()` D-Cache 写回 / I-Cache 失效 + `fence.i` 指令同步。**（当前为可信原生插件模式；PMP 硬件隔离、独立任务执行、异常恢复与逐模块看门狗待阶段二实现并真机验收。）**
 - **统一打包器**：[packer.py](file:///C:/self_staff/embedded_sandbx/mdl/tools/packer.py) 同时支持 ARMv7-M 与 RV32 ELF32 `.so`，自动提取资源声明与 `.mdl_dict_meta` 并做构建期白名单检查。
 
 ### 3.2 版本化字典自描述（零缓存跨主机）

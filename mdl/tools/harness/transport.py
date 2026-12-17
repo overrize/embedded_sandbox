@@ -1033,6 +1033,7 @@ class SerialDeviceTransport(DeviceTransport):
         self._buf = bytearray()
         self._log: list[str] = []
         self._log_max = log_lines
+        self._last_inspect_raw: dict[str, Any] | None = None
 
     def _open(self) -> None:
         if self._ser is not None:
@@ -1077,13 +1078,15 @@ class SerialDeviceTransport(DeviceTransport):
                 finally:
                     self._ser = None
 
-    def _keep_text(self, raw: bytes) -> None:
+    def _keep_text(self, raw: bytes, capture: list[str] | None = None) -> None:
         if not raw:
             return
         text = raw.decode("utf-8", errors="replace")
         for line in text.replace("\r", "").split("\n"):
             if line.strip():
                 self._log.append(line)
+                if capture is not None:
+                    capture.append(line)
         if len(self._log) > self._log_max:
             del self._log[: -self._log_max]
 
@@ -1093,6 +1096,7 @@ class SerialDeviceTransport(DeviceTransport):
         *,
         stop_on_frame: bool = False,
         stop_on_prompt: bool = False,
+        capture: list[str] | None = None,
     ) -> list[tuple[int, bytes]]:
         frames: list[tuple[int, bytes]] = []
         deadline = time.monotonic() + seconds
@@ -1116,11 +1120,28 @@ class SerialDeviceTransport(DeviceTransport):
                 ) from exc
 
             while True:
-                got = mdl_proto.parse_frame(self._buf)
+                try:
+                    got = mdl_proto.parse_frame(self._buf)
+                except mdl_proto.FrameCrcError as exc:
+                    self._keep_text(exc.leading_text, capture=capture)
+                    del self._buf[: exc.consumed_upto]
+                    raise TransportError(
+                        f"Corrupted MDLC response CRC32 from {self.port}: "
+                        f"expected 0x{exc.expected:08X}, got 0x{exc.actual:08X}. "
+                        f"Device execution outcome is UNKNOWN.",
+                        code="corrupt_response",
+                        exit_code=EXIT_DEVICE_ERROR,
+                        next_action="Do NOT blindly retry. Run inspect() first to verify device state.",
+                        details={
+                            "expected_crc32": f"0x{exc.expected:08X}",
+                            "actual_crc32": f"0x{exc.actual:08X}",
+                            "outcome_unknown": True,
+                        },
+                    ) from exc
                 if got is None:
                     break
                 resp, payload, upto, leading_text = got
-                self._keep_text(leading_text)
+                self._keep_text(leading_text, capture=capture)
                 del self._buf[:upto]
                 frames.append((resp, payload))
             if frames and stop_on_frame:
@@ -1134,7 +1155,7 @@ class SerialDeviceTransport(DeviceTransport):
                 keep = k
                 break
         if len(self._buf) > keep and mdl_proto.MAGIC not in self._buf:
-            self._keep_text(bytes(self._buf[: len(self._buf) - keep]))
+            self._keep_text(bytes(self._buf[: len(self._buf) - keep]), capture=capture)
             del self._buf[: len(self._buf) - keep]
         return frames
 
@@ -1170,12 +1191,12 @@ class SerialDeviceTransport(DeviceTransport):
             if hasattr(self._ser, "reset_input_buffer"):
                 self._ser.reset_input_buffer()
             self._buf.clear()
-            before = len(self._log)
+            captured: list[str] = []
             self._ser.write(line.encode("ascii") + b"\r\n")
             if hasattr(self._ser, "flush"):
                 self._ser.flush()
-            self._pump(settle, stop_on_frame=False, stop_on_prompt=True)
-            return "\n".join(self._log[before:])
+            self._pump(settle, stop_on_frame=False, stop_on_prompt=True, capture=captured)
+            return "\n".join(captured)
 
     @staticmethod
     def _extract_json_line(text: str) -> dict[str, Any] | None:
@@ -1203,7 +1224,8 @@ class SerialDeviceTransport(DeviceTransport):
 
         # Auto-detect target profile from live device arch/board IDs for zero-cache cross-host portability
         reported_arch = doc.get("arch")
-        if reported_arch is not None:
+        arch_reported = reported_arch is not None
+        if arch_reported:
             try:
                 detected = get_target(int(reported_arch))
                 if detected.arch_id != self.profile.arch_id:
@@ -1256,10 +1278,17 @@ class SerialDeviceTransport(DeviceTransport):
                 )
             slots_out.append(entry)
 
-        return {
+        has_persisted_list = "persisted_modules" in doc and isinstance(doc.get("persisted_modules"), list)
+        named_unload_supported = bool(
+            doc.get("named_unload")
+            or (arch_reported and int(reported_arch) == MDL_ARCH_RV32)
+        )
+        snap = {
             "transport": f"serial://{self.port}@{self.baud}",
             "arch_id": int(doc.get("arch", self.profile.arch_id)),
+            "arch_reported": arch_reported,
             "board_id": int(doc.get("board", self.profile.board_id)),
+            "board_reported": "board" in doc,
             "target_name": self.profile.name,
             "chip": self.profile.chip,
             "board": self.profile.board,
@@ -1270,14 +1299,18 @@ class SerialDeviceTransport(DeviceTransport):
             "memory_regions": mem_regions,
             "slots": slots_out,
             "persisted_count": int(doc.get("stored", 0)),
-            "persisted_modules": doc.get("persisted_modules", []),
+            "persisted_modules": doc.get("persisted_modules", []) if has_persisted_list else None,
+            "persisted_modules_reported": has_persisted_list,
             "persist_bank": doc.get("persist_bank"),
+            "named_unload_supported": named_unload_supported,
             "app_elf_sha256": doc.get("app_elf_sha256"),
             "ws2812": doc.get("ws2812"),
             "heartbeat_1khz": doc.get("heartbeat_1khz"),
             "ui": doc.get("ui"),
             "fault": doc.get("fault"),
         }
+        self._last_inspect_raw = snap
+        return snap
 
     def push(
         self,
@@ -1311,25 +1344,83 @@ class SerialDeviceTransport(DeviceTransport):
 
     def unload(self, name: str | None = None, *, forget_persist: bool = False) -> dict[str, Any]:
         if name:
-            # Multi-slot console path; supports per-module Flash removal via `--forget`
+            # P0-05 guard: NEVER send `unload <name>` to legacy firmware that ignores
+            # the name argument and silently unloads ALL slots!
+            cap_snap = self._last_inspect_raw
+            if cap_snap is None:
+                cap_snap = self.inspect()
+            if not cap_snap.get("named_unload_supported", False):
+                raise TransportError(
+                    f"Device firmware '{cap_snap.get('firmware_build', 'unknown')}' "
+                    f"(arch={cap_snap.get('arch_id')}, arch_reported={cap_snap.get('arch_reported')}) "
+                    f"does not advertise safe per-module named unload; refusing to send `unload {name}` "
+                    f"to prevent silent full-slot unload.",
+                    code="unsupported_named_unload",
+                    exit_code=EXIT_DEVICE_ERROR,
+                    next_action="Use full unload only when explicitly intended, or upgrade device firmware.",
+                    details={"firmware_build": cap_snap.get("firmware_build"), "requested_name": name},
+                )
+
             cmd_line = f"unload {name} --forget" if forget_persist else f"unload {name}"
             out = self.console_command(cmd_line, settle=0.8 if forget_persist else 0.5)
+            lines = [ln.strip() for ln in out.splitlines() if ln.strip() and ln.strip() not in (">", "mdl>")]
+            clean_out = "\n".join(lines)
+            if not lines:
+                raise TransportError(
+                    f"Empty response from {self.port} for `{cmd_line}`; unload outcome is UNKNOWN.",
+                    code="outcome_unknown",
+                    exit_code=EXIT_DEVICE_ERROR,
+                    next_action="Do NOT blindly retry. Run inspect() to check device slot states.",
+                    details={"command": cmd_line, "raw_output": out, "outcome_unknown": True},
+                )
+            lower_lines = [ln.lower() for ln in lines]
+            if any(
+                ln.startswith("error:") or "error:" in ln or "failed" in ln or "unknown command" in ln
+                for ln in lower_lines
+            ):
+                raise TransportError(
+                    f"Device refused `{cmd_line}`: {clean_out}",
+                    code="device_refused",
+                    exit_code=EXIT_DEVICE_ERROR,
+                    next_action="Inspect loaded module names and persisted_modules via inspect().",
+                    details={"command": cmd_line, "device_response": clean_out},
+                )
+            expected_ok = ("unload+forget ok",) if forget_persist else ("unload ok", "unload+forget ok")
+            if not any(ln in expected_ok for ln in lower_lines):
+                raise TransportError(
+                    f"Ambiguous response from {self.port} for `{cmd_line}`: {clean_out!r}. Outcome is UNKNOWN.",
+                    code="outcome_unknown",
+                    exit_code=EXIT_DEVICE_ERROR,
+                    next_action="Run inspect() to verify whether the target module was unloaded.",
+                    details={"command": cmd_line, "device_response": clean_out, "outcome_unknown": True},
+                )
             return {
                 "unloaded": name,
                 "forgot_persist": bool(forget_persist),
-                "device_response": out.strip() or "OK",
+                "device_response": clean_out,
             }
+
         resp, payload = self.request_frame(mdl_proto.CMD_UNLOAD)
         text = payload.decode("utf-8", errors="replace").strip("\x00 ")
         if resp != mdl_proto.RESP_OK:
             raise TransportError(
                 f"Device refused UNLOAD: {mdl_proto.resp_name(resp)} {text}",
-                code="device_error",
+                code="device_refused",
                 exit_code=EXIT_DEVICE_ERROR,
                 next_action="Run inspect() to check current slot states.",
+                details={"device_response": text},
             )
         if forget_persist:
-            self.console_command("forget", settle=0.8)
+            fout = self.console_command("forget", settle=0.8)
+            flines = [ln.strip() for ln in fout.splitlines() if ln.strip() and ln.strip() not in (">", "mdl>")]
+            if not flines or any("fail" in ln.lower() or "error" in ln.lower() for ln in flines):
+                raise TransportError(
+                    f"RAM unloaded, but `forget` did not confirm erase: {' | '.join(flines) or '(empty)'}",
+                    code="outcome_unknown",
+                    exit_code=EXIT_DEVICE_ERROR,
+                    next_action="Run inspect() to verify flash_persist state.",
+                    details={"forget_output": "\n".join(flines), "outcome_unknown": True},
+                )
         return {
             "unloaded": None,
             "forgot_persist": bool(forget_persist),

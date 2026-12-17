@@ -46,13 +46,37 @@ def build_frame(cmd: int, payload: bytes = b"") -> bytes:
     return header + payload + struct.pack("<I", crc)
 
 
+class FrameCrcError(ValueError):
+    """Raised when an MDLC frame has a valid header/length but fails CRC32 check."""
+
+    def __init__(
+        self,
+        *,
+        expected: int,
+        actual: int,
+        consumed_upto: int,
+        leading_text: bytes,
+        resp: int,
+        payload: bytes,
+    ) -> None:
+        super().__init__(
+            f"MDLC frame CRC32 mismatch: expected 0x{expected:08X}, actual 0x{actual:08X}"
+        )
+        self.expected = expected
+        self.actual = actual
+        self.consumed_upto = consumed_upto
+        self.leading_text = leading_text
+        self.resp = resp
+        self.payload = payload
+
+
 def parse_frame(buf: bytes):
-    """Find and decode one response frame in `buf`.
+    """Find, CRC-verify, and decode one response frame in `buf`.
 
     Returns (resp, payload, consumed_upto, leading_text) or None if no
-    complete frame is present yet. `leading_text` is whatever came before
-    the frame -- console output shares this port, so a caller that throws it
-    away loses the device's own log lines.
+    complete frame is present yet. Raises FrameCrcError if a complete frame
+    fails CRC32 verification (caller must treat execution outcome as UNKNOWN
+    and must NOT blindly retry).
     """
     i = buf.find(MAGIC)
     if i < 0:
@@ -64,6 +88,17 @@ def parse_frame(buf: bytes):
     if len(buf) < end:
         return None
     payload = bytes(buf[i + HEADER_LEN:i + HEADER_LEN + length])
+    expected_crc = struct.unpack("<I", buf[end - CRC_LEN:end])[0]
+    actual_crc = zlib.crc32(buf[i + 4:i + HEADER_LEN + length]) & 0xFFFFFFFF
+    if actual_crc != expected_crc:
+        raise FrameCrcError(
+            expected=expected_crc,
+            actual=actual_crc,
+            consumed_upto=end,
+            leading_text=bytes(buf[:i]),
+            resp=resp,
+            payload=payload,
+        )
     return resp, payload, end, bytes(buf[:i])
 
 

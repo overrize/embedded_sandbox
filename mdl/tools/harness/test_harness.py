@@ -528,6 +528,7 @@ class _FakeSerialPort:
         self.timeout = timeout
         self._rx = bytearray()
         self.closed = False
+        self._loaded = True
 
     @property
     def in_waiting(self) -> int:
@@ -540,8 +541,10 @@ class _FakeSerialPort:
         if data.startswith(mdl_proto.MAGIC):
             cmd = data[4]
             if cmd in (mdl_proto.CMD_LOAD, mdl_proto.CMD_LOAD_PERSIST):
+                self._loaded = True
                 self._rx += mdl_proto.build_frame(mdl_proto.RESP_OK, b"loaded")
             elif cmd == mdl_proto.CMD_UNLOAD:
+                self._loaded = False
                 self._rx += mdl_proto.build_frame(mdl_proto.RESP_OK, b"unloaded")
             elif cmd == mdl_proto.CMD_STATUS:
                 self._rx += mdl_proto.build_frame(mdl_proto.RESP_STATUS, b"\x02\x00\x00\x00" + b"\x00" * 8)
@@ -553,7 +556,8 @@ class _FakeSerialPort:
                     "build": "Sep 14 2026 12:00:00",
                     "max_slots": 4,
                     "slots": [
-                        {"i": 0, "state": "running", "name": "hello", "cmd": "", "text": 537001984, "claims": 1},
+                        {"i": 0, "state": "running", "name": "hello", "cmd": "", "text": 537001984, "claims": 1}
+                        if self._loaded else {"i": 0, "state": "empty"},
                         {"i": 1, "state": "empty"},
                         {"i": 2, "state": "empty"},
                         {"i": 3, "state": "empty"},

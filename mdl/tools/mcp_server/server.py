@@ -244,7 +244,7 @@ class Server:
         ok = resp == proto.RESP_OK
         return {
             "ok": ok,
-            "error": None if ok else text,
+            "error": None if ok else (text or f"device returned {proto.resp_name(resp)}"),
             "device_response": proto.resp_name(resp) + (f": {text}" if text else ""),
             "unloaded_previous": replaced,
             "persisted": bool(args.get("persist")),
@@ -254,9 +254,13 @@ class Server:
 
     def remove_feature(self, _args):
         resp, payload = self.dev.request(proto.CMD_UNLOAD)
-        text = payload.decode("utf-8", "replace")
-        return {"ok": resp == proto.RESP_OK,
-                "device_response": proto.resp_name(resp) + (f": {text}" if text else "")}
+        text = payload.decode("utf-8", "replace").strip()
+        ok = resp == proto.RESP_OK
+        return {
+            "ok": ok,
+            "error": None if ok else (text or f"device returned {proto.resp_name(resp)}"),
+            "device_response": proto.resp_name(resp) + (f": {text}" if text else ""),
+        }
 
     def device_status(self, _args):
         resp, payload = self.dev.request(proto.CMD_STATUS)

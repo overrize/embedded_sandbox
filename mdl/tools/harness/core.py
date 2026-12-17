@@ -274,6 +274,8 @@ class MdlHarness:
                 "state": state,
                 "name": s.get("name", ""),
                 "version": expanded_meta["module_version"] if expanded_meta else None,
+                "crc32": s.get("crc32"),
+                "text_addr": s.get("text_addr"),
                 "persisted": bool(s.get("persisted", False)),
                 "cmd_name": s.get("cmd_name"),
                 "category": expanded_meta["category"] if expanded_meta else None,
@@ -313,7 +315,9 @@ class MdlHarness:
             int(r["free_bytes"]) for r in mem_regions.values() if not r.get("persistent", False)
         )
 
-        persisted_list = list(raw.get("persisted_modules", []))
+        raw_persisted = raw.get("persisted_modules")
+        persisted_reported = raw_persisted is not None
+        persisted_list = list(raw_persisted) if persisted_reported else []
         ram_by_name = {m["name"]: m for m in modules}
         for pm in persisted_list:
             pname = str(pm.get("name", ""))
@@ -380,6 +384,7 @@ class MdlHarness:
             "slots": slots_summary,
             "modules": modules,
             "persisted_modules": persisted_list,
+            "persisted_modules_reported": persisted_reported,
             "persist_bank": raw.get("persist_bank"),
             "warnings": all_warnings,
             "fault": raw.get("fault"),
@@ -847,6 +852,14 @@ class MdlHarness:
 
     # ---- Push (check -> transfer -> verify) ----
 
+    @staticmethod
+    def _neighbor_map(insp_data: dict[str, Any], exclude_name: str | None) -> dict[str, tuple[Any, Any, Any]]:
+        return {
+            m["name"]: (m.get("state"), m.get("crc32"), m.get("text_addr"))
+            for m in insp_data.get("modules", [])
+            if m.get("name") and m["name"] != exclude_name
+        }
+
     def push(
         self,
         source_or_dir: str | Path,
@@ -860,24 +873,39 @@ class MdlHarness:
         run_mock: bool = False,
         synthetic: bool = False,
         extra_mem: dict[str, int] | None = None,
+        one_shot: bool = False,
+        completion_marker: str | None = None,
     ) -> dict[str, Any]:
         t0 = time.monotonic()
         dev = self._require_transport("push", t0)
         if isinstance(dev, dict):
             return dev
 
-        # Infer target from connected device if not explicitly passed
+        # Capture pre-push baseline for target inference & neighbor integrity checks
+        # (Skip pre-inspect on MockDeviceTransport if a fault is armed for push.)
+        pre_insp: dict[str, Any] | None = None
+        has_mock_fault = isinstance(dev, MockDeviceTransport) and bool(getattr(dev, "_injected_faults", None))
+        if not has_mock_fault:
+            pre_insp = self.inspect()
+            if not pre_insp["ok"] and not isinstance(dev, MockDeviceTransport):
+                return _err_resp(
+                    "push",
+                    code=pre_insp["error"]["code"],
+                    message=f"Pre-push device inspect failed (device untouched): {pre_insp['error']['message']}",
+                    next_action=pre_insp["error"]["next_action"],
+                    exit_code=pre_insp["error"]["exit_code"],
+                    timing_ms={"total": _ms(time.monotonic() - t0)},
+                    details=pre_insp["error"].get("details"),
+                )
+
         resolved_target = target
         if resolved_target is None:
             if isinstance(dev, MockDeviceTransport):
                 resolved_target = dev.profile.name
+            elif pre_insp and pre_insp["ok"] and pre_insp["data"]["device"].get("target"):
+                resolved_target = pre_insp["data"]["device"]["target"]
             else:
-                insp0 = self.inspect()
-                resolved_target = (
-                    insp0["data"]["device"]["target"]
-                    if insp0["ok"] and insp0["data"]["device"].get("target")
-                    else "at32f435"
-                )
+                resolved_target = "at32f435"
 
         # 1. Pre-flight check (NEVER touches device if check fails)
         chk = self.check(
@@ -906,8 +934,14 @@ class MdlHarness:
         image_bytes = self._last_checked_image
         dict_meta_bytes = self._last_checked_meta
         mod_name = chk["data"]["name"]
+        expected_crc = str(chk["data"]["manifest"].get("crc32") or "").upper()
+        before_neighbors = (
+            self._neighbor_map(pre_insp["data"], mod_name)
+            if pre_insp and pre_insp["ok"]
+            else None
+        )
 
-        # 2. Transfer to device
+        # 2. Transfer to device (never automatically retried on failure/unknown outcome)
         t_tx0 = time.monotonic()
         try:
             tx_res = dev.push(
@@ -933,16 +967,10 @@ class MdlHarness:
             )
         t_tx = time.monotonic() - t_tx0
 
-        # 3. Verify via zero-cache inspect()
+        # 3. Strict post-push readback verification via zero-cache inspect()
         t_v0 = time.monotonic()
         insp = self.inspect()
         t_v = time.monotonic() - t_v0
-
-        verified_mod = None
-        if insp["ok"]:
-            verified_mod = next(
-                (m for m in insp["data"]["modules"] if m["name"] == mod_name), None
-            )
 
         timing = {
             "prepare": chk["timing_ms"].get("prepare", 0.0),
@@ -953,6 +981,139 @@ class MdlHarness:
             "verify": _ms(t_v),
             "total": _ms(time.monotonic() - t0),
         }
+
+        if not insp["ok"]:
+            return _err_resp(
+                "push",
+                code="outcome_unknown",
+                message=(
+                    f"Device accepted LOAD for '{mod_name}', but post-push inspect() failed: "
+                    f"{insp['error']['message']}. Execution state is UNKNOWN."
+                ),
+                next_action="Do NOT blindly retry push. Run inspect() to verify whether the module is running.",
+                exit_code=EXIT_DEVICE_ERROR,
+                timing_ms=timing,
+                details={"inspect_error": insp["error"], "outcome_unknown": True},
+            )
+
+        # Verify no pre-existing neighbor unexpectedly disappeared or mutated
+        if before_neighbors is not None:
+            after_neighbors = self._neighbor_map(insp["data"], mod_name)
+            missing_nb = {k: v for k, v in before_neighbors.items() if k not in after_neighbors}
+            changed_nb = {
+                k: {"before": before_neighbors[k], "after": after_neighbors[k]}
+                for k in before_neighbors
+                if k in after_neighbors and after_neighbors[k] != before_neighbors[k]
+            }
+            if missing_nb or changed_nb:
+                return _err_resp(
+                    "push",
+                    code="neighbor_changed",
+                    message=(
+                        f"Post-push verification detected unexpected neighbor changes while loading '{mod_name}': "
+                        f"missing={sorted(missing_nb.keys())}, changed={sorted(changed_nb.keys())}."
+                    ),
+                    next_action="Inspect device slots and logs immediately; check for unexpected reset or slot clobber.",
+                    exit_code=EXIT_DEVICE_ERROR,
+                    timing_ms=timing,
+                    details={"missing_neighbors": missing_nb, "changed_neighbors": changed_nb},
+                )
+
+        verified_mod = next(
+            (m for m in insp["data"]["modules"] if m["name"] == mod_name), None
+        )
+
+        if one_shot:
+            recent_logs = dev.logs(50)
+            marker_ok = (
+                bool(completion_marker)
+                and any(completion_marker in ln for ln in recent_logs)
+            )
+            if not marker_ok:
+                return _err_resp(
+                    "push",
+                    code="missing_completion_proof",
+                    message=(
+                        f"One-shot module '{mod_name}' did not produce required completion marker "
+                        f"{completion_marker!r} in device logs."
+                    ),
+                    next_action="Check device logs and supply a deterministic completion_marker.",
+                    exit_code=EXIT_DEVICE_ERROR,
+                    timing_ms=timing,
+                    details={"completion_marker": completion_marker, "recent_logs": recent_logs[-10:]},
+                )
+        else:
+            if verified_mod is None:
+                return _err_resp(
+                    "push",
+                    code="post_push_missing",
+                    message=(
+                        f"Device returned OK for '{mod_name}', but post-push inspect() shows "
+                        f"'{mod_name}' is NOT present in active slots."
+                    ),
+                    next_action="Check device logs/fault record; do not treat push as succeeded.",
+                    exit_code=EXIT_DEVICE_ERROR,
+                    timing_ms=timing,
+                    details={"active_modules": [m["name"] for m in insp["data"]["modules"]]},
+                )
+            if str(verified_mod.get("state", "")).lower() != "running":
+                return _err_resp(
+                    "push",
+                    code="post_push_not_running",
+                    message=(
+                        f"Module '{mod_name}' is present after push, but state is "
+                        f"'{verified_mod.get('state')}' (expected 'running')."
+                    ),
+                    next_action="Inspect device fault telemetry and module_init() return value.",
+                    exit_code=EXIT_DEVICE_ERROR,
+                    timing_ms=timing,
+                    details={"module": verified_mod},
+                )
+            reported_crc = str(verified_mod.get("crc32") or "").upper()
+            if reported_crc and expected_crc and reported_crc != expected_crc:
+                return _err_resp(
+                    "push",
+                    code="crc_mismatch_after_push",
+                    message=(
+                        f"Post-push CRC32 mismatch for '{mod_name}': device still reports "
+                        f"{reported_crc}, expected {expected_crc} (stale image?)."
+                    ),
+                    next_action="Inspect device state and logs; replacement did not take effect.",
+                    exit_code=EXIT_DEVICE_ERROR,
+                    timing_ms=timing,
+                    details={"expected_crc32": expected_crc, "reported_crc32": reported_crc},
+                )
+            if persist and insp["data"].get("persisted_modules_reported"):
+                p_match = next(
+                    (pm for pm in insp["data"]["persisted_modules"] if pm.get("name") == mod_name),
+                    None,
+                )
+                if p_match is None:
+                    return _err_resp(
+                        "push",
+                        code="persist_not_recorded",
+                        message=(
+                            f"Module '{mod_name}' pushed with persist=True, but is absent from "
+                            f"device persisted_modules after readback."
+                        ),
+                        next_action="Inspect Flash persist store and retry after checking available bytes.",
+                        exit_code=EXIT_DEVICE_ERROR,
+                        timing_ms=timing,
+                        details={"persisted_modules": insp["data"]["persisted_modules"]},
+                    )
+                p_crc = str(p_match.get("crc32") or "").upper()
+                if p_crc and expected_crc and p_crc != expected_crc:
+                    return _err_resp(
+                        "push",
+                        code="persist_crc_mismatch",
+                        message=(
+                            f"Persisted Flash copy of '{mod_name}' has CRC {p_crc}, expected {expected_crc}."
+                        ),
+                        next_action="Inspect Flash bank status and re-persist if needed.",
+                        exit_code=EXIT_DEVICE_ERROR,
+                        timing_ms=timing,
+                        details={"expected_crc32": expected_crc, "persisted_crc32": p_crc},
+                    )
 
         return _ok_resp(
             "push",
@@ -967,7 +1128,8 @@ class MdlHarness:
                 "dict_meta_size_bytes": len(dict_meta_bytes),
                 "manifest": chk["data"]["manifest"],
                 "module": verified_mod,
-                "memory": insp["data"]["memory"] if insp["ok"] else None,
+                "memory": insp["data"]["memory"],
+                "verified": True,
             },
             timing,
         )
@@ -979,6 +1141,20 @@ class MdlHarness:
         dev = self._require_transport("unload", t0)
         if isinstance(dev, dict):
             return dev
+
+        # Capture pre-unload snapshot (for capability guard & neighbor integrity check)
+        pre_insp = self.inspect()
+        if not pre_insp["ok"]:
+            return _err_resp(
+                "unload",
+                code=pre_insp["error"]["code"],
+                message=f"Pre-unload inspect failed (device untouched): {pre_insp['error']['message']}",
+                next_action=pre_insp["error"]["next_action"],
+                exit_code=pre_insp["error"]["exit_code"],
+                timing_ms={"total": _ms(time.monotonic() - t0)},
+                details=pre_insp["error"].get("details"),
+            )
+        before_neighbors = self._neighbor_map(pre_insp["data"], name) if name else None
 
         t_u0 = time.monotonic()
         try:
@@ -995,11 +1171,89 @@ class MdlHarness:
             )
         t_u = time.monotonic() - t_u0
 
-        return _ok_resp(
-            "unload",
-            res,
-            {"unload": _ms(t_u), "total": _ms(time.monotonic() - t0)},
-        )
+        # Post-unload readback verification: confirm target disappeared AND neighbors survived!
+        t_v0 = time.monotonic()
+        post_insp = self.inspect()
+        t_v = time.monotonic() - t_v0
+        timing = {"unload": _ms(t_u), "verify": _ms(t_v), "total": _ms(time.monotonic() - t0)}
+
+        if not post_insp["ok"]:
+            return _err_resp(
+                "unload",
+                code="outcome_unknown",
+                message=(
+                    f"Unload sent, but post-unload inspect() failed: {post_insp['error']['message']}. "
+                    f"State is UNKNOWN."
+                ),
+                next_action="Do NOT blindly retry. Run inspect() to verify device state.",
+                exit_code=EXIT_DEVICE_ERROR,
+                timing_ms=timing,
+                details={"inspect_error": post_insp["error"], "outcome_unknown": True},
+            )
+
+        if name:
+            still_in_ram = any(m["name"] == name for m in post_insp["data"]["modules"])
+            if still_in_ram:
+                return _err_resp(
+                    "unload",
+                    code="target_still_present",
+                    message=f"Post-unload inspect() shows '{name}' is STILL loaded in RAM.",
+                    next_action="Inspect device logs and slot state.",
+                    exit_code=EXIT_DEVICE_ERROR,
+                    timing_ms=timing,
+                    details={"active_modules": [m["name"] for m in post_insp["data"]["modules"]]},
+                )
+            if forget_persist and post_insp["data"].get("persisted_modules_reported"):
+                still_in_flash = any(
+                    pm.get("name") == name for pm in post_insp["data"]["persisted_modules"]
+                )
+                if still_in_flash:
+                    return _err_resp(
+                        "unload",
+                        code="persist_still_present",
+                        message=f"Post-unload inspect() shows '{name}' is STILL in Flash persisted_modules.",
+                        next_action="Inspect Flash persist store and retry forget explicitly.",
+                        exit_code=EXIT_DEVICE_ERROR,
+                        timing_ms=timing,
+                        details={"persisted_modules": post_insp["data"]["persisted_modules"]},
+                    )
+            if before_neighbors is not None:
+                after_neighbors = self._neighbor_map(post_insp["data"], name)
+                missing_nb = {k: v for k, v in before_neighbors.items() if k not in after_neighbors}
+                changed_nb = {
+                    k: {"before": before_neighbors[k], "after": after_neighbors[k]}
+                    for k in before_neighbors
+                    if k in after_neighbors and after_neighbors[k] != before_neighbors[k]
+                }
+                if missing_nb or changed_nb:
+                    return _err_resp(
+                        "unload",
+                        code="neighbor_changed",
+                        message=(
+                            f"Post-unload verification detected unexpected neighbor loss/mutation while "
+                            f"unloading '{name}': missing={sorted(missing_nb.keys())}, "
+                            f"changed={sorted(changed_nb.keys())}."
+                        ),
+                        next_action="Device may have downgraded named unload to full unload or reset; inspect immediately.",
+                        exit_code=EXIT_DEVICE_ERROR,
+                        timing_ms=timing,
+                        details={"missing_neighbors": missing_nb, "changed_neighbors": changed_nb},
+                    )
+        else:
+            if not isinstance(dev, MockDeviceTransport) and post_insp["data"]["modules"]:
+                return _err_resp(
+                    "unload",
+                    code="target_still_present",
+                    message="Full unload reported OK, but active modules remain in RAM on readback.",
+                    next_action="Run inspect() to inspect remaining slots.",
+                    exit_code=EXIT_DEVICE_ERROR,
+                    timing_ms=timing,
+                    details={"active_modules": [m["name"] for m in post_insp["data"]["modules"]]},
+                )
+
+        res = dict(res)
+        res["verified"] = True
+        return _ok_resp("unload", res, timing)
 
     # ---- Online Parameter Hot-Read / Hot-Update ----
 

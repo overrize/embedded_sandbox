@@ -1,0 +1,371 @@
+{
+  "commit": "c72e4cf6ba021dc37adadc74e2e01347f0741db6",
+  "before": {
+    "transport": "serial://COM7@921600",
+    "arch_id": 2,
+    "arch_reported": true,
+    "board_id": 2,
+    "board_reported": true,
+    "target_name": "esp32s31",
+    "chip": "ESP32-S31",
+    "board": "ESP32-S31-Korvo-1 V1.0 + SUB3 V1.3",
+    "abi_ver": 10,
+    "firmware_build": "esp32s31-springboard-v2",
+    "uptime_ms": 4953527,
+    "max_slots": 32,
+    "memory_regions": {
+      "iram": {
+        "total_bytes": 325672,
+        "used_bytes": 126192,
+        "free_bytes": 199480,
+        "largest_block_bytes": 155648
+      },
+      "dma": {
+        "total_bytes": 325695,
+        "used_bytes": 126192,
+        "free_bytes": 199503,
+        "largest_block_bytes": 155648
+      },
+      "psram": {
+        "total_bytes": 16777216,
+        "used_bytes": 976224,
+        "free_bytes": 15800992,
+        "largest_block_bytes": 15728640
+      },
+      "flash_persist": {
+        "total_bytes": 131072,
+        "used_bytes": 16024,
+        "free_bytes": 115048,
+        "largest_block_bytes": 115048
+      }
+    },
+    "slots": [
+      {
+        "slot": 0,
+        "state": "running",
+        "name": "app_handwrite",
+        "cmd_name": "infer",
+        "text_addr": 788861824,
+        "crc32": "0xC7CE2CE1",
+        "claims_count": 0,
+        "events": {},
+        "dict_meta_hex": "444d0100bb3893d202030100805300000104010210000000100000000a0000000a000101320000000000000064000000494e5438",
+        "dict_meta": null,
+        "live_params": {
+          "10": 50
+        },
+        "persisted": true
+      },
+      {
+        "slot": 1,
+        "state": "running",
+        "name": "app_rgb_lab",
+        "cmd_name": null,
+        "text_addr": 789036928,
+        "crc32": "0x9E50EB8B",
+        "claims_count": 0,
+        "events": {},
+        "dict_meta_hex": "444d0100bb3893d20102060081410000020700012500000028000000050001016000000000000000ff000000120002010000000000000000010000005247425f4c4142",
+        "dict_meta": null,
+        "live_params": {
+          "5": 19,
+          "18": 0
+        },
+        "persisted": true
+      },
+      {
+        "slot": 2,
+        "state": "running",
+        "name": "smart_pad",
+        "cmd_name": null,
+        "text_addr": 789040384,
+        "crc32": "0xF9C058DA",
+        "claims_count": 0,
+        "events": {},
+        "dict_meta_hex": "444d0100bb3893d201030400814100000204000220030000e00100001e0000001300000103000000f0d8ffff10270000030001010a000000010000006400000056322e30",
+        "dict_meta": null,
+        "live_params": {
+          "19": 72,
+          "3": 10
+        },
+        "persisted": true
+      }
+    ],
+    "persisted_count": 3,
+    "persisted_modules": [
+      {
+        "name": "app_handwrite",
+        "stored_bytes": 11524,
+        "crc32": "0xC7CE2CE1"
+      },
+      {
+        "name": "app_rgb_lab",
+        "stored_bytes": 2783,
+        "crc32": "0x9E50EB8B"
+      },
+      {
+        "name": "smart_pad",
+        "stored_bytes": 1682,
+        "crc32": "0xF9C058DA"
+      }
+    ],
+    "persisted_modules_reported": true,
+    "persist_bank": {
+      "active_bank": 0,
+      "seq": 3,
+      "count": 3
+    },
+    "named_unload_supported": true,
+    "app_elf_sha256": "fd12acd7f",
+    "ws2812": [
+      19,
+      14,
+      0
+    ],
+    "heartbeat_1khz": {
+      "ticks": 4953315,
+      "min_us": 916,
+      "max_us": 1079,
+      "over_1100us": 0
+    },
+    "ui": {
+      "lcd_ready": true,
+      "touch_ready": true,
+      "touch_points": 876,
+      "ui_frames": 91135,
+      "aurora_ticks": 91135,
+      "lv_obj_count": 41,
+      "mode": "home",
+      "active_app": "",
+      "active_app_pc": 0,
+      "installed_apps": 3,
+      "fb_px": [
+        "0042",
+        "08A5"
+      ],
+      "apps": [
+        {
+          "slot": 0,
+          "name": "app_handwrite",
+          "title": "Digit AI",
+          "badge": "INT8",
+          "icon_cx": 186,
+          "icon_cy": 110,
+          "text_addr": 788861824
+        },
+        {
+          "slot": 1,
+          "name": "app_rgb_lab",
+          "title": "RGB Lab",
+          "badge": "v1.0",
+          "icon_cx": 400,
+          "icon_cy": 110,
+          "text_addr": 789036928
+        },
+        {
+          "slot": 2,
+          "name": "smart_pad",
+          "title": "Counter+",
+          "badge": "v2.0",
+          "icon_cx": 614,
+          "icon_cy": 110,
+          "text_addr": 789040384
+        }
+      ]
+    },
+    "fault": null
+  },
+  "result": {
+    "ok": false,
+    "action": "unload",
+    "timing_ms": {
+      "unload": 15.0,
+      "total": 78.0
+    },
+    "error": {
+      "code": "device_refused",
+      "exit_code": 4,
+      "message": "Device refused `unload audit_absent`: error: no loaded module named `audit_absent`",
+      "next_action": "Inspect loaded module names and persisted_modules via inspect().",
+      "details": {
+        "command": "unload audit_absent",
+        "device_response": "error: no loaded module named `audit_absent`"
+      }
+    }
+  },
+  "after": {
+    "transport": "serial://COM7@921600",
+    "arch_id": 2,
+    "arch_reported": true,
+    "board_id": 2,
+    "board_reported": true,
+    "target_name": "esp32s31",
+    "chip": "ESP32-S31",
+    "board": "ESP32-S31-Korvo-1 V1.0 + SUB3 V1.3",
+    "abi_ver": 10,
+    "firmware_build": "esp32s31-springboard-v2",
+    "uptime_ms": 4953650,
+    "max_slots": 32,
+    "memory_regions": {
+      "iram": {
+        "total_bytes": 325672,
+        "used_bytes": 126192,
+        "free_bytes": 199480,
+        "largest_block_bytes": 155648
+      },
+      "dma": {
+        "total_bytes": 325695,
+        "used_bytes": 126192,
+        "free_bytes": 199503,
+        "largest_block_bytes": 155648
+      },
+      "psram": {
+        "total_bytes": 16777216,
+        "used_bytes": 976224,
+        "free_bytes": 15800992,
+        "largest_block_bytes": 15728640
+      },
+      "flash_persist": {
+        "total_bytes": 131072,
+        "used_bytes": 16024,
+        "free_bytes": 115048,
+        "largest_block_bytes": 115048
+      }
+    },
+    "slots": [
+      {
+        "slot": 0,
+        "state": "running",
+        "name": "app_handwrite",
+        "cmd_name": "infer",
+        "text_addr": 788861824,
+        "crc32": "0xC7CE2CE1",
+        "claims_count": 0,
+        "events": {},
+        "dict_meta_hex": "444d0100bb3893d202030100805300000104010210000000100000000a0000000a000101320000000000000064000000494e5438",
+        "dict_meta": null,
+        "live_params": {
+          "10": 50
+        },
+        "persisted": true
+      },
+      {
+        "slot": 1,
+        "state": "running",
+        "name": "app_rgb_lab",
+        "cmd_name": null,
+        "text_addr": 789036928,
+        "crc32": "0x9E50EB8B",
+        "claims_count": 0,
+        "events": {},
+        "dict_meta_hex": "444d0100bb3893d20102060081410000020700012500000028000000050001016000000000000000ff000000120002010000000000000000010000005247425f4c4142",
+        "dict_meta": null,
+        "live_params": {
+          "5": 19,
+          "18": 0
+        },
+        "persisted": true
+      },
+      {
+        "slot": 2,
+        "state": "running",
+        "name": "smart_pad",
+        "cmd_name": null,
+        "text_addr": 789040384,
+        "crc32": "0xF9C058DA",
+        "claims_count": 0,
+        "events": {},
+        "dict_meta_hex": "444d0100bb3893d201030400814100000204000220030000e00100001e0000001300000103000000f0d8ffff10270000030001010a000000010000006400000056322e30",
+        "dict_meta": null,
+        "live_params": {
+          "19": 72,
+          "3": 10
+        },
+        "persisted": true
+      }
+    ],
+    "persisted_count": 3,
+    "persisted_modules": [
+      {
+        "name": "app_handwrite",
+        "stored_bytes": 11524,
+        "crc32": "0xC7CE2CE1"
+      },
+      {
+        "name": "app_rgb_lab",
+        "stored_bytes": 2783,
+        "crc32": "0x9E50EB8B"
+      },
+      {
+        "name": "smart_pad",
+        "stored_bytes": 1682,
+        "crc32": "0xF9C058DA"
+      }
+    ],
+    "persisted_modules_reported": true,
+    "persist_bank": {
+      "active_bank": 0,
+      "seq": 3,
+      "count": 3
+    },
+    "named_unload_supported": true,
+    "app_elf_sha256": "fd12acd7f",
+    "ws2812": [
+      19,
+      14,
+      0
+    ],
+    "heartbeat_1khz": {
+      "ticks": 4953438,
+      "min_us": 916,
+      "max_us": 1079,
+      "over_1100us": 0
+    },
+    "ui": {
+      "lcd_ready": true,
+      "touch_ready": true,
+      "touch_points": 876,
+      "ui_frames": 91137,
+      "aurora_ticks": 91137,
+      "lv_obj_count": 41,
+      "mode": "home",
+      "active_app": "",
+      "active_app_pc": 0,
+      "installed_apps": 3,
+      "fb_px": [
+        "0042",
+        "08A5"
+      ],
+      "apps": [
+        {
+          "slot": 0,
+          "name": "app_handwrite",
+          "title": "Digit AI",
+          "badge": "INT8",
+          "icon_cx": 186,
+          "icon_cy": 110,
+          "text_addr": 788861824
+        },
+        {
+          "slot": 1,
+          "name": "app_rgb_lab",
+          "title": "RGB Lab",
+          "badge": "v1.0",
+          "icon_cx": 400,
+          "icon_cy": 110,
+          "text_addr": 789036928
+        },
+        {
+          "slot": 2,
+          "name": "smart_pad",
+          "title": "Counter+",
+          "badge": "v2.0",
+          "icon_cx": 614,
+          "icon_cy": 110,
+          "text_addr": 789040384
+        }
+      ]
+    },
+    "fault": null
+  }
+}

@@ -201,10 +201,10 @@ def pack_module(so_path: Path, python_exe: str) -> Path | None:
 
 
 def push_module(mdl_path: Path, port: str, baud: int, verify: bool = False,
-                 persist: bool = False) -> None:
+                 persist: bool = False) -> bool:
     if serial is None:
         print("✗ pyserial not installed -- run: pip install pyserial", file=sys.stderr)
-        return
+        return False
 
     # No UNLOAD first: since F3 the device swaps atomically, validating
     # the replacement before it destroys what is running. Sending UNLOAD
@@ -213,7 +213,14 @@ def push_module(mdl_path: Path, port: str, baud: int, verify: bool = False,
     frame = build_frame(CMD_LOAD_PERSIST if persist else CMD_LOAD, data)
 
     try:
-        with serial.Serial(port, baud, timeout=1) as ser:
+        ser = serial.Serial()
+        ser.port = port
+        ser.baudrate = baud
+        ser.timeout = 1
+        ser.dtr = False
+        ser.rts = False
+        ser.open()
+        with ser:
             ser.write(frame)
             ser.flush()
             result = read_frame(ser)
@@ -225,26 +232,29 @@ def push_module(mdl_path: Path, port: str, baud: int, verify: bool = False,
                     find_step(f"verify: {cmd}")
                     print(console_cmd(ser, cmd), end="")
                 print()
-                return
-    except serial.SerialException as e:
+                return True
+    except (serial.SerialException, OSError) as e:
         print(f"✗ could not open {port}: {e}")
-        return
+        return False
 
     if result is None:
         print("✗ no response from device within timeout (is it plugged in and running M4 firmware?)")
-        return
+        return False
 
     resp, payload = result
     if resp == RESP_OK:
         print("✓ device: loaded and running")
+        return True
     elif resp == RESP_ERROR:
         print(f"✗ device rejected the module: {payload.decode('utf-8', errors='replace')}")
+        return False
     else:
         print(f"(unexpected response code 0x{resp:02x})")
+        return False
 
 
 def do_one_cycle(module_dir: Path, port: str, baud: int, gcc: str, python_exe: str,
-                 verify: bool = False, persist: bool = False, skip_mock: bool = False) -> None:
+                 verify: bool = False, persist: bool = False, skip_mock: bool = False) -> bool:
     module_c = module_dir / "module.c"
     t0 = time.time()
 
@@ -257,24 +267,25 @@ def do_one_cycle(module_dir: Path, port: str, baud: int, gcc: str, python_exe: s
         find_step("mock_host (native, fast)")
         if not mock_test(module_c, python_exe):
             print(f"\u2717 stopped after mock_host failure ({time.time() - t0:.1f}s)")
-            return
+            return False
 
     find_step("compiling for ARM")
     so_path = compile_for_arm(module_c, gcc)
     if so_path is None:
         print(f"✗ stopped after ARM compile failure ({time.time() - t0:.1f}s)")
-        return
+        return False
 
     find_step("packing")
     mdl_path = pack_module(so_path, python_exe)
     if mdl_path is None:
         print(f"✗ stopped after packer.py failure ({time.time() - t0:.1f}s)")
-        return
+        return False
 
     find_step(f"pushing to {port}")
-    push_module(mdl_path, port, baud, verify, persist)
+    ok = push_module(mdl_path, port, baud, verify, persist)
 
     print(f"\n(total: {time.time() - t0:.2f}s)")
+    return ok
 
 
 def _safe_stdout():
@@ -328,9 +339,9 @@ def main(argv=None) -> int:
             print(f"no such file: {args.module_dir}", file=sys.stderr)
             return 1
         find_step(f"pushing {args.module_dir.name} to {args.port}")
-        push_module(args.module_dir, args.port, args.baud, args.verify,
-                     args.persist)
-        return 0
+        ok = push_module(args.module_dir, args.port, args.baud, args.verify,
+                         args.persist)
+        return 0 if ok else 1
 
     module_c = args.module_dir / "module.c"
     if not module_c.is_file():
@@ -338,9 +349,9 @@ def main(argv=None) -> int:
         return 1
 
     if args.once:
-        do_one_cycle(args.module_dir, args.port, args.baud, args.gcc, args.python,
-                     args.verify, args.persist, args.no_mock)
-        return 0
+        ok = do_one_cycle(args.module_dir, args.port, args.baud, args.gcc, args.python,
+                          args.verify, args.persist, args.no_mock)
+        return 0 if ok else 1
 
     print(f"watching {module_c} -- Ctrl+C to stop")
     last_mtime = module_c.stat().st_mtime  # baseline -- don't build on startup, only on a real save

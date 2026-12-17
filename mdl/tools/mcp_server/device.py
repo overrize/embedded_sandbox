@@ -65,7 +65,7 @@ class Device:
 
     # ---- reading ----------------------------------------------------
 
-    def _pump(self, seconds: float, stop_on_frame: bool = False):
+    def _pump(self, seconds: float, stop_on_frame: bool = False, capture=None):
         """Read for up to `seconds`, keeping text and collecting frames.
 
         stop_on_frame returns the moment a complete frame arrives instead of
@@ -88,11 +88,20 @@ class Device:
                 raise DeviceError(f"{self.port} went away mid-transfer: {e}")
 
             while True:
-                got = proto.parse_frame(self._buf)
+                try:
+                    got = proto.parse_frame(self._buf)
+                except proto.FrameCrcError as exc:
+                    self._keep_text(exc.leading_text, capture=capture)
+                    del self._buf[:exc.consumed_upto]
+                    raise DeviceError(
+                        f"corrupt MDLC response CRC32 on {self.port} "
+                        f"(expected 0x{exc.expected:08X}, got 0x{exc.actual:08X}); "
+                        f"execution outcome is UNKNOWN -- inspect device before retrying."
+                    ) from exc
                 if got is None:
                     break
                 resp, payload, upto, text = got
-                self._keep_text(text)
+                self._keep_text(text, capture=capture)
                 del self._buf[:upto]
                 frames.append((resp, payload))
             if frames and stop_on_frame:
@@ -106,17 +115,19 @@ class Device:
                 keep = k
                 break
         if len(self._buf) > keep and proto.MAGIC not in self._buf:
-            self._keep_text(bytes(self._buf[:len(self._buf) - keep]))
+            self._keep_text(bytes(self._buf[:len(self._buf) - keep]), capture=capture)
             del self._buf[:len(self._buf) - keep]
         return frames
 
-    def _keep_text(self, raw: bytes):
+    def _keep_text(self, raw: bytes, capture=None):
         if not raw:
             return
         text = raw.decode("utf-8", "replace")
         for line in text.replace("\r", "").split("\n"):
             if line.strip():
                 self._log.append(line)
+                if capture is not None:
+                    capture.append(line)
         del self._log[:-self._log_max]
 
     # ---- operations -------------------------------------------------
@@ -154,11 +165,11 @@ class Device:
             self._open()
             self._ser.reset_input_buffer()
             self._buf.clear()
-            before = len(self._log)
+            captured = []
             self._ser.write(line.encode("ascii") + b"\r")
             self._ser.flush()
-            self._pump(settle)
-            return "\n".join(self._log[before:])
+            self._pump(settle, capture=captured)
+            return "\n".join(captured)
 
     def logs(self, max_lines: int = 50):
         with self._lock:
