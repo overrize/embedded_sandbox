@@ -1,0 +1,34 @@
+get_filename_component(MDL_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../../.." ABSOLUTE)
+
+idf_component_register(
+    SRCS
+        "app_main.c"
+        "mdl_persist_esp.c"
+        "mdl_runtime_esp.c"
+        "mdl_ui_sub3.c"
+        "mdl_ws2812_esp.c"
+        "${MDL_ROOT}/core/crc32.c"
+        "${MDL_ROOT}/arch/rv32/reloc_rv32.c"
+        "${MDL_ROOT}/arch/rv32/arch_rv32.c"
+    INCLUDE_DIRS
+        "."
+        "${MDL_ROOT}/core"
+        "${MDL_ROOT}/host"
+        "${MDL_ROOT}/spec"
+        "${MDL_ROOT}/transport"
+    PRIV_REQUIRES
+        esp_timer
+        esp_psram
+        esp_partition
+        esp_app_format
+        esp_driver_uart
+        esp_driver_gptimer
+        esp_driver_gpio
+        esp_driver_i2c
+        esp_driver_rmt
+        esp_lcd
+        spi_flash
+        esp_mm
+        lvgl__lvgl
+        espressif__esp_lvgl_port
+)

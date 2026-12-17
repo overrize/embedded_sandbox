@@ -34,8 +34,11 @@ MDL_ROOT = HERE.parent
 
 MDL_MAGIC = 0x304C444D  # 'MDL0'
 ARCH_ARMV7M = 1
+ARCH_RV32 = 2
 
 R_ARM_RELATIVE = 23
+R_RISCV_RELATIVE = 3
+MDL_DICT_META_MAGIC = 0x4D44  # 'DM' little-endian (mdl/spec/mdl_dict_v1.h)
 
 SHT_NOBITS = 8
 SHF_ALLOC = 0x2
@@ -72,6 +75,7 @@ SEC_COMMAND = ".mdl_command"
 SEC_RESOURCES = ".mdl_resources"
 SEC_NAME = ".mdl_name"
 SEC_EVENTS = ".mdl_events"
+SEC_DICT_META = ".mdl_dict_meta"
 
 MDL_RELOC_FMT = "<IB3x"
 MDL_RELOC_SIZE = struct.calcsize(MDL_RELOC_FMT)
@@ -264,6 +268,23 @@ class Elf32:
             out.append({"offset": r_offset, "type": r_info & 0xFF, "sym": r_info >> 8})
         return out
 
+    def relocations_rela(self, relsec_name):
+        s = self.by_name.get(relsec_name)
+        if s is None:
+            return []
+        raw = self.data[s["offset"]:s["offset"] + s["size"]]
+        count = len(raw) // 12
+        out = []
+        for i in range(count):
+            r_offset, r_info, r_addend = struct.unpack_from("<IIi", raw, i * 12)
+            out.append({
+                "offset": r_offset,
+                "type": r_info & 0xFF,
+                "sym": r_info >> 8,
+                "addend": r_addend & 0xFFFFFFFF,
+            })
+        return out
+
 
 def _cstr_at(buf: bytes, off: int) -> str:
     end = buf.index(b"\x00", off)
@@ -350,12 +371,23 @@ def pack(so_path: Path, out_path: Path, *, abi_ver: int, arch: int,
         raise PackError("RX segment has no real code/rodata sections")
     text_link_base = min(s["addr"] for s in text_sections)
     text_link_end = rx_seg["vaddr"] + rx_seg["filesz"]
+
+    # On RV32, function addresses are even (no Thumb bit), so a module_cmd()
+    # or module_event() placed at offset 0 would encode as 0 ("absent").
+    # Pull text_link_base back by 4 bytes when needed so defined entries
+    # always have non-zero offsets while preserving PC-relative distances.
+    cmd_sym = next((y for y in dynsyms if y["name"] == "module_cmd"), None)
+    evt_sym = next((y for y in dynsyms if y["name"] == "module_event"), None)
+    if arch == ARCH_RV32 and (
+        (cmd_sym is not None and cmd_sym["value"] == text_link_base)
+        or (evt_sym is not None and evt_sym["value"] == text_link_base)
+    ):
+        if text_link_base < rx_seg["vaddr"] + 4:
+            raise PackError("cannot shift RV32 text_link_base before RX segment start")
+        text_link_base -= 4
+
     text_blob = data[rx_seg["offset"] + (text_link_base - rx_seg["vaddr"]):
                       rx_seg["offset"] + (text_link_end - rx_seg["vaddr"])]
-
-    if len(text_blob) > text_region_size:
-        raise PackError(f"text section {len(text_blob)} bytes exceeds "
-                         f"arena text region {text_region_size} bytes")
 
     # ---- data/bss/got: RW segment ----
     rw_seg = find_segment(elf, want_exec=False)
@@ -370,48 +402,133 @@ def pack(so_path: Path, out_path: Path, *, abi_ver: int, arch: int,
                 f"module defines a nonzero '{forbidden}' section -- not "
                 f"supported in v1, remove any __attribute__((section(\"{forbidden}\"))) usage")
 
-    got_bytes = elf.section_bytes(".got") if got_sec else b""
-    got_count = len(got_bytes) // 4
-    data_bytes = elf.section_bytes(".data") if data_sec else b""
-    bss_size = bss_sec["size"] if bss_sec else 0
-
-    data_region_needed = len(got_bytes) + len(data_bytes) + bss_size
-    if data_region_needed > data_region_size:
-        raise PackError(f"got+data+bss {data_region_needed} bytes exceeds "
-                         f"arena data region {data_region_size} bytes")
-
-    # ---- relocations: classify each R_ARM_RELATIVE GOT slot as
-    # text-based or data-based by checking which section its ORIGINAL
-    # (link-time, base-0) stored value falls inside; rewrite the slot's
-    # value in-place (in a mutable copy of got_bytes) to be a pure
-    # in-blob offset from that base, per mdl_reloc_kind_t's contract. ----
-    if rw_seg is None and got_bytes:
-        raise PackError("module has a .got section but no writable (RW) PT_LOAD segment")
-
-    got_mut = bytearray(got_bytes)
-    got_vaddr = got_sec["addr"] if got_sec else 0
     reloc_entries = []
 
-    for rel in elf.relocations(".rel.dyn"):
-        if rel["type"] != R_ARM_RELATIVE:
-            raise PackError(
-                f"unsupported relocation type {rel['type']} at offset "
-                f"0x{rel['offset']:x} -- only R_ARM_RELATIVE (GOT self-"
-                f"relocation) is supported; check for an external symbol "
-                f"reference or unexpected linker behavior")
-        if not (got_sec and got_sec["addr"] <= rel["offset"] < got_sec["addr"] + got_sec["size"]):
-            raise PackError(
-                f"relocation at offset 0x{rel['offset']:x} does not "
-                f"target .got -- unexpected linker output")
+    if arch == ARCH_RV32:
+        # RV32 -fPIC -mno-relax accesses .got/.data/.bss PC-relatively from
+        # .text, so text_blob is zero-padded up to data_link_base and RW
+        # sections (.got/.got.plt/.data) stay at their exact linked offsets.
+        rw_alloc = [
+            s for s in elf.sections
+            if (s["flags"] & SHF_ALLOC)
+            and (s["flags"] & SHF_WRITE)
+            and s["name"] not in DYNLINK_SECTIONS
+            and s["size"] > 0
+        ]
+        rw_progbits = [s for s in rw_alloc if s["type"] != SHT_NOBITS]
+        rw_nobits = [s for s in rw_alloc if s["type"] == SHT_NOBITS]
 
-        slot_off_in_got = rel["offset"] - got_vaddr
-        value = read_u32(got_mut, slot_off_in_got)
+        if rw_alloc:
+            data_link_base = min(s["addr"] for s in rw_alloc)
+            if data_link_base < text_link_end:
+                raise PackError(
+                    f"RV32 RW segment (0x{data_link_base:x}) overlaps RX end (0x{text_link_end:x})")
+            pad_len = data_link_base - text_link_end
+            text_blob = text_blob + (b"\x00" * pad_len)
 
-        kind, normalized = _classify_and_normalize(
-            value, text_link_base, len(text_blob),
-            data_sec, bss_sec, len(got_bytes))
-        write_u32(got_mut, slot_off_in_got, normalized)
-        reloc_entries.append((slot_off_in_got, kind))
+            data_end = max((s["addr"] + s["size"] for s in rw_progbits), default=data_link_base)
+            bss_start = min((s["addr"] for s in rw_nobits), default=data_end)
+            bss_end = max((s["addr"] + s["size"] for s in rw_nobits), default=data_end)
+            if bss_start < data_end:
+                raise PackError("RV32 NOBITS (.bss) overlaps initialized RW data")
+            data_mut = bytearray(bss_start - data_link_base)
+            for s in rw_progbits:
+                off = s["addr"] - data_link_base
+                raw_s = elf.section_bytes(s["name"])
+                data_mut[off:off + len(raw_s)] = raw_s
+            bss_size = bss_end - bss_start
+        else:
+            data_link_base = text_link_end
+            data_mut = bytearray()
+            bss_size = 0
+
+        if len(text_blob) > text_region_size:
+            raise PackError(f"text section {len(text_blob)} bytes exceeds "
+                             f"arena text region {text_region_size} bytes")
+
+        got_mut = b""
+        got_count = 0
+        data_region_needed = len(data_mut) + bss_size
+        if data_region_needed > data_region_size:
+            raise PackError(f"got+data+bss {data_region_needed} bytes exceeds "
+                             f"arena data region {data_region_size} bytes")
+
+        total_img_end = data_link_base + len(data_mut) + bss_size
+        for rela in elf.relocations_rela(".rela.dyn"):
+            if rela["type"] != R_RISCV_RELATIVE:
+                raise PackError(
+                    f"unsupported RV32 relocation type {rela['type']} at offset "
+                    f"0x{rela['offset']:x} -- only R_RISCV_RELATIVE ({R_RISCV_RELATIVE}) "
+                    f"is supported; check for external symbol references or linker relaxation")
+            if not (data_link_base <= rela["offset"] < data_link_base + len(data_mut)):
+                raise PackError(
+                    f"RV32 relocation at 0x{rela['offset']:x} falls outside writable "
+                    f"data/GOT range [0x{data_link_base:x}, 0x{data_link_base + len(data_mut):x})")
+            target = rela["addend"]
+            if not (text_link_base <= target <= total_img_end):
+                raise PackError(
+                    f"RV32 relocation target 0x{target:x} falls outside packed module "
+                    f"[0x{text_link_base:x}, 0x{total_img_end:x}]")
+            off_in_data = rela["offset"] - data_link_base
+            write_u32(data_mut, off_in_data, target - text_link_base)
+            reloc_entries.append((off_in_data, MDL_RELOC_TEXT_BASE))
+
+        data_bytes = bytes(data_mut)
+    else:
+        if len(text_blob) > text_region_size:
+            raise PackError(f"text section {len(text_blob)} bytes exceeds "
+                             f"arena text region {text_region_size} bytes")
+
+        got_bytes = elf.section_bytes(".got") if got_sec else b""
+        got_count = len(got_bytes) // 4
+        data_bytes = elf.section_bytes(".data") if data_sec else b""
+        bss_size = bss_sec["size"] if bss_sec else 0
+
+        data_region_needed = len(got_bytes) + len(data_bytes) + bss_size
+        if data_region_needed > data_region_size:
+            raise PackError(f"got+data+bss {data_region_needed} bytes exceeds "
+                             f"arena data region {data_region_size} bytes")
+
+        # ---- relocations: classify each R_ARM_RELATIVE GOT slot as
+        # text-based or data-based by checking which section its ORIGINAL
+        # (link-time, base-0) stored value falls inside; rewrite the slot's
+        # value in-place (in a mutable copy of got_bytes) to be a pure
+        # in-blob offset from that base, per mdl_reloc_kind_t's contract. ----
+        if rw_seg is None and got_bytes:
+            raise PackError("module has a .got section but no writable (RW) PT_LOAD segment")
+
+        data_mut = bytearray(data_bytes)
+        got_mut = bytearray(got_bytes)
+        got_vaddr = got_sec["addr"] if got_sec else 0
+
+        for rel in elf.relocations(".rel.dyn"):
+            if rel["type"] != R_ARM_RELATIVE:
+                raise PackError(
+                    f"unsupported relocation type {rel['type']} at offset "
+                    f"0x{rel['offset']:x} -- only R_ARM_RELATIVE (GOT/data self-"
+                    f"relocation) is supported; check for an external symbol "
+                    f"reference or unexpected linker behavior")
+            if got_sec and got_sec["addr"] <= rel["offset"] < got_sec["addr"] + got_sec["size"]:
+                slot_off_in_got = rel["offset"] - got_vaddr
+                value = read_u32(got_mut, slot_off_in_got)
+                kind, normalized = _classify_and_normalize(
+                    value, text_link_base, len(text_blob),
+                    data_sec, bss_sec, len(got_bytes))
+                write_u32(got_mut, slot_off_in_got, normalized)
+                reloc_entries.append((slot_off_in_got, kind))
+            elif data_sec and data_sec["addr"] <= rel["offset"] < data_sec["addr"] + data_sec["size"]:
+                off_in_data = rel["offset"] - data_sec["addr"]
+                value = read_u32(data_mut, off_in_data)
+                kind, normalized = _classify_and_normalize(
+                    value, text_link_base, len(text_blob),
+                    data_sec, bss_sec, len(got_bytes))
+                write_u32(data_mut, off_in_data, normalized)
+                reloc_entries.append((len(got_bytes) + off_in_data, kind))
+            else:
+                raise PackError(
+                    f"relocation at offset 0x{rel['offset']:x} does not "
+                    f"target .got or .data -- unexpected linker output")
+        data_bytes = bytes(data_mut)
 
     # ---- module_init's offset relative to text start ----
     init_off = init_sym["value"] - text_link_base
@@ -426,7 +543,6 @@ def pack(so_path: Path, out_path: Path, *, abi_ver: int, arch: int,
     # is why a module whose module_cmd sat at text offset 0 would be
     # ambiguous -- it cannot, since module_init is also in text and one of
     # them is not at 0.
-    cmd_sym = next((y for y in dynsyms if y["name"] == "module_cmd"), None)
     cmd_off = 0
     cmd_name = b""
     if cmd_sym is not None:
@@ -459,8 +575,15 @@ def pack(so_path: Path, out_path: Path, *, abi_ver: int, arch: int,
                         f"sizeof(mdl_res_t)=4 -- mismatched host_api.h?")
     res_count = len(res_bytes) // 4
 
+    # ---- compact dictionary self-description metadata (optional trailer) ----
+    dict_meta_bytes = elf.section_bytes(SEC_DICT_META) if elf.by_name.get(SEC_DICT_META) else b""
+    if dict_meta_bytes:
+        if len(dict_meta_bytes) < 20 or struct.unpack_from("<H", dict_meta_bytes, 0)[0] != MDL_DICT_META_MAGIC:
+            raise PackError(
+                f"{SEC_DICT_META} is malformed (len={len(dict_meta_bytes)}B, "
+                f"expected magic 0x{MDL_DICT_META_MAGIC:04X})")
+
     # ---- events (ABI v4, optional) ----
-    evt_sym = next((y for y in dynsyms if y["name"] == "module_event"), None)
     evt_off = 0
     if evt_sym is not None:
         evt_off = evt_sym["value"] - text_link_base
@@ -487,7 +610,7 @@ def pack(so_path: Path, out_path: Path, *, abi_ver: int, arch: int,
     # through this packer, so it has to stay exercised -- and once this
     # gate works, a deliberately-conflicting image can no longer be built
     # by accident. Never pass it for anything real.
-    if not allow_conflicts:
+    if not allow_conflicts and arch == ARCH_ARMV7M:
         check_resource_conflicts(res_bytes, BoardPins())
 
     if depth > MDL_EVT_QUEUE_MAX:
@@ -522,6 +645,8 @@ def pack(so_path: Path, out_path: Path, *, abi_ver: int, arch: int,
     payload += reloc_table
     res_off = len(payload)
     payload += res_bytes
+    if dict_meta_bytes:
+        payload += dict_meta_bytes
 
     crc = zlib.crc32(bytes(payload)) & 0xFFFFFFFF
 
@@ -540,10 +665,11 @@ def pack(so_path: Path, out_path: Path, *, abi_ver: int, arch: int,
 
     out_path.write_bytes(header + bytes(payload))
     print(f"packed {so_path.name} -> {out_path} "
-          f"(text={len(text_blob)}B data={len(data_bytes)}B bss={bss_size}B "
+          f"(arch={arch} text={len(text_blob)}B data={len(data_bytes)}B bss={bss_size}B "
           f"got={got_count} relocs={len(reloc_entries)}"
-          + (f" cmd={cmd_name.split(b"\0")[0].decode()}" if cmd_off else "")
+          + (f" cmd={cmd_name.split(b'\0')[0].decode()}" if cmd_off else "")
           + (f" res={res_count}" if res_count else "")
+          + (f" dict={len(dict_meta_bytes)}B" if dict_meta_bytes else "")
           + (f" evt(depth={depth},rate={rate})" if evt_off else "") + ")")
 
 

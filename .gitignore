@@ -24,5 +24,16 @@ build/
 __pycache__/
 *.pyc
 
-# Claude Code local session state (locks, per-machine settings)
+# Claude Code / local agent session state (locks, per-machine settings)
 .claude/
+.agents/
+
+# ESP-IDF generated build configuration and downloaded component caches
+sdkconfig
+sdkconfig.old
+managed_components/
+dependencies.lock
+
+# Local machine helper scripts (never commit proxy/launcher scripts)
+Antigravity.ps1
+Check-FlClash.ps1

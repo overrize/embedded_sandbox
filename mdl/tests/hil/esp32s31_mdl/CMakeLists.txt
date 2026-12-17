@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.16)
+if(DEFINED ENV{MDL_ESP_MANAGED_COMPONENTS} AND EXISTS "$ENV{MDL_ESP_MANAGED_COMPONENTS}")
+    set(EXTRA_COMPONENT_DIRS "$ENV{MDL_ESP_MANAGED_COMPONENTS}")
+elseif(EXISTS "C:/self_staff/esp_demo/managed_components")
+    set(EXTRA_COMPONENT_DIRS "C:/self_staff/esp_demo/managed_components")
+endif()
+include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+project(esp32s31_mdl)

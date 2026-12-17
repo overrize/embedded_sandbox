@@ -642,6 +642,17 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-17 antigravity（ESP32-S31 RV32 移植、版本化字典、Harness SDK、动态 LVGL UI 与物理字节双 Bank 持久化）
+
+- **跨架构 RV32 加载器与打包器**：新增 `mdl/arch/rv32/`（`R_RISCV_RELATIVE` 重定位 + `esp_cache_msync` + `fence.i`），扩展 `mdl/tools/packer.py` 同时支持 ARMv7-M 与 RV32 及 `.mdl_dict_meta` 紧凑元数据段。
+- **版本化字典与 Agent-Ready Harness SDK**：新增 `mdl/spec/dict_v1.json`（`dict_ver=1, CRC32=0xD29338BB`）、同步头文件 `mdl/spec/mdl_dict_v1.h` 与跨架构 `mdl/tools/harness/`（CLI / Python SDK / MCP 适配 / Mock 仿真，18/18 单测通过），支持跨主机零缓存 `inspect` 自动识别 `at32f435` / `esp32s31`。
+- **ESP32-S31-Korvo-1 V1.0 + SUB3 V1.3 真机闭环（Step 1–7）**：
+  - K01 动态原生性能达静态基线 **100.02%~100.04%**；921600 bps 下 `param_set p50=3.07ms`，`2.3KB` 热加载 `p50=39.46ms`，100 轮循环 0 泄漏；
+  - 手写数字 MLP `FP32 -> INT8` 原地热替换（10/10 精度，3.43× 体积缩小）；
+  - 跨架构句柄隔离 UI 服务 ABI `mdl/host/mdl_ui_api.h` + 动态 LVGL SpringBoard 验证（宿主 ELF 0 业务串/0 符号、运行期随机 `NONCE` 盲编译注入、打开态 `v1->v2` 热升级、故障回滚、15 轮循环 0 泄漏、1 kHz 硬件心跳 `over_1100us=0`）；
+  - 物理字节容量双 Bank Flash 持久化（`2×128 KiB`，去除 6 槽数量限制，实测 8 个并发 App 跨硬复位恢复、128 KiB 物理字节满载防脑裂预检、真机损坏活动 Bank CRC32 后自动回退上一代 Bank、单模块 `unload --forget`、WS2812 `320 µs` 帧锁存修复）。
+- **设计文档与回归**：新增 [docs/mdl_framework_design.md](docs/mdl_framework_design.md) 记录完整框架设计与下一阶段微内核瘦身路线；AT32F435 M0–M4 & QEMU `build.ps1 all` 6/6 BUILD OK。
+
 ### 2026-09-15 claude/opus-5（进度页进仓库；并把两处文档漂移收掉）
 
 **页面源码从临时目录搬进了仓库**：`docs/mdl-ledger.html`。

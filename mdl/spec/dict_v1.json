@@ -1,0 +1,928 @@
+{
+  "schema_version": 1,
+  "dict_ver": 1,
+  "dict_policy": "append-only",
+  "dict_crc32": "0xD29338BB",
+  "description": "MDL cross-architecture self-description dictionary (single source of truth). Append-only: existing numeric IDs and bit positions must never be renumbered or removed.",
+  "arch_names": {
+    "1": {
+      "id": 1,
+      "key": "armv7m",
+      "c_macro": "MDL_DICT_ARCH_ARMV7M",
+      "label": "ARM Cortex-M4 (ARMv7E-M)",
+      "isa": "armv7e-m",
+      "pointer_bits": 32,
+      "pic_model": "single-pic-base(r9)+R_ARM_RELATIVE"
+    },
+    "2": {
+      "id": 2,
+      "key": "rv32",
+      "c_macro": "MDL_DICT_ARCH_RV32",
+      "label": "RISC-V RV32",
+      "isa": "rv32imac",
+      "pointer_bits": 32,
+      "pic_model": "fpic+no-relax(gp)+R_RISCV_RELATIVE"
+    }
+  },
+  "board_profiles": {
+    "1": {
+      "id": 1,
+      "key": "at32f435",
+      "c_macro": "MDL_DICT_BOARD_AT32F435",
+      "label": "AT32F435VCT7 (UYUP-RPI-A-2.4)",
+      "arch_id": 1,
+      "chip": "AT32F435VCT7",
+      "clock_mhz": 288,
+      "max_slots": 4,
+      "isolation": "ARMv7-M MPU"
+    },
+    "2": {
+      "id": 2,
+      "key": "esp32s31",
+      "c_macro": "MDL_DICT_BOARD_ESP32S31",
+      "label": "ESP32-S31 DevKit (RISC-V RV32)",
+      "arch_id": 2,
+      "chip": "ESP32-S31",
+      "clock_mhz": 320,
+      "max_slots": 8,
+      "isolation": "RISC-V PMP + split IRAM/DRAM"
+    },
+    "3": {
+      "id": 3,
+      "key": "rv32_generic",
+      "c_macro": "MDL_DICT_BOARD_RV32_GENERIC",
+      "label": "Generic RV32IMAC Board",
+      "arch_id": 2,
+      "chip": "RV32IMAC",
+      "clock_mhz": 160,
+      "max_slots": 4,
+      "isolation": "RISC-V PMP"
+    }
+  },
+  "categories": {
+    "0": {
+      "id": 0,
+      "key": "unknown",
+      "c_macro": "MDL_DICT_CAT_UNKNOWN",
+      "label": "Uncategorized",
+      "description": "Generic or unspecified module category."
+    },
+    "1": {
+      "id": 1,
+      "key": "ui",
+      "c_macro": "MDL_DICT_CAT_UI",
+      "label": "UI & Display",
+      "description": "Display rendering, LED indicators, touch/button interaction, dashboards."
+    },
+    "2": {
+      "id": 2,
+      "key": "ai",
+      "c_macro": "MDL_DICT_CAT_AI",
+      "label": "AI & Inference",
+      "description": "On-device neural network inference (MLP/CNN), anomaly detection, signal classification."
+    },
+    "3": {
+      "id": 3,
+      "key": "control",
+      "c_macro": "MDL_DICT_CAT_CONTROL",
+      "label": "Control & Actuation",
+      "description": "Closed-loop PID, motor/PWM actuation, threshold guards, deterministic scheduling."
+    },
+    "4": {
+      "id": 4,
+      "key": "driver",
+      "c_macro": "MDL_DICT_CAT_DRIVER",
+      "label": "Peripheral Driver",
+      "description": "I2C/SPI/ADC/GPIO sensor and external IC drivers."
+    },
+    "5": {
+      "id": 5,
+      "key": "comm",
+      "c_macro": "MDL_DICT_CAT_COMM",
+      "label": "Communication & Protocol",
+      "description": "UART framing bridges, telemetry publishers, bus gateways."
+    },
+    "6": {
+      "id": 6,
+      "key": "diag",
+      "c_macro": "MDL_DICT_CAT_DIAG",
+      "label": "Diagnostics & Benchmark",
+      "description": "Latency benchmarks, sandbox probes, self-tests."
+    },
+    "7": {
+      "id": 7,
+      "key": "storage",
+      "c_macro": "MDL_DICT_CAT_STORAGE",
+      "label": "Storage & Logging",
+      "description": "Flash ring buffers, persistent logging, snapshot stores."
+    },
+    "8": {
+      "id": 8,
+      "key": "system",
+      "c_macro": "MDL_DICT_CAT_SYSTEM",
+      "label": "System & Supervision",
+      "description": "Health monitors, watchdog guards, power/clock supervisors."
+    }
+  },
+  "capabilities": {
+    "0": {
+      "bit": 0,
+      "key": "gpio",
+      "c_macro": "MDL_DICT_CAP_GPIO",
+      "label": "GPIO",
+      "description": "Digital GPIO read/write."
+    },
+    "1": {
+      "bit": 1,
+      "key": "gpio_irq",
+      "c_macro": "MDL_DICT_CAP_GPIO_IRQ",
+      "label": "GPIO IRQ",
+      "description": "Edge-triggered GPIO interrupt handling."
+    },
+    "2": {
+      "bit": 2,
+      "key": "i2c",
+      "c_macro": "MDL_DICT_CAP_I2C",
+      "label": "I2C Master",
+      "description": "I2C bus transactions."
+    },
+    "3": {
+      "bit": 3,
+      "key": "uart",
+      "c_macro": "MDL_DICT_CAP_UART",
+      "label": "UART Stream",
+      "description": "Asynchronous UART RX/TX."
+    },
+    "4": {
+      "bit": 4,
+      "key": "spi",
+      "c_macro": "MDL_DICT_CAP_SPI",
+      "label": "SPI Full-Duplex",
+      "description": "Full-duplex SPI transfers."
+    },
+    "5": {
+      "bit": 5,
+      "key": "adc",
+      "c_macro": "MDL_DICT_CAP_ADC",
+      "label": "ADC Sampling",
+      "description": "Analog-to-digital channel sampling."
+    },
+    "6": {
+      "bit": 6,
+      "key": "timer_pwm",
+      "c_macro": "MDL_DICT_CAP_TIMER_PWM",
+      "label": "Timer / PWM",
+      "description": "Hardware timer or PWM output."
+    },
+    "7": {
+      "bit": 7,
+      "key": "display_ui",
+      "c_macro": "MDL_DICT_CAP_DISPLAY_UI",
+      "label": "Display UI",
+      "description": "Framebuffer or widget UI rendering."
+    },
+    "8": {
+      "bit": 8,
+      "key": "touch_input",
+      "c_macro": "MDL_DICT_CAP_TOUCH_INPUT",
+      "label": "Touch / Input",
+      "description": "Touchscreen, encoder, or keypad input."
+    },
+    "9": {
+      "bit": 9,
+      "key": "ai_int8",
+      "c_macro": "MDL_DICT_CAP_AI_INT8",
+      "label": "AI INT8 Inference",
+      "description": "Fixed-point INT8 quantized neural inference."
+    },
+    "10": {
+      "bit": 10,
+      "key": "ai_fp32",
+      "c_macro": "MDL_DICT_CAP_AI_FP32",
+      "label": "AI FP32 Inference",
+      "description": "Floating-point neural inference."
+    },
+    "11": {
+      "bit": 11,
+      "key": "dsp_fft",
+      "c_macro": "MDL_DICT_CAP_DSP_FFT",
+      "label": "DSP / FFT",
+      "description": "Digital filtering, FFT, or spectral processing."
+    },
+    "12": {
+      "bit": 12,
+      "key": "console_cmd",
+      "c_macro": "MDL_DICT_CAP_CONSOLE_CMD",
+      "label": "Console Command",
+      "description": "Exports an interactive module_cmd() handler."
+    },
+    "13": {
+      "bit": 13,
+      "key": "event_driven",
+      "c_macro": "MDL_DICT_CAP_EVENT_DRIVEN",
+      "label": "Event-Driven",
+      "description": "Resident task driven by module_event()."
+    },
+    "14": {
+      "bit": 14,
+      "key": "runtime_params",
+      "c_macro": "MDL_DICT_CAP_RUNTIME_PARAMS",
+      "label": "Runtime Hot Params",
+      "description": "Supports live parameter get/set without reload."
+    },
+    "15": {
+      "bit": 15,
+      "key": "flash_persist",
+      "c_macro": "MDL_DICT_CAP_FLASH_PERSIST",
+      "label": "Flash Persistent",
+      "description": "Safe to persist in flash and auto-restore on boot."
+    },
+    "16": {
+      "bit": 16,
+      "key": "dma_buffer",
+      "c_macro": "MDL_DICT_CAP_DMA_BUFFER",
+      "label": "DMA Buffer",
+      "description": "Uses DMA-capable RAM buffers."
+    },
+    "17": {
+      "bit": 17,
+      "key": "psram_weights",
+      "c_macro": "MDL_DICT_CAP_PSRAM_WEIGHTS",
+      "label": "PSRAM Weights/FB",
+      "description": "Places large model weights or framebuffers in PSRAM."
+    },
+    "18": {
+      "bit": 18,
+      "key": "benchmark",
+      "c_macro": "MDL_DICT_CAP_BENCHMARK",
+      "label": "Benchmark",
+      "description": "Measures cycle-level or millisecond-level latency."
+    },
+    "19": {
+      "bit": 19,
+      "key": "telemetry",
+      "c_macro": "MDL_DICT_CAP_TELEMETRY",
+      "label": "Telemetry",
+      "description": "Emits structured periodic telemetry."
+    }
+  },
+  "roles": {
+    "0": {
+      "id": 0,
+      "key": "generic",
+      "c_macro": "MDL_DICT_ROLE_GENERIC",
+      "category_id": 0,
+      "summary_template": "Generic MDL module",
+      "arg_names": [],
+      "description": "Fallback role for modules without a specific dictionary template."
+    },
+    "1": {
+      "id": 1,
+      "key": "ai_mlp_int8",
+      "c_macro": "MDL_DICT_ROLE_AI_MLP_INT8",
+      "category_id": 2,
+      "summary_template": "{0}x{1}->{2} INT8 MLP",
+      "arg_names": [
+        "in_w",
+        "in_h",
+        "out_classes"
+      ],
+      "description": "Quantized INT8 multi-layer perceptron classifier."
+    },
+    "2": {
+      "id": 2,
+      "key": "ai_cnn_int8",
+      "c_macro": "MDL_DICT_ROLE_AI_CNN_INT8",
+      "category_id": 2,
+      "summary_template": "{0}x{1}x{2}->{3} INT8 CNN",
+      "arg_names": [
+        "in_w",
+        "in_h",
+        "in_c",
+        "out_classes"
+      ],
+      "description": "Quantized INT8 convolutional neural network."
+    },
+    "3": {
+      "id": 3,
+      "key": "ai_anomaly_detector",
+      "c_macro": "MDL_DICT_ROLE_AI_ANOMALY_DETECTOR",
+      "category_id": 2,
+      "summary_template": "{0}-ch INT8 anomaly detector @ {1}Hz",
+      "arg_names": [
+        "channels",
+        "sample_hz"
+      ],
+      "description": "Streaming anomaly detector for multi-channel sensor data."
+    },
+    "4": {
+      "id": 4,
+      "key": "ui_status_dashboard",
+      "c_macro": "MDL_DICT_ROLE_UI_STATUS_DASHBOARD",
+      "category_id": 1,
+      "summary_template": "{0}x{1} status dashboard @ {2}FPS",
+      "arg_names": [
+        "width",
+        "height",
+        "target_fps"
+      ],
+      "description": "Live status dashboard rendered on a display."
+    },
+    "5": {
+      "id": 5,
+      "key": "ui_canvas_widget",
+      "c_macro": "MDL_DICT_ROLE_UI_CANVAS_WIDGET",
+      "category_id": 1,
+      "summary_template": "{0}x{1} canvas widget ({2}bpp)",
+      "arg_names": [
+        "width",
+        "height",
+        "bpp"
+      ],
+      "description": "Interactive drawing or gauge UI widget."
+    },
+    "6": {
+      "id": 6,
+      "key": "ui_led_indicator",
+      "c_macro": "MDL_DICT_ROLE_UI_LED_INDICATOR",
+      "category_id": 1,
+      "summary_template": "LED indicator (pin {0}, {1}ms period)",
+      "arg_names": [
+        "pin_idx",
+        "period_ms"
+      ],
+      "description": "Status LED blinker or pattern indicator."
+    },
+    "7": {
+      "id": 7,
+      "key": "ctrl_pid_loop",
+      "c_macro": "MDL_DICT_ROLE_CTRL_PID_LOOP",
+      "category_id": 3,
+      "summary_template": "PID controller @ {0}Hz (ch {1})",
+      "arg_names": [
+        "loop_hz",
+        "channel"
+      ],
+      "description": "Deterministic closed-loop PID controller."
+    },
+    "8": {
+      "id": 8,
+      "key": "ctrl_pwm_actuator",
+      "c_macro": "MDL_DICT_ROLE_CTRL_PWM_ACTUATOR",
+      "category_id": 3,
+      "summary_template": "PWM actuator @ {0}Hz ({1} ch)",
+      "arg_names": [
+        "pwm_hz",
+        "channels"
+      ],
+      "description": "PWM motor/servo/valve actuator controller."
+    },
+    "9": {
+      "id": 9,
+      "key": "ctrl_threshold_guard",
+      "c_macro": "MDL_DICT_ROLE_CTRL_THRESHOLD_GUARD",
+      "category_id": 3,
+      "summary_template": "Threshold guard (lo={0}, hi={1})",
+      "arg_names": [
+        "low_limit",
+        "high_limit"
+      ],
+      "description": "Hysteresis threshold monitor and interlock."
+    },
+    "10": {
+      "id": 10,
+      "key": "drv_i2c_sensor",
+      "c_macro": "MDL_DICT_ROLE_DRV_I2C_SENSOR",
+      "category_id": 4,
+      "summary_template": "I2C{0} sensor (addr 0x{1:02X}, {2}Hz)",
+      "arg_names": [
+        "bus",
+        "addr7",
+        "sample_hz"
+      ],
+      "description": "I2C environmental/IMU/light sensor driver."
+    },
+    "11": {
+      "id": 11,
+      "key": "drv_spi_device",
+      "c_macro": "MDL_DICT_ROLE_DRV_SPI_DEVICE",
+      "category_id": 4,
+      "summary_template": "SPI{0} device driver @ {1}kHz",
+      "arg_names": [
+        "bus",
+        "clock_khz"
+      ],
+      "description": "SPI flash, display, or radio peripheral driver."
+    },
+    "12": {
+      "id": 12,
+      "key": "drv_adc_sampler",
+      "c_macro": "MDL_DICT_ROLE_DRV_ADC_SAMPLER",
+      "category_id": 4,
+      "summary_template": "ADC ch{0} sampler @ {1}Hz (avg {2})",
+      "arg_names": [
+        "channel",
+        "sample_hz",
+        "avg_samples"
+      ],
+      "description": "Periodic ADC channel acquisition and averaging."
+    },
+    "13": {
+      "id": 13,
+      "key": "drv_gpio_button",
+      "c_macro": "MDL_DICT_ROLE_DRV_GPIO_BUTTON",
+      "category_id": 4,
+      "summary_template": "GPIO pin {0} IRQ button ({1}ms debounce)",
+      "arg_names": [
+        "pin_idx",
+        "debounce_ms"
+      ],
+      "description": "Interrupt-driven GPIO button or switch handler."
+    },
+    "14": {
+      "id": 14,
+      "key": "comm_uart_bridge",
+      "c_macro": "MDL_DICT_ROLE_COMM_UART_BRIDGE",
+      "category_id": 5,
+      "summary_template": "UART{0} bridge @ {1}bps",
+      "arg_names": [
+        "bus",
+        "baud_rate"
+      ],
+      "description": "UART protocol framing and forwarding bridge."
+    },
+    "15": {
+      "id": 15,
+      "key": "comm_telemetry_pub",
+      "c_macro": "MDL_DICT_ROLE_COMM_TELEMETRY_PUB",
+      "category_id": 5,
+      "summary_template": "Telemetry publisher ({0}ms interval)",
+      "arg_names": [
+        "interval_ms"
+      ],
+      "description": "Structured periodic telemetry emitter."
+    },
+    "16": {
+      "id": 16,
+      "key": "diag_latency_bench",
+      "c_macro": "MDL_DICT_ROLE_DIAG_LATENCY_BENCH",
+      "category_id": 6,
+      "summary_template": "Latency benchmark ({0} samples)",
+      "arg_names": [
+        "sample_count"
+      ],
+      "description": "Cycle-accurate dispatch and syscall latency benchmark."
+    },
+    "17": {
+      "id": 17,
+      "key": "diag_sandbox_probe",
+      "c_macro": "MDL_DICT_ROLE_DIAG_SANDBOX_PROBE",
+      "category_id": 6,
+      "summary_template": "Sandbox isolation probe (mode {0})",
+      "arg_names": [
+        "probe_mode"
+      ],
+      "description": "MPU/PMP isolation and fault recovery test probe."
+    },
+    "18": {
+      "id": 18,
+      "key": "sys_watchdog_guard",
+      "c_macro": "MDL_DICT_ROLE_SYS_WATCHDOG_GUARD",
+      "category_id": 8,
+      "summary_template": "Watchdog health guard ({0}ms)",
+      "arg_names": [
+        "timeout_ms"
+      ],
+      "description": "System liveness and slot health monitor."
+    }
+  },
+  "units": {
+    "0": {
+      "id": 0,
+      "key": "none",
+      "c_macro": "MDL_DICT_UNIT_NONE",
+      "symbol": "",
+      "description": "Dimensionless"
+    },
+    "1": {
+      "id": 1,
+      "key": "ms",
+      "c_macro": "MDL_DICT_UNIT_MS",
+      "symbol": "ms",
+      "description": "Milliseconds"
+    },
+    "2": {
+      "id": 2,
+      "key": "us",
+      "c_macro": "MDL_DICT_UNIT_US",
+      "symbol": "us",
+      "description": "Microseconds"
+    },
+    "3": {
+      "id": 3,
+      "key": "hz",
+      "c_macro": "MDL_DICT_UNIT_HZ",
+      "symbol": "Hz",
+      "description": "Hertz"
+    },
+    "4": {
+      "id": 4,
+      "key": "khz",
+      "c_macro": "MDL_DICT_UNIT_KHZ",
+      "symbol": "kHz",
+      "description": "Kilohertz"
+    },
+    "5": {
+      "id": 5,
+      "key": "mv",
+      "c_macro": "MDL_DICT_UNIT_MV",
+      "symbol": "mV",
+      "description": "Millivolts"
+    },
+    "6": {
+      "id": 6,
+      "key": "percent",
+      "c_macro": "MDL_DICT_UNIT_PERCENT",
+      "symbol": "%",
+      "description": "Percentage (0..100)"
+    },
+    "7": {
+      "id": 7,
+      "key": "fps",
+      "c_macro": "MDL_DICT_UNIT_FPS",
+      "symbol": "FPS",
+      "description": "Frames per second"
+    },
+    "8": {
+      "id": 8,
+      "key": "bps",
+      "c_macro": "MDL_DICT_UNIT_BPS",
+      "symbol": "bps",
+      "description": "Bits per second"
+    },
+    "9": {
+      "id": 9,
+      "key": "bytes",
+      "c_macro": "MDL_DICT_UNIT_BYTES",
+      "symbol": "B",
+      "description": "Bytes"
+    },
+    "10": {
+      "id": 10,
+      "key": "q8",
+      "c_macro": "MDL_DICT_UNIT_Q8",
+      "symbol": "Q8.8",
+      "description": "Fixed-point Q8.8 (value / 256)"
+    },
+    "11": {
+      "id": 11,
+      "key": "q16",
+      "c_macro": "MDL_DICT_UNIT_Q16",
+      "symbol": "Q16.16",
+      "description": "Fixed-point Q16.16 (value / 65536)"
+    },
+    "12": {
+      "id": 12,
+      "key": "count",
+      "c_macro": "MDL_DICT_UNIT_COUNT",
+      "symbol": "cnt",
+      "description": "Discrete item count"
+    },
+    "13": {
+      "id": 13,
+      "key": "bool",
+      "c_macro": "MDL_DICT_UNIT_BOOL",
+      "symbol": "bool",
+      "description": "Boolean flag (0 or 1)"
+    },
+    "14": {
+      "id": 14,
+      "key": "hex",
+      "c_macro": "MDL_DICT_UNIT_HEX",
+      "symbol": "hex",
+      "description": "Hexadecimal address/identifier"
+    },
+    "15": {
+      "id": 15,
+      "key": "enum",
+      "c_macro": "MDL_DICT_UNIT_ENUM",
+      "symbol": "enum",
+      "description": "Enumerated discrete state"
+    },
+    "16": {
+      "id": 16,
+      "key": "deg_c_x10",
+      "c_macro": "MDL_DICT_UNIT_DEGC_X10",
+      "symbol": "0.1C",
+      "description": "Tenths of a degree Celsius"
+    }
+  },
+  "param_value_types": {
+    "0": {
+      "id": 0,
+      "key": "i32",
+      "c_macro": "MDL_DICT_PTYPE_I32",
+      "c_type": "int32_t"
+    },
+    "1": {
+      "id": 1,
+      "key": "u32",
+      "c_macro": "MDL_DICT_PTYPE_U32",
+      "c_type": "uint32_t"
+    },
+    "2": {
+      "id": 2,
+      "key": "bool",
+      "c_macro": "MDL_DICT_PTYPE_BOOL",
+      "c_type": "uint8_t"
+    },
+    "3": {
+      "id": 3,
+      "key": "q8",
+      "c_macro": "MDL_DICT_PTYPE_Q8",
+      "c_type": "int32_t"
+    },
+    "4": {
+      "id": 4,
+      "key": "q16",
+      "c_macro": "MDL_DICT_PTYPE_Q16",
+      "c_type": "int32_t"
+    }
+  },
+  "param_keys": {
+    "1": {
+      "id": 1,
+      "key": "period_ms",
+      "c_macro": "MDL_DICT_PARAM_PERIOD_MS",
+      "label": "Period",
+      "value_type_id": 1,
+      "unit_id": 1,
+      "description": "Execution or blink period in milliseconds."
+    },
+    "2": {
+      "id": 2,
+      "key": "sample_hz",
+      "c_macro": "MDL_DICT_PARAM_SAMPLE_HZ",
+      "label": "Sample Rate",
+      "value_type_id": 1,
+      "unit_id": 3,
+      "description": "Sampling or control loop frequency."
+    },
+    "3": {
+      "id": 3,
+      "key": "threshold",
+      "c_macro": "MDL_DICT_PARAM_THRESHOLD",
+      "label": "Threshold",
+      "value_type_id": 0,
+      "unit_id": 0,
+      "description": "Generic trigger or decision threshold."
+    },
+    "4": {
+      "id": 4,
+      "key": "threshold_mv",
+      "c_macro": "MDL_DICT_PARAM_THRESHOLD_MV",
+      "label": "Voltage Threshold",
+      "value_type_id": 0,
+      "unit_id": 5,
+      "description": "Analog voltage trigger threshold."
+    },
+    "5": {
+      "id": 5,
+      "key": "brightness",
+      "c_macro": "MDL_DICT_PARAM_BRIGHTNESS",
+      "label": "Brightness",
+      "value_type_id": 1,
+      "unit_id": 6,
+      "description": "Display or LED brightness percentage."
+    },
+    "6": {
+      "id": 6,
+      "key": "gain_q8",
+      "c_macro": "MDL_DICT_PARAM_GAIN_Q8",
+      "label": "Gain (Q8.8)",
+      "value_type_id": 3,
+      "unit_id": 10,
+      "description": "Signal or output gain in Q8.8 fixed point."
+    },
+    "7": {
+      "id": 7,
+      "key": "kp_q8",
+      "c_macro": "MDL_DICT_PARAM_KP_Q8",
+      "label": "PID Kp (Q8.8)",
+      "value_type_id": 3,
+      "unit_id": 10,
+      "description": "PID proportional gain."
+    },
+    "8": {
+      "id": 8,
+      "key": "ki_q8",
+      "c_macro": "MDL_DICT_PARAM_KI_Q8",
+      "label": "PID Ki (Q8.8)",
+      "value_type_id": 3,
+      "unit_id": 10,
+      "description": "PID integral gain."
+    },
+    "9": {
+      "id": 9,
+      "key": "kd_q8",
+      "c_macro": "MDL_DICT_PARAM_KD_Q8",
+      "label": "PID Kd (Q8.8)",
+      "value_type_id": 3,
+      "unit_id": 10,
+      "description": "PID derivative gain."
+    },
+    "10": {
+      "id": 10,
+      "key": "confidence_pct",
+      "c_macro": "MDL_DICT_PARAM_CONFIDENCE_PCT",
+      "label": "Confidence Threshold",
+      "value_type_id": 1,
+      "unit_id": 6,
+      "description": "Minimum AI inference confidence percentage."
+    },
+    "11": {
+      "id": 11,
+      "key": "quant_scale_q16",
+      "c_macro": "MDL_DICT_PARAM_QUANT_SCALE_Q16",
+      "label": "Quantization Scale",
+      "value_type_id": 4,
+      "unit_id": 11,
+      "description": "INT8 dequantization scale factor in Q16.16."
+    },
+    "12": {
+      "id": 12,
+      "key": "target_fps",
+      "c_macro": "MDL_DICT_PARAM_TARGET_FPS",
+      "label": "Target FPS",
+      "value_type_id": 1,
+      "unit_id": 7,
+      "description": "Target UI frame refresh rate."
+    },
+    "13": {
+      "id": 13,
+      "key": "duty_pct",
+      "c_macro": "MDL_DICT_PARAM_DUTY_PCT",
+      "label": "PWM Duty Cycle",
+      "value_type_id": 1,
+      "unit_id": 6,
+      "description": "PWM duty cycle percentage."
+    },
+    "14": {
+      "id": 14,
+      "key": "debounce_ms",
+      "c_macro": "MDL_DICT_PARAM_DEBOUNCE_MS",
+      "label": "Debounce Window",
+      "value_type_id": 1,
+      "unit_id": 1,
+      "description": "Input switch debounce interval."
+    },
+    "15": {
+      "id": 15,
+      "key": "baud_rate",
+      "c_macro": "MDL_DICT_PARAM_BAUD_RATE",
+      "label": "Baud Rate",
+      "value_type_id": 1,
+      "unit_id": 8,
+      "description": "Serial interface baud rate."
+    },
+    "16": {
+      "id": 16,
+      "key": "i2c_addr",
+      "c_macro": "MDL_DICT_PARAM_I2C_ADDR",
+      "label": "I2C 7-bit Address",
+      "value_type_id": 1,
+      "unit_id": 14,
+      "description": "7-bit target I2C device address."
+    },
+    "17": {
+      "id": 17,
+      "key": "log_level",
+      "c_macro": "MDL_DICT_PARAM_LOG_LEVEL",
+      "label": "Log Level",
+      "value_type_id": 1,
+      "unit_id": 15,
+      "description": "0=off, 1=error, 2=warn, 3=info, 4=debug."
+    },
+    "18": {
+      "id": 18,
+      "key": "enable",
+      "c_macro": "MDL_DICT_PARAM_ENABLE",
+      "label": "Enable",
+      "value_type_id": 2,
+      "unit_id": 13,
+      "description": "Runtime module output/processing enable switch."
+    },
+    "19": {
+      "id": 19,
+      "key": "window_size",
+      "c_macro": "MDL_DICT_PARAM_WINDOW_SIZE",
+      "label": "Window Size",
+      "value_type_id": 1,
+      "unit_id": 12,
+      "description": "Moving average or inference sliding window length."
+    },
+    "20": {
+      "id": 20,
+      "key": "batch_size",
+      "c_macro": "MDL_DICT_PARAM_BATCH_SIZE",
+      "label": "Batch Size",
+      "value_type_id": 1,
+      "unit_id": 12,
+      "description": "Inference or transfer batch count."
+    }
+  },
+  "memory_kinds": {
+    "1": {
+      "id": 1,
+      "key": "iram",
+      "c_macro": "MDL_DICT_MEM_IRAM",
+      "label": "IRAM",
+      "executable": true,
+      "dma_capable": false
+    },
+    "2": {
+      "id": 2,
+      "key": "dram",
+      "c_macro": "MDL_DICT_MEM_DRAM",
+      "label": "DRAM",
+      "executable": false,
+      "dma_capable": false
+    },
+    "3": {
+      "id": 3,
+      "key": "sram_arena",
+      "c_macro": "MDL_DICT_MEM_SRAM_ARENA",
+      "label": "SRAM Arena",
+      "executable": true,
+      "dma_capable": false
+    },
+    "4": {
+      "id": 4,
+      "key": "dma",
+      "c_macro": "MDL_DICT_MEM_DMA",
+      "label": "DMA RAM",
+      "executable": false,
+      "dma_capable": true
+    },
+    "5": {
+      "id": 5,
+      "key": "psram",
+      "c_macro": "MDL_DICT_MEM_PSRAM",
+      "label": "PSRAM",
+      "executable": false,
+      "dma_capable": true
+    },
+    "6": {
+      "id": 6,
+      "key": "flash_persist",
+      "c_macro": "MDL_DICT_MEM_FLASH_PERSIST",
+      "label": "Flash Persist Store",
+      "executable": false,
+      "dma_capable": false
+    }
+  },
+  "resource_kinds": {
+    "0": {
+      "id": 0,
+      "key": "NONE",
+      "c_macro": "MDL_DICT_RES_NONE",
+      "label": "None"
+    },
+    "1": {
+      "id": 1,
+      "key": "GPIO",
+      "c_macro": "MDL_DICT_RES_GPIO",
+      "label": "GPIO"
+    },
+    "2": {
+      "id": 2,
+      "key": "I2C",
+      "c_macro": "MDL_DICT_RES_I2C",
+      "label": "I2C"
+    },
+    "3": {
+      "id": 3,
+      "key": "UART",
+      "c_macro": "MDL_DICT_RES_UART",
+      "label": "UART"
+    },
+    "4": {
+      "id": 4,
+      "key": "TIMER",
+      "c_macro": "MDL_DICT_RES_TIMER",
+      "label": "Timer/PWM"
+    },
+    "5": {
+      "id": 5,
+      "key": "ADC",
+      "c_macro": "MDL_DICT_RES_ADC",
+      "label": "ADC Channel"
+    },
+    "6": {
+      "id": 6,
+      "key": "SPI",
+      "c_macro": "MDL_DICT_RES_SPI",
+      "label": "SPI"
+    }
+  }
+}
