@@ -238,6 +238,8 @@ static void handle_console_line(char *line)
         mdl_kernel_print_slots();
     } else if (strcmp(argv[0], "mem") == 0) {
         mdl_kernel_print_mem();
+    } else if (strcmp(argv[0], "services") == 0) {
+        mdl_kernel_print_services();
     } else if (strcmp(argv[0], "hb") == 0) {
         mdl_hb_snapshot_t hb = hb_snapshot();
         char out[128];
@@ -318,7 +320,7 @@ static void handle_console_line(char *line)
             }
         }
     } else if (strcmp(argv[0], "help") == 0) {
-        mdl_kernel_puts("commands: json | slots | mem | hb | hb_reset | fault [clear] | unload [name] [--forget] | forget [name] | param get/set | <module_cmd>\r\n");
+        mdl_kernel_puts("commands: json | slots | mem | services | hb | hb_reset | fault [clear] | unload [name] [--forget] | forget [name] | param get/set | <module_cmd>\r\n");
     } else {
         int rc = 0;
         if (mdl_kernel_run_command(argc, argv, &rc) == 0) {

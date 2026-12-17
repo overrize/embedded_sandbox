@@ -22,7 +22,9 @@
 #include "mdl_dict_v1.h"
 #include "mdl_k1_lifecycle.h"
 #include "mdl_k1_trap.h"
+#include "mdl_kernel_ext.h"
 #include "mdl_persist_esp.h"
+#include "mdl_service.h"
 #include "registry.h"
 
 #define KERNEL_MAX_ALLOCS_PER_SLOT 16
@@ -44,17 +46,32 @@ typedef struct {
 } kernel_param_entry_t;
 
 typedef enum {
-    WORK_INIT = 1,
-    WORK_CMD  = 2,
-    WORK_EVT  = 3,
-    WORK_STOP = 4,
+    WORK_INIT     = 1,
+    WORK_CMD      = 2,
+    WORK_EVT      = 3,
+    WORK_SVC_CALL = 4,
+    WORK_STOP     = 5,
 } work_kind_t;
 
 typedef struct {
-    work_kind_t kind;
-    int         argc;
-    char        argv_copy[KERNEL_CMD_ARGC_MAX][KERNEL_CMD_ARG_LEN];
-    mdl_event_t evt;
+    mdl_svc_handler_t handler;
+    void             *handler_ctx;
+    uint32_t          opcode;
+    const uint8_t    *req;
+    uint16_t          req_len;
+    uint8_t          *resp;
+    uint16_t          resp_cap;
+    uint16_t          resp_len;
+    int               rc;
+    SemaphoreHandle_t reply_sem;
+} svc_call_pkt_t;
+
+typedef struct {
+    work_kind_t     kind;
+    int             argc;
+    char            argv_copy[KERNEL_CMD_ARGC_MAX][KERNEL_CMD_ARG_LEN];
+    mdl_event_t     evt;
+    svc_call_pkt_t *svc_pkt;
 } work_msg_t;
 
 typedef struct {
@@ -101,6 +118,7 @@ static const kernel_gpio_wl_t s_gpio_wl[] = {
 
 static kernel_slot_t *s_slots[MDL_KERNEL_MAX_SLOTS];
 static SemaphoreHandle_t s_rt_mtx = NULL;
+static SemaphoreHandle_t s_svc_mtx = NULL;
 static void (*s_console_writer)(const char *data, size_t len) = NULL;
 static i2c_master_bus_handle_t s_i2c0_bus = NULL;
 static mdl_mem_snapshot_t s_boot_mem = {0};
@@ -344,30 +362,225 @@ static int host_adc_stub(int ch) { (void)ch; return -1; }
 static int host_spi_cfg_stub(int b, int m, uint32_t h) { (void)b; (void)m; (void)h; return -1; }
 static int host_spi_xfer_stub(int b, const void *t, void *r, uint32_t l) { (void)b; (void)t; (void)r; (void)l; return -1; }
 
-static host_api_t s_host_api = {
-    .abi_ver        = HOST_API_ABI_VERSION,
-    .log            = host_log_impl,
-    .gpio_set       = host_gpio_set_impl,
-    .gpio_get       = host_gpio_get_impl,
-    .delay_ms       = host_delay_ms_impl,
-    .alloc          = host_alloc_impl,
-    .free           = host_free_impl,
-    .uptime_ms      = host_uptime_ms_impl,
-    .atoi           = host_atoi_impl,
-    .watchdog_feed  = host_watchdog_feed_impl,
-    .cycles         = host_cycles_impl,
-    .i2c_write      = host_i2c_write_impl,
-    .i2c_read       = host_i2c_read_impl,
-    .i2c_write_read = host_i2c_write_read_impl,
-    .uart_config    = host_uart_config_stub,
-    .uart_write     = host_uart_write_stub,
-    .uart_read      = host_uart_read_stub,
-    .uart_loopback  = host_uart_loop_stub,
-    .adc_read       = host_adc_stub,
-    .adc_read_mv    = host_adc_stub,
-    .spi_config     = host_spi_cfg_stub,
-    .spi_transfer   = host_spi_xfer_stub,
+/* ---- K2 Service Broker Host API Bridge (zero raw provider pointers exposed!) ---- */
+
+static inline void svc_lock(void)   { if (s_svc_mtx) xSemaphoreTake(s_svc_mtx, portMAX_DELAY); }
+static inline void svc_unlock(void) { if (s_svc_mtx) xSemaphoreGive(s_svc_mtx); }
+
+static int k2_register_svc(const char *name, uint16_t ver_major, uint16_t ver_minor,
+                           mdl_svc_handler_t handler, void *ctx)
+{
+    int slot = mdl_kernel_current_slot();
+    svc_lock();
+    int rc = mdl_svc_broker_register(slot, name, ver_major, ver_minor, handler, ctx);
+    svc_unlock();
+    return rc;
+}
+
+static int k2_unregister_svc(const char *name)
+{
+    int slot = mdl_kernel_current_slot();
+    svc_lock();
+    int rc = mdl_svc_broker_unregister(slot, name);
+    svc_unlock();
+    return rc;
+}
+
+static int k2_query_svc(const char *name, mdl_svc_info_t *out_info)
+{
+    svc_lock();
+    int rc = mdl_svc_broker_query(name, out_info);
+    svc_unlock();
+    return rc;
+}
+
+static int k2_acquire_svc(const char *name, uint16_t req_major, uint16_t min_minor,
+                          mdl_svc_handle_t *out_handle)
+{
+    int slot = mdl_kernel_current_slot();
+    svc_lock();
+    int rc = mdl_svc_broker_acquire(slot, name, req_major, min_minor, out_handle);
+    svc_unlock();
+    return rc;
+}
+
+static int k2_release_svc(mdl_svc_handle_t handle)
+{
+    int slot = mdl_kernel_current_slot();
+    svc_lock();
+    int rc = mdl_svc_broker_release(slot, handle);
+    svc_unlock();
+    return rc;
+}
+
+static int k2_dispatch_to_provider(int provider_slot,
+                                   mdl_svc_handler_t handler, void *handler_ctx,
+                                   uint32_t opcode,
+                                   const uint8_t *req, uint16_t req_len,
+                                   uint8_t *resp, uint16_t resp_cap,
+                                   uint16_t *out_resp_len,
+                                   uint32_t timeout_ms, void *user_ctx)
+{
+    (void)user_ctx;
+    if (provider_slot < 0 || provider_slot >= MDL_KERNEL_MAX_SLOTS) {
+        return MDL_SVC_ERR_PROVIDER_GONE;
+    }
+    int caller_slot = mdl_kernel_current_slot();
+    if (caller_slot == provider_slot) {
+        /* Same-slot self call runs inline to avoid self-queue deadlock. */
+        return handler(opcode, req, req_len, resp, resp_cap, out_resp_len, handler_ctx);
+    }
+
+    kernel_slot_t *prov = s_slots[provider_slot];
+    if (prov == NULL || prov->core.state != MDL_SLOT_RUNNING || prov->work_q == NULL) {
+        return MDL_SVC_ERR_PROVIDER_GONE;
+    }
+
+    SemaphoreHandle_t rsem = xSemaphoreCreateBinary();
+    if (rsem == NULL) return MDL_SVC_ERR_BUSY;
+
+    svc_call_pkt_t pkt = {
+        .handler     = handler,
+        .handler_ctx = handler_ctx,
+        .opcode      = opcode,
+        .req         = req,
+        .req_len     = req_len,
+        .resp        = resp,
+        .resp_cap    = resp_cap,
+        .resp_len    = 0u,
+        .rc          = MDL_SVC_ERR_TIMEOUT,
+        .reply_sem   = rsem,
+    };
+    work_msg_t wmsg = {.kind = WORK_SVC_CALL, .svc_pkt = &pkt};
+    uint32_t wait_ms = (timeout_ms > 0u) ? timeout_ms : 1000u;
+
+    /* Release broker lock while waiting on provider worker task so other modules never stall! */
+    svc_unlock();
+    kernel_slot_t *caller = current_slot_obj();
+    if (caller != NULL) mdl_k1_guard_park(&caller->guard, now_uptime_ms(), wait_ms);
+
+    int rc = MDL_SVC_ERR_TIMEOUT;
+    if (xQueueSend(prov->work_q, &wmsg, pdMS_TO_TICKS(wait_ms)) == pdTRUE) {
+        if (xSemaphoreTake(rsem, pdMS_TO_TICKS(wait_ms)) == pdTRUE) {
+            rc = pkt.rc;
+            if (out_resp_len != NULL) *out_resp_len = pkt.resp_len;
+        } else {
+            rc = prov->guard.faulted ? MDL_SVC_ERR_PROVIDER_CRASHED : MDL_SVC_ERR_TIMEOUT;
+        }
+    } else {
+        rc = MDL_SVC_ERR_BUSY;
+    }
+
+    if (caller != NULL) mdl_k1_guard_unpark(&caller->guard, now_uptime_ms());
+    vSemaphoreDelete(rsem);
+    svc_lock();
+    return rc;
+}
+
+static int k2_call_svc(mdl_svc_handle_t handle, uint32_t opcode,
+                       const void *req, uint16_t req_len,
+                       void *resp, uint16_t resp_cap, uint16_t *out_resp_len,
+                       uint32_t timeout_ms)
+{
+    int slot = mdl_kernel_current_slot();
+    svc_lock();
+    int rc = mdl_svc_broker_call(slot, handle, opcode, req, req_len,
+                                 resp, resp_cap, out_resp_len, timeout_ms);
+    svc_unlock();
+    return rc;
+}
+
+static int k2_declare_dep(const char *service_name, uint16_t req_major, uint16_t min_minor)
+{
+    int slot = mdl_kernel_current_slot();
+    svc_lock();
+    int rc = mdl_svc_broker_declare_dep(slot, service_name, req_major, min_minor);
+    svc_unlock();
+    return rc;
+}
+
+static int k2_subscribe(const char *topic)
+{
+    int slot = mdl_kernel_current_slot();
+    svc_lock();
+    int rc = mdl_svc_broker_subscribe(slot, topic);
+    svc_unlock();
+    return rc;
+}
+
+static int k2_unsubscribe(const char *topic)
+{
+    int slot = mdl_kernel_current_slot();
+    svc_lock();
+    int rc = mdl_svc_broker_unsubscribe(slot, topic);
+    svc_unlock();
+    return rc;
+}
+
+static int k2_publish(const char *topic, uint32_t code, const void *data, uint16_t data_len)
+{
+    int slot = mdl_kernel_current_slot();
+    svc_lock();
+    int rc = mdl_svc_broker_publish(slot, topic, code, data, data_len);
+    svc_unlock();
+    return rc;
+}
+
+static int k2_poll_event(mdl_svc_event_t *out_evt)
+{
+    int slot = mdl_kernel_current_slot();
+    svc_lock();
+    int rc = mdl_svc_broker_poll_event(slot, out_evt);
+    svc_unlock();
+    return rc;
+}
+
+static const mdl_service_api_t s_svc_api = {
+    .register_svc   = k2_register_svc,
+    .unregister_svc = k2_unregister_svc,
+    .query          = k2_query_svc,
+    .acquire        = k2_acquire_svc,
+    .release        = k2_release_svc,
+    .call           = k2_call_svc,
+    .declare_dep    = k2_declare_dep,
+    .subscribe      = k2_subscribe,
+    .unsubscribe    = k2_unsubscribe,
+    .publish        = k2_publish,
+    .poll_event     = k2_poll_event,
 };
+
+static mdl_host_kernel_ext_t s_host_api_ext = {
+    .base = {
+        .abi_ver        = HOST_API_ABI_VERSION,
+        .log            = host_log_impl,
+        .gpio_set       = host_gpio_set_impl,
+        .gpio_get       = host_gpio_get_impl,
+        .delay_ms       = host_delay_ms_impl,
+        .alloc          = host_alloc_impl,
+        .free           = host_free_impl,
+        .uptime_ms      = host_uptime_ms_impl,
+        .atoi           = host_atoi_impl,
+        .watchdog_feed  = host_watchdog_feed_impl,
+        .cycles         = host_cycles_impl,
+        .i2c_write      = host_i2c_write_impl,
+        .i2c_read       = host_i2c_read_impl,
+        .i2c_write_read = host_i2c_write_read_impl,
+        .uart_config    = host_uart_config_stub,
+        .uart_write     = host_uart_write_stub,
+        .uart_read      = host_uart_read_stub,
+        .uart_loopback  = host_uart_loop_stub,
+        .adc_read       = host_adc_stub,
+        .adc_read_mv    = host_adc_stub,
+        .spi_config     = host_spi_cfg_stub,
+        .spi_transfer   = host_spi_xfer_stub,
+    },
+    .ext_magic   = MDL_KERNEL_EXT_MAGIC,
+    .ext_version = MDL_KERNEL_EXT_VERSION,
+    .svc         = &s_svc_api,
+    .irq         = NULL,
+    .bus         = NULL,
+};
+#define s_host_api (s_host_api_ext.base)
 
 /* ---- Helpers & Per-Slot Resource Reclaim ---- */
 
@@ -444,6 +657,14 @@ static void reclaim_slot_resources(kernel_slot_t *s, bool keep_fault_state)
             s_reclaim_hooks[i](slot_idx);
         }
     }
+
+    svc_lock();
+    if (keep_fault_state || s->guard.faulted) {
+        mdl_svc_broker_on_slot_crash(slot_idx);
+    } else {
+        mdl_svc_broker_on_slot_unload(slot_idx);
+    }
+    svc_unlock();
 
     for (int i = 0; i < KERNEL_MAX_ALLOCS_PER_SLOT; i++) {
         if (s->allocs[i] != NULL) {
@@ -542,6 +763,12 @@ static void module_worker_task(void *arg)
                 s->events_delivered++;
             }
             mdl_k1_guard_work_end(&s->guard, now_uptime_ms());
+        } else if (msg.kind == WORK_SVC_CALL && msg.svc_pkt != NULL) {
+            svc_call_pkt_t *p = msg.svc_pkt;
+            p->rc = p->handler(p->opcode, p->req, p->req_len,
+                               p->resp, p->resp_cap, &p->resp_len, p->handler_ctx);
+            mdl_k1_guard_work_end(&s->guard, now_uptime_ms());
+            if (p->reply_sem != NULL) xSemaphoreGive(p->reply_sem);
         }
     }
 
@@ -743,8 +970,18 @@ void mdl_kernel_init(void)
     if (s_rt_mtx == NULL) {
         s_rt_mtx = xSemaphoreCreateMutex();
     }
+    if (s_svc_mtx == NULL) {
+        s_svc_mtx = xSemaphoreCreateMutex();
+    }
     memset(s_slots, 0, sizeof(s_slots));
     memset(&s_last_fault, 0, sizeof(s_last_fault));
+    mdl_svc_broker_ops_t svc_ops = {
+        .dispatch_fn   = k2_dispatch_to_provider,
+        .notify_evt_fn = NULL,
+        .now_ms_fn     = now_uptime_ms,
+        .user_ctx      = NULL,
+    };
+    mdl_svc_broker_init(&svc_ops);
     mdl_k1_trap_init(k1_fault_trampoline);
     mdl_persist_init();
     if (s_supervisor_task == NULL) {
@@ -1359,9 +1596,23 @@ void mdl_kernel_print_json(const mdl_hb_snapshot_t *hb)
     uint32_t pseq = 0, pcnt_b = 0;
     mdl_persist_bank_info(&pb, &pseq, &pcnt_b);
     snprintf(buf, sizeof(buf),
-             "],\"persist_bank\":{\"active_bank\":%d,\"seq\":%" PRIu32 ",\"count\":%" PRIu32 "}",
+             "],\"persist_bank\":{\"active_bank\":%d,\"seq\":%" PRIu32 ",\"count\":%" PRIu32 "},\"services\":[",
              pb, pseq, pcnt_b);
     mdl_kernel_puts(buf);
+
+    mdl_svc_info_t svcs[MDL_SVC_MAX_SERVICES];
+    svc_lock();
+    int n_svc = mdl_svc_broker_list(svcs, MDL_SVC_MAX_SERVICES);
+    svc_unlock();
+    for (int i = 0; i < n_svc; i++) {
+        if (i != 0) mdl_kernel_puts(",");
+        snprintf(buf, sizeof(buf),
+                 "{\"name\":\"%.23s\",\"ver\":\"%u.%u\",\"gen\":%u,\"slot\":%d}",
+                 svcs[i].name, (unsigned)svcs[i].ver_major, (unsigned)svcs[i].ver_minor,
+                 (unsigned)svcs[i].generation, (int)svcs[i].provider_slot);
+        mdl_kernel_puts(buf);
+    }
+    mdl_kernel_puts("]");
 
     if (s_last_fault.valid) {
         snprintf(buf, sizeof(buf),
@@ -1400,6 +1651,23 @@ void mdl_kernel_print_slots(void)
     mdl_persist_stats(&fp_tot, &fp_used);
     snprintf(line, sizeof(line), "%d active modules | Flash: %" PRIu32 "/%" PRIu32 "B (%" PRIu32 " persisted)\r\n",
              used, fp_used, fp_tot, mdl_persist_count());
+    mdl_kernel_puts(line);
+}
+
+void mdl_kernel_print_services(void)
+{
+    mdl_svc_info_t svcs[MDL_SVC_MAX_SERVICES];
+    svc_lock();
+    int n = mdl_svc_broker_list(svcs, MDL_SVC_MAX_SERVICES);
+    svc_unlock();
+    char line[128];
+    for (int i = 0; i < n; i++) {
+        snprintf(line, sizeof(line), "svc %-24.23s v%u.%u gen=%u provider=slot[%d]\r\n",
+                 svcs[i].name, (unsigned)svcs[i].ver_major, (unsigned)svcs[i].ver_minor,
+                 (unsigned)svcs[i].generation, (int)svcs[i].provider_slot);
+        mdl_kernel_puts(line);
+    }
+    snprintf(line, sizeof(line), "%d active services\r\n", n);
     mdl_kernel_puts(line);
 }
 

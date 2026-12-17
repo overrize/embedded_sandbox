@@ -185,3 +185,13 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
 - **硬件与 IDF 诚实限制声明**：
   - ESP-IDF v6.1 在进入 `app_main()` 前已使用 `PMP_L` 锁定全部 16 个 PMP 槽位且 ESP32-S31 硬件不支持重叠 PMP 区域；FreeRTOS RV32 端口默认全 M-Mode 且不在任务切换时切换 `mstatus.MPP`/PMP CSR。
   - 因此当前 K1 **不是 U-Mode + 动态 PMP 硬件写隔离沙箱**，`json` 字段诚实上报 `isolation_model: "per-task+hw-stack-guard+trap-recovery+watchdog (non-PMP-sandbox)"`，未将可信插件夸大为硬件写沙箱。
+
+---
+
+## 8. K2 动态服务注册表与安全模块间通信（2026-12-17）
+
+- **状态分级**：
+  - `IMPLEMENTED`：新增 [mdl_service_api.h](../mdl/host/mdl_service_api.h)、[mdl_kernel_ext.h](../mdl/host/mdl_kernel_ext.h) 与微内核代理 [mdl_service.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_service.c)；实现服务注册/独立升级、查询、带版本代次的不透明句柄获取与释放、定界值拷贝（`<=128 B`）跨任务超时 RPC、主题事件 pub/sub 与背压、依赖声明与 DFS 循环依赖拒绝、提供者卸载/崩溃自动失效与级联清理；**跨隔离域零裸函数指针与零任意内存指针暴露**。
+  - `BUILD_PASS`：集成进 `esp32s31_kernel` 并导出 `services` 控制台命令与 JSON 字段，`esp32s31_kernel.bin` 编译链接通过（`241,312 B = 235.66 KiB <= 350 KiB`）。
+  - `MOCK_PASS`：宿主机全边界单元测试 [test_k2_service.c](../mdl/tests/hil/esp32s31_kernel/host_tests/test_k2_service.c) **7/7 PASS**（涵盖：注册/查询/值拷贝隔离验证、版本不匹配与依赖缺失、提供者卸载 `PROVIDER_GONE` 与崩溃 `PROVIDER_CRASHED`、独立升级导致旧句柄 `STALE_HANDLE`、2 跳与 3 跳循环依赖 DFS 拒绝 `CYCLE`、超时 `TIMEOUT` 与超长载荷拦截、pub/sub 背压与退订清理）。
+  - `HIL_PASS`：**`BLOCKED`**（等待授权刷写 `esp32s31_kernel` 后上板验证）。

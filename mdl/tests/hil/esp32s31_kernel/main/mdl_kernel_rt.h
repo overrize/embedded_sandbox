@@ -84,6 +84,7 @@ void mdl_kernel_clear_fault(void);
 void mdl_kernel_print_json(const mdl_hb_snapshot_t *hb);
 void mdl_kernel_print_slots(void);
 void mdl_kernel_print_mem(void);
+void mdl_kernel_print_services(void);
 uint8_t mdl_kernel_slot0_state(void);
 
 #endif /* MDL_KERNEL_RT_H */
