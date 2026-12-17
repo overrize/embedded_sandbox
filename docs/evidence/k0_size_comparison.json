@@ -1,0 +1,177 @@
+{
+  "flash_target_kib": 350,
+  "flash_target_bytes": 358400,
+  "esp32s31_mdl": {
+    "artifacts": {
+      "elf": {
+        "path": "mdl/tests/hil/esp32s31_mdl/build/esp32s31_mdl.elf",
+        "bytes": 12363684,
+        "kib": 12073.91,
+        "sha256": "fd12acd7f3c1e5d4a37ade826f3deb99780cc1b95384f8910d2ac7e366c4aefe"
+      },
+      "map": {
+        "path": "mdl/tests/hil/esp32s31_mdl/build/esp32s31_mdl.map",
+        "bytes": 4806742,
+        "kib": 4694.08,
+        "sha256": "06e2e9cc941d10d9bf9e48968d032e0139e8082cfd6c25321e7de7a80746b964"
+      },
+      "bin": {
+        "path": "mdl/tests/hil/esp32s31_mdl/build/esp32s31_mdl.bin",
+        "bytes": 814848,
+        "kib": 795.75,
+        "sha256": "8debf0d157749ea41df1b95325cf750e6f00c5d106cdee924c49b97e0b74ad92"
+      }
+    },
+    "idf_size_json": {
+      "version": "1.2",
+      "total_size": 814446,
+      "layout": [
+        {
+          "name": "Flash",
+          "total": 0,
+          "used": 736022,
+          "free": 0,
+          "parts": {
+            ".text": {
+              "size": 470586
+            },
+            ".rodata": {
+              "size": 264876
+            },
+            ".init_array": {
+              "size": 288
+            },
+            ".appdesc": {
+              "size": 256
+            },
+            ".tdata": {
+              "size": 16
+            }
+          }
+        },
+        {
+          "name": "DIRAM",
+          "total": 503744,
+          "used": 227536,
+          "free": 276208,
+          "parts": {
+            ".bss": {
+              "size": 148824
+            },
+            ".text": {
+              "size": 67254
+            },
+            ".data": {
+              "size": 11458
+            }
+          }
+        },
+        {
+          "name": "LP SRAM",
+          "total": 32768,
+          "used": 24,
+          "free": 32744,
+          "parts": {
+            ".rtc_reserved": {
+              "size": 24
+            }
+          }
+        }
+      ]
+    }
+  },
+  "esp32s31_kernel": {
+    "artifacts": {
+      "elf": {
+        "path": "mdl/tests/hil/esp32s31_kernel/build/esp32s31_kernel.elf",
+        "bytes": 5872424,
+        "kib": 5734.79,
+        "sha256": "4a6d0c8e03603783110d60650c374e07a7f9868207eed74ea279d242c6aff122"
+      },
+      "map": {
+        "path": "mdl/tests/hil/esp32s31_kernel/build/esp32s31_kernel.map",
+        "bytes": 3589596,
+        "kib": 3505.46,
+        "sha256": "ae251865455d5310c47743fe501826a36d82071e42e8d34ca87e3f63fa960541"
+      },
+      "bin": {
+        "path": "mdl/tests/hil/esp32s31_kernel/build/esp32s31_kernel.bin",
+        "bytes": 233232,
+        "kib": 227.77,
+        "sha256": "67cb29f215e27ee37baeb89c59bf4715444a8d2abd52f3e3a815414425f5a452"
+      }
+    },
+    "idf_size_json": {
+      "version": "1.2",
+      "total_size": 232828,
+      "layout": [
+        {
+          "name": "Flash",
+          "total": 0,
+          "used": 171694,
+          "free": 0,
+          "parts": {
+            ".text": {
+              "size": 116590
+            },
+            ".rodata": {
+              "size": 54544
+            },
+            ".init_array": {
+              "size": 288
+            },
+            ".appdesc": {
+              "size": 256
+            },
+            ".tdata": {
+              "size": 16
+            }
+          }
+        },
+        {
+          "name": "DIRAM",
+          "total": 503744,
+          "used": 68526,
+          "free": 435218,
+          "parts": {
+            ".text": {
+              "size": 50716
+            },
+            ".data": {
+              "size": 10706
+            },
+            ".bss": {
+              "size": 7104
+            }
+          }
+        },
+        {
+          "name": "LP SRAM",
+          "total": 32768,
+          "used": 24,
+          "free": 32744,
+          "parts": {
+            ".rtc_reserved": {
+              "size": 24
+            }
+          }
+        }
+      ]
+    }
+  },
+  "comparison": {
+    "old_bin_bytes": 814848,
+    "old_bin_kib": 795.75,
+    "new_bin_bytes": 233232,
+    "new_bin_kib": 227.77,
+    "bin_reduction_bytes": 581616,
+    "bin_reduction_pct": 71.38,
+    "meets_350kib_target": true
+  },
+  "forbidden_audit_kernel_elf": {
+    "forbidden_patterns_checked": 14,
+    "symbol_hits": {},
+    "string_hits": {},
+    "clean": true
+  }
+}

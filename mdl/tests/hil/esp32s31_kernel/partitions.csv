@@ -1,0 +1,7 @@
+# Name,   Type, SubType, Offset,  Size, Flags
+# Partition table kept 100% compatible with esp32s31_mdl so existing mdl_store
+# persistence data at 0x190000 (256 KiB dual-bank) is preserved across host upgrades.
+nvs,      data, nvs,     0x9000,  0x6000,
+phy_init, data, phy,     0xf000,  0x1000,
+factory,  app,  factory, 0x10000, 0x180000,
+mdl_store,data, 0x40,    0x190000,0x40000,

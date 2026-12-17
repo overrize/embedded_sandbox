@@ -140,3 +140,35 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   - `push_total_ms`: min `203.0` / p50 `250.0` / p95 `313.0` / p99 `344.0` / max `375.0`
   - `unload_total_ms`: min `171.0` / p50 `250.0` / p95 `282.0` / p99 `313.0` / max `391.0`
 - **内存与心跳**：IRAM/DMA/PSRAM/Flash 全部 `0 B` 漂移；uptime `7083218 -> 7638660 ms` 严格单调；1 kHz 心跳在 555,441 ticks 内观测到 8 次 `>1100 µs` 抖动（最大 `1180 µs`，如实记录于原始日志）。
+
+---
+
+## 6. K0 独立极简宿主建立与体积对比审计（2026-12-17）
+
+- **状态分级**：
+  - `IMPLEMENTED`：已建立完全独立的极简微内核工程 `mdl/tests/hil/esp32s31_kernel/`，保留原 `mdl/tests/hil/esp32s31_mdl/` 未修改作为参考与恢复固件；分区表 `partitions.csv` 与旧固件 100% 兼容（`mdl_store @ 0x190000`, 256 KiB 双 Bank）。
+  - `BUILD_PASS`：ESP-IDF v6.1 (`esp32s31`, `riscv32-esp-elf-gcc 15.2.0`) 一次链接通过，生成 `esp32s31_kernel.{elf,map,bin}`。
+  - `HIL_PASS`：**`BLOCKED`**（当前授权范围禁止重刷 `COM7` 的 `factory` 固件；板端启动后实时内存快照及最大连续可执行内存块需授权刷写后实测）。
+- **静态对比与审计证据**：
+  - 审计脚本：[audit_k0_size.py](audit_k0_size.py)
+  - 汇总 JSON：[k0_size_comparison.json](evidence/k0_size_comparison.json)
+  - 旧固件报告：[k0_esp32s31_mdl_summary.txt](evidence/k0_esp32s31_mdl_summary.txt) / [archives](evidence/k0_esp32s31_mdl_archives.txt) / [files](evidence/k0_esp32s31_mdl_files.txt)
+  - 新极简宿主报告：[k0_esp32s31_kernel_summary.txt](evidence/k0_esp32s31_kernel_summary.txt) / [archives](evidence/k0_esp32s31_kernel_archives.txt) / [files](evidence/k0_esp32s31_kernel_files.txt)
+
+### 6.1 新旧固件 Flash / IRAM / DRAM / BSS / PSRAM 对照
+
+| 指标 | 旧参考宿主 `esp32s31_mdl` | 新极简宿主 `esp32s31_kernel` (K0) | 变化 |
+|---|---|---|---|
+| **BIN 文件大小（烧录镜像）** | `814,848 B` (`795.75 KiB`) | **`233,232 B` (`227.77 KiB`)** | **`-581,616 B (-71.38%)`**，满足 `<= 350 KiB` 初始目标 |
+| **Flash 静态占用** | `736,022 B`（`.text` 470,586 / `.rodata` 264,876） | **`171,694 B`**（`.text` 116,590 / `.rodata` 54,544） | **`-564,328 B (-76.67%)`** |
+| **DIRAM 静态占用**（总 503,744 B） | `227,536 B` (`45.17%`) | **`68,526 B` (`13.60%`)** | **`-159,010 B (-69.88%)`** |
+| ├ IRAM `.text` | `67,254 B` | `50,716 B` | `-16,538 B` |
+| ├ DRAM `.data` | `11,458 B` | `10,706 B` | `-752 B` |
+| └ DRAM `.bss` | `148,824 B` | **`7,104 B`** | **`-141,720 B (-95.23%)`** |
+| **DIRAM 链接后剩余空间** | `276,208 B` | **`435,218 B` (`425.02 KiB`)** | **`+159,010 B (+57.57%)`** |
+| **LP SRAM** | `24 B` / `32,768 B` | `24 B` / `32,768 B` | 持平 |
+| **PSRAM / 启动后最大连续可执行块** | 实测 `iram_largest=155,648 B`、`psram_free=15,800,992 B` | 宿主静态 PSRAM 占 `0 B`；已实现 `mem`/`json` 输出 `boot_memory.iram_exec_largest`，真机实测待刷机授权（`UNVERIFIED / BLOCKED`） | — |
+
+### 6.2 禁止静态携带项 ELF 符号与字符串审计
+
+对 `esp32s31_kernel.elf` 执行全量 `riscv32-esp-elf-nm` 符号扫描 + 原始二进制 ASCII 字符串扫描（14 项：`lv_obj_`, `lv_display_`, `lv_indev_`, `lv_font_montserrat`, `lvgl`, `springboard`, `gt1151`, `ws2812`, `st7262`, `es8389`, `app_handwrite`, `app_rgb_lab`, `smart_pad`, `esp_lcd_new_rgb_panel`），结果：**符号命中 0、字符串命中 0（`clean=true`）**。
