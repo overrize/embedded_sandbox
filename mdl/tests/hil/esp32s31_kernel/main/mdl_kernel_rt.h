@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "mdl_format.h"
+
 #define MDL_KERNEL_MAX_SLOTS      32
 #define MDL_KERNEL_MAX_DICT_BYTES 256
 #define MDL_KERNEL_MAX_PARAMS     16
@@ -46,9 +48,21 @@ typedef struct {
     uint32_t flash_persist_free;
 } mdl_mem_snapshot_t;
 
+typedef void (*mdl_slot_reclaim_hook_t)(int slot);
+
 void mdl_kernel_init(void);
 void mdl_kernel_set_console_writer(void (*writer)(const char *data, size_t len));
 void mdl_kernel_puts(const char *s);
+void mdl_kernel_register_reclaim_hook(mdl_slot_reclaim_hook_t hook);
+
+/* Query current caller slot from inside a module worker task (-1 if host). */
+int  mdl_kernel_current_slot(void);
+bool mdl_kernel_slot_has_resource(int slot, uint8_t kind, uint8_t id);
+bool mdl_kernel_slot_is_running(int slot);
+const char *mdl_kernel_slot_name(int slot);
+
+/* Post an event to a module's independent worker task (non-blocking, safe from K3/K2). */
+bool mdl_kernel_post_event(int slot, const mdl_event_t *evt);
 
 bool mdl_kernel_load_image(const uint8_t *image, size_t len, bool persist,
                            char *err_buf, size_t err_cap);

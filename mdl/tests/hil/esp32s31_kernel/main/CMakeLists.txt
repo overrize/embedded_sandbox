@@ -4,6 +4,8 @@ idf_component_register(
     SRCS
         "app_main.c"
         "mdl_kernel_rt.c"
+        "mdl_k1_lifecycle.c"
+        "mdl_k1_trap.c"
         "mdl_persist_esp.c"
         "${MDL_ROOT}/core/crc32.c"
         "${MDL_ROOT}/arch/rv32/reloc_rv32.c"
@@ -27,3 +29,6 @@ idf_component_register(
         spi_flash
         esp_mm
 )
+
+# K1: intercept synchronous CPU exceptions from module worker tasks without resetting host
+target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=xt_unhandled_exception")

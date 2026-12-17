@@ -172,3 +172,16 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
 ### 6.2 禁止静态携带项 ELF 符号与字符串审计
 
 对 `esp32s31_kernel.elf` 执行全量 `riscv32-esp-elf-nm` 符号扫描 + 原始二进制 ASCII 字符串扫描（14 项：`lv_obj_`, `lv_display_`, `lv_indev_`, `lv_font_montserrat`, `lvgl`, `springboard`, `gt1151`, `ws2812`, `st7262`, `es8389`, `app_handwrite`, `app_rgb_lab`, `smart_pad`, `esp_lcd_new_rgb_panel`），结果：**符号命中 0、字符串命中 0（`clean=true`）**。
+
+---
+
+## 7. K1 RV32 模块隔离与生命周期监督实现与硬件边界（2026-12-17）
+
+- **状态分级**：
+  - `IMPLEMENTED`：每模块独立 FreeRTOS worker task（4 KiB 栈 + 队列 + TLS 槽位识别）、锁外业务执行（`s_rt_mtx` 绝不在 `module_init/cmd/event` 期间持有）、有界初始化超时（`2000 ms` 自动回滚）、Supervisor Watchdog（`100 ms` 巡检、`3000 ms` 死循环强杀与全资源回收）、`--wrap=xt_unhandled_exception` 同步异常无复位拦截恢复、ASSIST_DEBUG 硬件栈越界保护；详见实查报告 [k1_rv32_isolation_analysis.md](k1_rv32_isolation_analysis.md)。
+  - `BUILD_PASS`：`esp32s31_kernel.bin` 编译链接通过（`236,976 B = 231.42 KiB <= 350 KiB`，`__wrap_xt_unhandled_exception` 位于 IRAM `0x2f0022e8`）；4 个故障/挂起测试模块（`k1_fault_null` / `k1_fault_illegal` / `k1_hang_init` / `k1_hang_cmd`）全部 RV32 交叉编译打包通过。
+  - `MOCK_PASS`：宿主机单元测试 `mdl/tests/hil/esp32s31_kernel/host_tests/test_k1_lifecycle.c`（超时、喂狗续期、合法休眠豁免、故障归属分类、单次回收、u32 滴答回绕）**4/4 PASS**。
+  - `HIL_PASS`：**`BLOCKED`**（真机验证需要刷写 `esp32s31_kernel` 并运行故障/死循环模块，当前授权禁止刷写 `factory` 与执行可能复位的异常测试）。
+- **硬件与 IDF 诚实限制声明**：
+  - ESP-IDF v6.1 在进入 `app_main()` 前已使用 `PMP_L` 锁定全部 16 个 PMP 槽位且 ESP32-S31 硬件不支持重叠 PMP 区域；FreeRTOS RV32 端口默认全 M-Mode 且不在任务切换时切换 `mstatus.MPP`/PMP CSR。
+  - 因此当前 K1 **不是 U-Mode + 动态 PMP 硬件写隔离沙箱**，`json` 字段诚实上报 `isolation_model: "per-task+hw-stack-guard+trap-recovery+watchdog (non-PMP-sandbox)"`，未将可信插件夸大为硬件写沙箱。
