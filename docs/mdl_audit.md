@@ -195,3 +195,13 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   - `BUILD_PASS`：集成进 `esp32s31_kernel` 并导出 `services` 控制台命令与 JSON 字段，`esp32s31_kernel.bin` 编译链接通过（`241,312 B = 235.66 KiB <= 350 KiB`）。
   - `MOCK_PASS`：宿主机全边界单元测试 [test_k2_service.c](../mdl/tests/hil/esp32s31_kernel/host_tests/test_k2_service.c) **7/7 PASS**（涵盖：注册/查询/值拷贝隔离验证、版本不匹配与依赖缺失、提供者卸载 `PROVIDER_GONE` 与崩溃 `PROVIDER_CRASHED`、独立升级导致旧句柄 `STALE_HANDLE`、2 跳与 3 跳循环依赖 DFS 拒绝 `CYCLE`、超时 `TIMEOUT` 与超长载荷拦截、pub/sub 背压与退订清理）。
   - `HIL_PASS`：**`BLOCKED`**（等待授权刷写 `esp32s31_kernel` 后上板验证）。
+
+---
+
+## 9. K3 通用两段式动态中断路由器（2026-12-17）
+
+- **状态分级**：
+  - `IMPLEMENTED`：新增 [mdl_irq_api.h](../mdl/host/mdl_irq_api.h)、便携路由核心 [mdl_irq_router.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_irq_router.c) 与 ESP32-S31 IRAM Top-Half 硬件绑定 [mdl_irq_esp.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_irq_esp.c)。宿主独占 GPIO IRQ、Hardware Timer（独立 `gptimer` 池）与 DMA completion 中断入口，IRAM Top-Half 仅记录微秒时间戳、清中断状态、按 `COALESCE` / `DROP_OLDEST` / `DROP_NEWEST` 策略写入环形缓冲并 `xTaskNotifyFromISR` 唤醒 Bottom-Half 派发器投递至模块自身 K1 worker task 执行 `module_event()`，**严禁在宿主 ISR 执行任何模块代码**；模块卸载或崩溃时经 K1 reclaim hook 自动停表、摘除 GPIO ISR 并回收路由表。
+  - `BUILD_PASS`：集成进 `esp32s31_kernel` 并导出 `irqs` 控制台命令，`esp32s31_kernel.bin` 编译链接通过（`249,392 B = 243.55 KiB <= 350 KiB`）。
+  - `MOCK_PASS`：宿主机单元测试 [test_k3_irq_router.c](../mdl/tests/hil/esp32s31_kernel/host_tests/test_k3_irq_router.c) **4/4 PASS**（GPIO IRQ 两段路由与冲突拒绝、Hardware Timer 最小周期护栏与 5 连发 `COALESCE` 合并计数、DMA `DROP_OLDEST` vs `DROP_NEWEST` 背压、模块退出/崩溃自动全硬件回收且不影响相邻槽）。
+  - `HIL_PASS`：**`BLOCKED`**（等待授权刷写 `esp32s31_kernel` 后上板验证）。

@@ -22,6 +22,7 @@
 #include "mdl_dict_v1.h"
 #include "mdl_k1_lifecycle.h"
 #include "mdl_k1_trap.h"
+#include "mdl_irq_esp.h"
 #include "mdl_kernel_ext.h"
 #include "mdl_persist_esp.h"
 #include "mdl_service.h"
@@ -982,6 +983,8 @@ void mdl_kernel_init(void)
         .user_ctx      = NULL,
     };
     mdl_svc_broker_init(&svc_ops);
+    mdl_irq_esp_init();
+    s_host_api_ext.irq = mdl_irq_esp_get_api();
     mdl_k1_trap_init(k1_fault_trampoline);
     mdl_persist_init();
     if (s_supervisor_task == NULL) {

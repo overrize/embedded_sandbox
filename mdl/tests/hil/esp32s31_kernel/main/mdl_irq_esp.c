@@ -1,0 +1,286 @@
+#include "mdl_irq_esp.h"
+
+#include <inttypes.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "driver/gpio.h"
+#include "driver/gptimer.h"
+#include "esp_attr.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "mdl_format.h"
+#include "mdl_irq_router.h"
+#include "mdl_kernel_rt.h"
+
+/* Whitelisted board GPIO mapping (identical to mdl_kernel_rt.c, device-agnostic) */
+static const int s_wl_gpio_num[] = {37, 46, 47, 0, 1, 58, 59};
+static const bool s_wl_hard_owned[] = {false, false, false, false, false, true, true};
+#define WL_GPIO_COUNT ((int)(sizeof(s_wl_gpio_num) / sizeof(s_wl_gpio_num[0])))
+
+static TaskHandle_t s_bh_task = NULL;
+static bool s_gpio_isr_service_installed = false;
+static gptimer_handle_t s_timers[MDL_IRQ_MAX_ROUTES];
+static volatile int s_dma_route_map[4] = {-1, -1, -1, -1};
+static int s_route_gpio_num[MDL_IRQ_MAX_ROUTES];
+
+/* ---- Top Half ISRs (Host-owned, IRAM-safe, ZERO untrusted module code!) ---- */
+
+static void IRAM_ATTR wake_bh_from_isr(int route_id, int owner_slot, void *ctx)
+{
+    (void)owner_slot; (void)ctx;
+    if (s_bh_task != NULL && route_id >= 0 && route_id < 32) {
+        BaseType_t hpw = pdFALSE;
+        xTaskNotifyFromISR(s_bh_task, (1u << (unsigned)route_id), eSetBits, &hpw);
+        if (hpw == pdTRUE) {
+            portYIELD_FROM_ISR();
+        }
+    }
+}
+
+static void IRAM_ATTR gpio_top_half_isr(void *arg)
+{
+    int route_id = (int)(intptr_t)arg;
+    if (route_id < 0 || route_id >= MDL_IRQ_MAX_ROUTES) return;
+    int gnum = s_route_gpio_num[route_id];
+    uint32_t level = (uint32_t)gpio_get_level((gpio_num_t)gnum);
+    uint32_t ts_us = (uint32_t)esp_timer_get_time();
+    (void)mdl_irq_router_top_half_isr(route_id, ts_us, level);
+}
+
+static bool IRAM_ATTR timer_top_half_isr(gptimer_handle_t timer,
+                                         const gptimer_alarm_event_data_t *edata,
+                                         void *user_ctx)
+{
+    (void)timer; (void)edata;
+    int route_id = (int)(intptr_t)user_ctx;
+    uint32_t ts_us = (uint32_t)esp_timer_get_time();
+    (void)mdl_irq_router_top_half_isr(route_id, ts_us, 1u);
+    return false;
+}
+
+void IRAM_ATTR mdl_irq_esp_notify_dma_done_isr(uint8_t dma_ch, uint32_t bytes_done)
+{
+    if (dma_ch >= 4u) return;
+    int route_id = s_dma_route_map[dma_ch];
+    if (route_id < 0) return;
+    uint32_t ts_us = (uint32_t)esp_timer_get_time();
+    (void)mdl_irq_router_top_half_isr(route_id, ts_us, bytes_done);
+}
+
+/* ---- Hardware arm / disarm callbacks ---- */
+
+static int hw_arm_gpio(int route_id, int pin_idx, uint8_t edge, void *ctx)
+{
+    (void)ctx;
+    if (pin_idx < 0 || pin_idx >= WL_GPIO_COUNT || s_wl_hard_owned[pin_idx]) return -1;
+    if (!s_gpio_isr_service_installed) {
+        esp_err_t err = gpio_install_isr_service(0);
+        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) return -1;
+        s_gpio_isr_service_installed = true;
+    }
+
+    gpio_num_t g = (gpio_num_t)s_wl_gpio_num[pin_idx];
+    gpio_int_type_t itype = GPIO_INTR_DISABLE;
+    if (edge == MDL_EDGE_RISING)       itype = GPIO_INTR_POSEDGE;
+    else if (edge == MDL_EDGE_FALLING) itype = GPIO_INTR_NEGEDGE;
+    else if (edge == MDL_EDGE_BOTH)    itype = GPIO_INTR_ANYEDGE;
+    else return -1;
+
+    gpio_config_t cfg = {
+        .pin_bit_mask = (1ULL << (unsigned)g),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = itype,
+    };
+    if (gpio_config(&cfg) != ESP_OK) return -1;
+    s_route_gpio_num[route_id] = (int)g;
+    if (gpio_isr_handler_add(g, gpio_top_half_isr, (void *)(intptr_t)route_id) != ESP_OK) {
+        return -1;
+    }
+    return 0;
+}
+
+static void hw_disarm_gpio(int route_id, int pin_idx, void *ctx)
+{
+    (void)route_id; (void)ctx;
+    if (pin_idx < 0 || pin_idx >= WL_GPIO_COUNT || s_wl_hard_owned[pin_idx]) return;
+    gpio_num_t g = (gpio_num_t)s_wl_gpio_num[pin_idx];
+    gpio_set_intr_type(g, GPIO_INTR_DISABLE);
+    gpio_isr_handler_remove(g);
+}
+
+static int hw_arm_timer(int route_id, uint32_t period_us, void *ctx)
+{
+    (void)ctx;
+    if (route_id < 0 || route_id >= MDL_IRQ_MAX_ROUTES || s_timers[route_id] != NULL) return -1;
+    gptimer_handle_t t = NULL;
+    gptimer_config_t cfg = {
+        .clk_src = GPTIMER_CLK_SRC_DEFAULT,
+        .direction = GPTIMER_COUNT_UP,
+        .resolution_hz = 1000000,
+    };
+    if (gptimer_new_timer(&cfg, &t) != ESP_OK) return -1;
+    gptimer_event_callbacks_t cbs = {.on_alarm = timer_top_half_isr};
+    if (gptimer_register_event_callbacks(t, &cbs, (void *)(intptr_t)route_id) != ESP_OK) {
+        gptimer_del_timer(t);
+        return -1;
+    }
+    gptimer_alarm_config_t alarm = {
+        .alarm_count = period_us,
+        .reload_count = 0,
+        .flags.auto_reload_on_alarm = true,
+    };
+    if (gptimer_set_alarm_action(t, &alarm) != ESP_OK ||
+        gptimer_enable(t) != ESP_OK ||
+        gptimer_start(t) != ESP_OK) {
+        gptimer_del_timer(t);
+        return -1;
+    }
+    s_timers[route_id] = t;
+    return 0;
+}
+
+static void hw_disarm_timer(int route_id, void *ctx)
+{
+    (void)ctx;
+    if (route_id < 0 || route_id >= MDL_IRQ_MAX_ROUTES || s_timers[route_id] == NULL) return;
+    gptimer_handle_t t = s_timers[route_id];
+    s_timers[route_id] = NULL;
+    gptimer_stop(t);
+    gptimer_disable(t);
+    gptimer_del_timer(t);
+}
+
+static int hw_arm_dma(int route_id, uint8_t dma_ch, void *ctx)
+{
+    (void)ctx;
+    if (dma_ch >= 4u) return -1;
+    s_dma_route_map[dma_ch] = route_id;
+    return 0;
+}
+
+static void hw_disarm_dma(int route_id, uint8_t dma_ch, void *ctx)
+{
+    (void)route_id; (void)ctx;
+    if (dma_ch >= 4u) return;
+    s_dma_route_map[dma_ch] = -1;
+}
+
+/* ---- Bottom-Half dispatcher task (drains rings -> posts to module K1 worker task) ---- */
+
+static void irq_bh_dispatcher_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        uint32_t bits = 0;
+        if (xTaskNotifyWait(0u, 0xFFFFFFFFu, &bits, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        for (int r = 0; r < MDL_IRQ_MAX_ROUTES; r++) {
+            if ((bits & (1u << (unsigned)r)) == 0u) continue;
+            int owner_slot = -1;
+            mdl_event_t ev;
+            while (mdl_irq_router_pop_event(r, &owner_slot, &ev)) {
+                (void)mdl_kernel_post_event(owner_slot, &ev);
+            }
+        }
+    }
+}
+
+/* ---- Module-facing K3 API bridge (enforces resource claims) ---- */
+
+static mdl_irq_handle_t api_attach_gpio(int pin_idx, uint8_t edge,
+                                        mdl_irq_backpressure_t policy, uint16_t queue_depth)
+{
+    int slot = mdl_kernel_current_slot();
+    if (slot < 0 || !mdl_kernel_slot_has_resource(slot, MDL_RES_KIND_GPIO, (uint8_t)pin_idx)) {
+        return MDL_IRQ_INVALID_HANDLE;
+    }
+    return mdl_irq_router_attach_gpio(slot, pin_idx, edge, policy, queue_depth);
+}
+
+static mdl_irq_handle_t api_attach_timer(uint32_t period_us,
+                                         mdl_irq_backpressure_t policy, uint16_t queue_depth)
+{
+    int slot = mdl_kernel_current_slot();
+    if (slot < 0) return MDL_IRQ_INVALID_HANDLE;
+    return mdl_irq_router_attach_timer(slot, period_us, policy, queue_depth);
+}
+
+static mdl_irq_handle_t api_attach_dma(uint8_t dma_channel,
+                                       mdl_irq_backpressure_t policy, uint16_t queue_depth)
+{
+    int slot = mdl_kernel_current_slot();
+    if (slot < 0) return MDL_IRQ_INVALID_HANDLE;
+    return mdl_irq_router_attach_dma(slot, dma_channel, policy, queue_depth);
+}
+
+static int api_detach(mdl_irq_handle_t handle)
+{
+    return mdl_irq_router_detach(mdl_kernel_current_slot(), handle);
+}
+
+static int api_get_stats(mdl_irq_handle_t handle, mdl_irq_stats_t *out_stats)
+{
+    return mdl_irq_router_get_stats(handle, out_stats);
+}
+
+static const mdl_irq_api_t s_irq_api = {
+    .attach_gpio  = api_attach_gpio,
+    .attach_timer = api_attach_timer,
+    .attach_dma   = api_attach_dma,
+    .detach       = api_detach,
+    .get_stats    = api_get_stats,
+};
+
+void mdl_irq_esp_init(void)
+{
+    memset(s_timers, 0, sizeof(s_timers));
+    for (int i = 0; i < 4; i++) s_dma_route_map[i] = -1;
+
+    mdl_irq_hw_ops_t ops = {
+        .hw_arm_gpio          = hw_arm_gpio,
+        .hw_disarm_gpio       = hw_disarm_gpio,
+        .hw_arm_timer         = hw_arm_timer,
+        .hw_disarm_timer      = hw_disarm_timer,
+        .hw_arm_dma           = hw_arm_dma,
+        .hw_disarm_dma        = hw_disarm_dma,
+        .wake_bottom_half_isr = wake_bh_from_isr,
+        .ctx                  = NULL,
+    };
+    mdl_irq_router_init(&ops);
+    mdl_kernel_register_reclaim_hook(mdl_irq_router_on_slot_reclaim);
+
+    if (s_bh_task == NULL) {
+        xTaskCreatePinnedToCore(irq_bh_dispatcher_task, "mdl_irq_bh", 3072, NULL,
+                                5, &s_bh_task, 0);
+    }
+}
+
+const mdl_irq_api_t *mdl_irq_esp_get_api(void)
+{
+    return &s_irq_api;
+}
+
+void mdl_irq_esp_print(void)
+{
+    mdl_irq_route_info_t list[MDL_IRQ_MAX_ROUTES];
+    int n = mdl_irq_router_list(list, MDL_IRQ_MAX_ROUTES);
+    char line[160];
+    for (int i = 0; i < n; i++) {
+        const char *sname = (list[i].source == MDL_IRQ_SRC_GPIO) ? "GPIO" :
+                            (list[i].source == MDL_IRQ_SRC_TIMER) ? "TIMER" : "DMA";
+        snprintf(line, sizeof(line),
+                 "irq[%d] %-5s param=%" PRIu32 " slot=%d fired=%" PRIu32 " deliv=%" PRIu32
+                 " merged=%" PRIu32 " drop=%" PRIu32 "\r\n",
+                 list[i].route_id, sname, list[i].param, list[i].owner_slot,
+                 list[i].stats.fired, list[i].stats.delivered,
+                 list[i].stats.merged, list[i].stats.dropped);
+        mdl_kernel_puts(line);
+    }
+    snprintf(line, sizeof(line), "%d active IRQ routes\r\n", n);
+    mdl_kernel_puts(line);
+}

@@ -7,6 +7,8 @@ idf_component_register(
         "mdl_k1_lifecycle.c"
         "mdl_k1_trap.c"
         "mdl_service.c"
+        "mdl_irq_router.c"
+        "mdl_irq_esp.c"
         "mdl_persist_esp.c"
         "${MDL_ROOT}/core/crc32.c"
         "${MDL_ROOT}/arch/rv32/reloc_rv32.c"
