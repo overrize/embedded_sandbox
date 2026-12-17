@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -529,6 +530,7 @@ class _FakeSerialPort:
         self._rx = bytearray()
         self.closed = False
         self._loaded = True
+        self._crc32 = "0x11111111"
 
     @property
     def in_waiting(self) -> int:
@@ -542,6 +544,12 @@ class _FakeSerialPort:
             cmd = data[4]
             if cmd in (mdl_proto.CMD_LOAD, mdl_proto.CMD_LOAD_PERSIST):
                 self._loaded = True
+                payload_len = struct.unpack_from("<I", data, 5)[0]
+                payload = data[9 : 9 + payload_len]
+                try:
+                    self._crc32 = parse_mdl_image(payload)["crc32"]
+                except Exception:
+                    self._crc32 = "0x00000000"
                 self._rx += mdl_proto.build_frame(mdl_proto.RESP_OK, b"loaded")
             elif cmd == mdl_proto.CMD_UNLOAD:
                 self._loaded = False
@@ -556,7 +564,7 @@ class _FakeSerialPort:
                     "build": "Sep 14 2026 12:00:00",
                     "max_slots": 4,
                     "slots": [
-                        {"i": 0, "state": "running", "name": "hello", "cmd": "", "text": 537001984, "claims": 1}
+                        {"i": 0, "state": "running", "name": "hello", "cmd": "", "text": 537001984, "claims": 1, "crc32": self._crc32}
                         if self._loaded else {"i": 0, "state": "empty"},
                         {"i": 1, "state": "empty"},
                         {"i": 2, "state": "empty"},

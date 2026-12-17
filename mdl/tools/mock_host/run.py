@@ -71,10 +71,10 @@ def main(argv=None) -> int:
     # the whole script if this particular compiler/platform combo
     # doesn't support it (e.g. some MinGW builds don't ship ASan).
     sanitized_cflags = cflags[:1] + ["-fsanitize=address,undefined"] + cflags[1:]
-    result = subprocess.run(sanitized_cflags, capture_output=True, text=True)
+    result = subprocess.run(sanitized_cflags, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if result.returncode != 0:
         print("(sanitizers unavailable on this toolchain, building without -fsanitize)", file=sys.stderr)
-        result = subprocess.run(cflags, capture_output=True, text=True)
+        result = subprocess.run(cflags, capture_output=True, text=True, encoding="utf-8", errors="replace")
 
     if result.returncode != 0:
         print("✗ compile failed:", file=sys.stderr)
@@ -92,7 +92,8 @@ def main(argv=None) -> int:
     # module whose module_init() is not supposed to complete.
     try:
         run_result = subprocess.run([str(exe)], capture_output=True,
-                                     text=True, timeout=MODULE_RUN_TIMEOUT_S)
+                                     text=True, encoding="utf-8", errors="replace",
+                                     timeout=MODULE_RUN_TIMEOUT_S)
     except subprocess.TimeoutExpired as e:
         print(f"module_init() still running after {MODULE_RUN_TIMEOUT_S}s -- "
                f"treating it as a resident module, not a hang.")

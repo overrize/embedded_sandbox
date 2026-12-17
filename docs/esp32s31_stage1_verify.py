@@ -14,6 +14,7 @@ Usage:
 """
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import pathlib
@@ -38,23 +39,61 @@ def require(cond: bool, msg: object) -> None:
         raise RuntimeError(str(msg))
 
 
+def _run_text(cmd: list[str]) -> str:
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+    )
+    return proc.stdout
+
+
+def git_provenance() -> dict:
+    commit = _run_text(["git", "rev-parse", "HEAD"]).strip()
+    status_porcelain = _run_text(["git", "status", "--porcelain"])
+    diff_head = _run_text(["git", "diff", "HEAD"])
+    dirty = bool(status_porcelain.strip())
+    dirty_hash = hashlib.sha256(
+        (status_porcelain + "\n---\n" + diff_head).encode("utf-8")
+    ).hexdigest()
+    return {
+        "git_commit": commit,
+        "git_dirty": dirty,
+        "dirty_diff_sha256": dirty_hash,
+    }
+
+
 def build_rv32(name: str, tmp: pathlib.Path, gcc: str) -> tuple[pathlib.Path, bytes, dict]:
     tool = get_target("esp32s31").toolchain
     obj, so, mdl = [tmp / (name + ext) for ext in (".o", ".so", ".mdl")]
     subprocess.run(
         [gcc, *tool.cflags, "-Imdl/core", "-Imdl/host", "-Imdl/spec",
          "-c", f"mdl/tests/modules/{name}/module.c", "-o", str(obj)],
-        check=True,
+        check=True, capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
-    subprocess.run([gcc, *tool.ldflags, str(obj), "-o", str(so)], check=True)
+    subprocess.run(
+        [gcc, *tool.ldflags, str(obj), "-o", str(so)],
+        check=True, capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
     subprocess.run(
         [sys.executable, "-B", "mdl/tools/packer.py", str(so), str(mdl), "--arch", "2"],
-        check=True,
+        check=True, capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     image = mdl.read_bytes()
     manifest = parse_mdl_image(image)
     require((manifest["arch"], manifest["abi_ver"], manifest["name"], manifest["cmd_name"]) == (2, 10, "k01_bench", "k01"), manifest)
     return mdl, image, manifest
+
+
+def percentile_nearest_rank(values: list[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    s = sorted(values)
+    idx = max(0, min(len(s) - 1, int((pct * len(s) + 99.999999) // 100) - 1))
+    return round(s[idx], 3)
 
 
 def slot_map(raw: dict) -> dict[str, tuple]:
@@ -81,9 +120,18 @@ def main() -> None:
             log.write(json.dumps(row, ensure_ascii=False) + "\n")
             log.flush()
 
-        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-        compiler = subprocess.check_output([gcc, "--version"], text=True).splitlines()[0]
-        rec(commit=commit, port=port, rounds=rounds, compiler=compiler)
+        prov = git_provenance()
+        commit = prov["git_commit"]
+        compiler = _run_text([gcc, "--version"]).splitlines()[0]
+        rec(
+            commit=commit,
+            git_dirty=prov["git_dirty"],
+            dirty_diff_sha256=prov["dirty_diff_sha256"],
+            port=port,
+            rounds=rounds,
+            compiler=compiler,
+            started_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        )
 
         tmp = pathlib.Path(td)
         good_path, good_bytes, good_manifest = build_rv32("k01_bench", tmp, gcc)
@@ -214,17 +262,30 @@ def main() -> None:
                         and rv["largest_block_bytes"] == base["memory_regions"][rk]["largest_block_bytes"],
                         f"Round {i} memory leak/frag in {rk}: base={base['memory_regions'][rk]} cur={rv}",
                     )
-                if i <= 5 or i % 50 == 0 or i == rounds:
-                    rec(
-                        round=i,
-                        transfer_ms=p_res["timing_ms"]["transfer"],
-                        push_total_ms=p_res["timing_ms"]["total"],
-                        unload_total_ms=u_res["timing_ms"]["total"],
-                        uptime_ms=end["uptime_ms"],
-                        hb=end["heartbeat_1khz"],
-                        iram_free=end["memory_regions"]["iram"]["free_bytes"],
-                        iram_largest=end["memory_regions"]["iram"]["largest_block_bytes"],
-                    )
+                cur_neighbors = slot_map(end)
+                neighbor_state = {
+                    k: {"state": v[0], "crc32": v[1], "text_addr": v[2]}
+                    for k, v in sorted(cur_neighbors.items())
+                }
+                rec(
+                    record_type="round",
+                    round=i,
+                    timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    module_crc32=p_res["data"]["module"]["crc32"].upper(),
+                    transfer_ms=p_res["timing_ms"]["transfer"],
+                    push_total_ms=p_res["timing_ms"]["total"],
+                    unload_total_ms=u_res["timing_ms"]["total"],
+                    iram_free=end["memory_regions"]["iram"]["free_bytes"],
+                    iram_largest=end["memory_regions"]["iram"]["largest_block_bytes"],
+                    dma_free=end["memory_regions"]["dma"]["free_bytes"],
+                    psram_free=end["memory_regions"]["psram"]["free_bytes"],
+                    psram_largest=end["memory_regions"]["psram"]["largest_block_bytes"],
+                    heartbeat=end["heartbeat_1khz"],
+                    uptime=end["uptime_ms"],
+                    persist_bank=end["persist_bank"],
+                    neighbor_state=neighbor_state,
+                    assertion_result="PASS",
+                )
                 if i % 100 == 0 or i == rounds:
                     print(f"[{i}/{rounds}] transfer_p50={statistics.median(transfer_ms_list):.2f}ms "
                           f"uptime={end['uptime_ms']}ms hb_drops={end['heartbeat_1khz']['over_1100us']} "
@@ -232,20 +293,33 @@ def main() -> None:
 
             final = dev.inspect()
             check_invariants(final, allow_k01=False)
-            s_tx = sorted(transfer_ms_list)
-            s_pt = sorted(push_total_ms_list)
-            s_ut = sorted(unload_total_ms_list)
-            p95_idx = (95 * len(s_tx) - 1) // 100
             summary = {
                 "commit": commit,
+                "git_dirty": prov["git_dirty"],
+                "dirty_diff_sha256": prov["dirty_diff_sha256"],
                 "firmware_build": final["firmware_build"],
                 "app_elf_sha256": final["app_elf_sha256"],
                 "rounds": rounds,
                 "rollback_checks_passed": rollback_ok,
                 "absent_unload_rejected": True,
-                "transfer_ms": {"p50": round(statistics.median(s_tx), 3), "p95": round(s_tx[p95_idx], 3), "max": round(max(s_tx), 3)},
-                "push_total_ms": {"p50": round(statistics.median(s_pt), 3), "p95": round(s_pt[p95_idx], 3)},
-                "unload_total_ms": {"p50": round(statistics.median(s_ut), 3), "p95": round(s_ut[p95_idx], 3)},
+                "transfer_ms": {
+                    "p50": round(statistics.median(transfer_ms_list), 3),
+                    "p95": percentile_nearest_rank(transfer_ms_list, 95),
+                    "p99": percentile_nearest_rank(transfer_ms_list, 99),
+                    "max": round(max(transfer_ms_list), 3),
+                },
+                "push_total_ms": {
+                    "p50": round(statistics.median(push_total_ms_list), 3),
+                    "p95": percentile_nearest_rank(push_total_ms_list, 95),
+                    "p99": percentile_nearest_rank(push_total_ms_list, 99),
+                    "max": round(max(push_total_ms_list), 3),
+                },
+                "unload_total_ms": {
+                    "p50": round(statistics.median(unload_total_ms_list), 3),
+                    "p95": percentile_nearest_rank(unload_total_ms_list, 95),
+                    "p99": percentile_nearest_rank(unload_total_ms_list, 99),
+                    "max": round(max(unload_total_ms_list), 3),
+                },
                 "k01_p50_cycles": k01_cycles,
                 "free_delta": {k: final["memory_regions"][k]["free_bytes"] - base["memory_regions"][k]["free_bytes"]
                                for k in base["memory_regions"]},

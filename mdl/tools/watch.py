@@ -82,6 +82,8 @@ def find_step(msg: str) -> None:
 
 
 def run(cmd, **kw):
+    kw.setdefault("encoding", "utf-8")
+    kw.setdefault("errors", "replace")
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
 
 

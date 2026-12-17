@@ -20,6 +20,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from typing import Any
@@ -302,7 +303,7 @@ class P0ReliabilityTests(unittest.TestCase):
                 [sys.executable, str(REPO_ROOT / "mdl" / "tools" / "watch.py"),
                  str(mod_dir), "--port", "COM_NONEXISTENT_999", "--once", "--no-mock",
                  "--gcc", str(fake_gcc)],
-                capture_output=True, text=True,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
             )
             self.assertNotEqual(proc.returncode, 0,
                                 f"watch.py --once must return non-zero on compile error! stdout={proc.stdout!r}")
@@ -315,7 +316,7 @@ class P0ReliabilityTests(unittest.TestCase):
             proc = subprocess.run(
                 [sys.executable, str(REPO_ROOT / "mdl" / "tools" / "watch.py"),
                  str(mdl_file), "--port", "COM_NONEXISTENT_999"],
-                capture_output=True, text=True,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
             )
             self.assertNotEqual(proc.returncode, 0,
                                 f"watch.py prebuilt push must return non-zero on port open failure! stdout={proc.stdout!r}")
@@ -394,6 +395,142 @@ class P0ReliabilityTests(unittest.TestCase):
         for _ in range(25):
             snap = dev.inspect()
             self.assertEqual(snap["arch_id"], 2)
+
+    # ---- S1.1: Missing CRC / ambiguous identity / missing persisted_modules / unknown capability / GBK ----
+
+    def test_16_push_readback_missing_crc_returns_outcome_unknown(self) -> None:
+        img = build_synthetic_mdl_image(name="demo_mod", arch=MDL_ARCH_RV32, abi_ver=10)
+        slot_no_crc = {"i": 0, "state": "RUNNING", "name": "demo_mod", "text": 789000000, "persisted": False}
+
+        def responder(raw: bytes) -> bytes:
+            if raw.startswith(b"json"):
+                return _make_s31_json([slot_no_crc])
+            if raw.startswith(proto.MAGIC):
+                return proto.build_frame(proto.RESP_OK, b"")
+            return b"> "
+
+        port = ScriptedSerialPort(responder)
+        dev = SerialDeviceTransport("COM_FAKE", 921600, target="esp32s31", timeout=0.3,
+                                    serial_factory=lambda *a, **kw: port)
+        h = MdlHarness(dev, dict_codec=self.codec)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "demo_mod.mdl"
+            p.write_bytes(img)
+            res = h.push(p, target="esp32s31", name="demo_mod")
+        self.assertFalse(res["ok"], f"Missing CRC32 on readback must NOT report ok=True: {res}")
+        self.assertEqual(res["error"]["code"], "outcome_unknown")
+        self.assertIs(res["error"]["details"].get("verified"), False)
+
+    def test_17_push_readback_running_ambiguous_identity_must_fail(self) -> None:
+        img = build_synthetic_mdl_image(name="demo_mod", arch=MDL_ARCH_RV32, abi_ver=10)
+        for bad_crc in ("", "   ", "unknown", "0x123", None):
+            slot_ambig = {
+                "i": 0, "state": "RUNNING", "name": "demo_mod",
+                "crc32": bad_crc, "text": 789000000, "persisted": False,
+            }
+
+            def responder(raw: bytes, slot=slot_ambig) -> bytes:
+                if raw.startswith(b"json"):
+                    return _make_s31_json([slot])
+                if raw.startswith(proto.MAGIC):
+                    return proto.build_frame(proto.RESP_OK, b"")
+                return b"> "
+
+            port = ScriptedSerialPort(responder)
+            dev = SerialDeviceTransport("COM_FAKE", 921600, target="esp32s31", timeout=0.3,
+                                        serial_factory=lambda *a, **kw: port)
+            h = MdlHarness(dev, dict_codec=self.codec)
+            with tempfile.TemporaryDirectory() as td:
+                p = Path(td) / "demo_mod.mdl"
+                p.write_bytes(img)
+                res = h.push(p, target="esp32s31", name="demo_mod")
+            self.assertFalse(res["ok"], f"Ambiguous CRC {bad_crc!r} must NOT succeed: {res}")
+            self.assertEqual(res["error"]["code"], "outcome_unknown")
+            self.assertIs(res["error"]["details"].get("verified"), False)
+
+    def test_18_push_persist_missing_persisted_manifest_is_outcome_unknown(self) -> None:
+        img = build_synthetic_mdl_image(name="demo_mod", arch=MDL_ARCH_RV32, abi_ver=10)
+        expected_crc = parse_mdl_image(img)["crc32"]
+        slot_ok = {"i": 0, "state": "RUNNING", "name": "demo_mod", "crc32": expected_crc, "text": 789000000, "persisted": True}
+        # Firmware JSON omits `persisted_modules` completely!
+        no_persist_manifest_json = (json.dumps({
+            "abi": 10,
+            "arch": 2,
+            "board": 2,
+            "build": "esp32s31-no-manifest",
+            "uptime_ms": 10000,
+            "max_slots": 32,
+            "stored": 1,
+            "memory_regions": {
+                "iram": {"total_bytes": 325672, "used_bytes": 126192, "free_bytes": 199480, "largest_block_bytes": 155648},
+            },
+            "slots": [slot_ok],
+            "fault": None,
+        }) + "\r\n> ").encode("utf-8")
+
+        def responder(raw: bytes) -> bytes:
+            if raw.startswith(b"json"):
+                return no_persist_manifest_json
+            if raw.startswith(proto.MAGIC):
+                return proto.build_frame(proto.RESP_OK, b"")
+            return b"> "
+
+        port = ScriptedSerialPort(responder)
+        dev = SerialDeviceTransport("COM_FAKE", 921600, target="esp32s31", timeout=0.3,
+                                    serial_factory=lambda *a, **kw: port)
+        h = MdlHarness(dev, dict_codec=self.codec)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "demo_mod.mdl"
+            p.write_bytes(img)
+            res = h.push(p, target="esp32s31", name="demo_mod", persist=True)
+        self.assertFalse(res["ok"], f"persist=True with missing persisted_modules must fail: {res}")
+        self.assertEqual(res["error"]["code"], "outcome_unknown")
+        self.assertEqual(res["error"]["details"].get("reason"), "missing_persisted_modules")
+
+    def test_19_unknown_device_capability_refuses_named_unload(self) -> None:
+        # Device reports neither `arch` nor `named_unload`, OR explicitly sets `named_unload: false`
+        for extra in ({}, {"arch": 2, "named_unload": False}):
+            doc = {
+                "abi": 10,
+                "build": "mystery-fw-v1",
+                "slots": [{"i": 0, "state": "RUNNING", "name": "mod_a", "crc32": "0xAABBCCDD"}],
+                **extra,
+            }
+            payload = (json.dumps(doc) + "\r\n> ").encode("utf-8")
+            port = ScriptedSerialPort(lambda raw, p=payload: p if raw.startswith(b"json") else b"unload ok\r\n> ")
+            dev = SerialDeviceTransport("COM_FAKE", 115200, target="esp32s31", timeout=0.3,
+                                        serial_factory=lambda *a, **kw: port)
+            h = MdlHarness(dev, dict_codec=self.codec)
+            res = h.unload("mod_a")
+            self.assertFalse(res["ok"], f"Unknown/unsupported capability must refuse named unload: {res}")
+            self.assertEqual(res["error"]["code"], "unsupported_named_unload")
+            self.assertFalse(any(tx.startswith(b"unload") for tx in port.tx_log),
+                             f"Must not send unload command when capability unknown: {port.tx_log}")
+
+    def test_20_subprocess_reader_zero_thread_exceptions_on_utf8_output(self) -> None:
+        thread_errors: list[Any] = []
+        orig_hook = threading.excepthook
+
+        def _capture_hook(args: Any) -> None:
+            thread_errors.append(args)
+
+        threading.excepthook = _capture_hook
+        try:
+            # watch.py prints UTF-8 '✗' (0xE2 0x9C 0x97) which triggers GBK UnicodeDecodeError if encoding is omitted
+            img = build_synthetic_mdl_image(name="utf8_test", arch=MDL_ARCH_ARMV7M, abi_ver=10)
+            with tempfile.TemporaryDirectory() as td:
+                mdl_file = Path(td) / "utf8_test.mdl"
+                mdl_file.write_bytes(img)
+                proc = subprocess.run(
+                    [sys.executable, str(REPO_ROOT / "mdl" / "tools" / "watch.py"),
+                     str(mdl_file), "--port", "COM_NONEXISTENT_999"],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("could not open", proc.stdout + proc.stderr)
+            self.assertEqual(thread_errors, [], f"Background reader thread raised exception: {thread_errors}")
+        finally:
+            threading.excepthook = orig_hook
 
 
 if __name__ == "__main__":

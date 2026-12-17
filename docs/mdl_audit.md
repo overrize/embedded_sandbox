@@ -115,3 +115,28 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   4. `P2-02` LuaTOS / MicroPython 同条件对照基准（需明确在 S31 或对照平台上刷写对照镜像的授权）；
   5. AT32F435（`P0-03/04/05/06`）与 QEMU（`P1-06`）整改（按当前优先级暂缓）。
 - **需用户明确授权的操作**：阶段二（`P0-01` + `P0-02`）的真机验证需要**重新烧录 ESP32-S31 `factory` app 分区（不擦 `mdl_store`）并在板上运行故障注入模块（非法写宿主内存、死循环）**，未经授权不会对板端执行刷写或故障测试。
+
+---
+
+## 5. S1.1 剩余可靠性问题关闭与 1000 轮逐轮取证（2026-12-17）
+
+- **状态分级**：`IMPLEMENTED` + `MOCK_PASS`（38/38 单元测试）+ `HIL_PASS`（ESP32-S31 非破坏性 1000 轮逐轮完整取证）
+- **基线提交**：`eefd74a699fb85d72b44e908029e0991cf5512bc`（运行期未提交 diff SHA256：`ae2144dacb607253fb3a5c55d0a2f2815dc504c6a8f8af34928c770deb4139ce`）
+
+### 5.1 修复项与验证矩阵
+
+| 项 | 修复内容 | 验证级别 | 证据 / 断言 |
+|---|---|---|---|
+| **S1.1-1** `push()` CRC 缺失与身份不明假成功 | `mdl/tools/harness/core.py`：`reported_crc` 缺失、空白或非 `0xXXXXXXXX` 格式时禁止返回 `verified=True`，统一返回 `ok=False, code="outcome_unknown"`（`details.verified=False`）；`persist=True` / `forget_persist=True` 时若 `persisted_modules` 清单缺失或持久化记录缺 `crc32` 同样返回 `outcome_unknown`；`transport.py` 收紧 `named_unload_supported` 对未知/显式禁用能力的拒绝 | `MOCK_PASS` + `HIL_PASS`（正常路径） | `test_p0_reliability.py` `test_08/16/17/18/19` + `test_harness.py` 共 **38/38 OK** |
+| **S1.1-2** Windows GBK `subprocess` 后台解码异常 | `watch.py`、`mock_host/run.py`、`test_p0_reliability.py`、`esp32s31_stage1_verify.py` 全部显式 `encoding="utf-8", errors="replace"`；单测挂钩 `threading.excepthook` 断言零后台线程异常 | `MOCK_PASS` | Windows 默认 GBK 环境运行 `test_20_subprocess_reader_zero_thread_exceptions_on_utf8_output` 等 38 项全通过，stderr 零异常 |
+| **S1.1-3** 1000 轮逐轮完整指标与独立统计 | 升级 `docs/esp32s31_stage1_verify.py` 逐轮输出全部 16 字段（`round`, `timestamp`, `module_crc32`, `transfer_ms`, `push_total_ms`, `unload_total_ms`, `iram_free`, `iram_largest`, `dma_free`, `psram_free`, `psram_largest`, `heartbeat`, `uptime`, `persist_bank`, `neighbor_state`, `assertion_result`）+ `git_commit`/`dirty_diff_sha256`；新增独立分析脚本 `docs/analyze_s31_evidence.py` | `HIL_PASS` | [s31_s1_1_1000r.jsonl](evidence/s31_s1_1_1000r.jsonl)<br>SHA256：`df8afe1c478c06719d2433156f6561689debe0084c773905923395455c82595b` |
+
+### 5.2 S1.1 独立原始日志统计结果（`analyze_s31_evidence.py`）
+
+- **固件标识**：`esp32s31-springboard-v2`（`app_elf_sha256=fd12acd7f`，未重刷、未改 Flash、3 个用户 App `app_handwrite`/`app_rgb_lab`/`smart_pad` 与 Bank 0 seq 3 零改动）
+- **逐轮校验**：`1000/1000` 轮字段齐全（16/16）、轮号连续 `1..1000`、全部 `assertion_result=="PASS"`、5/5 `-42` 回滚状态连续性验证通过
+- **独立计算分位数（ms）**：
+  - `transfer_ms`: min `31.0` / p50 `63.0` / p95 `110.0` / p99 `125.0` / max `141.0`
+  - `push_total_ms`: min `203.0` / p50 `250.0` / p95 `313.0` / p99 `344.0` / max `375.0`
+  - `unload_total_ms`: min `171.0` / p50 `250.0` / p95 `282.0` / p99 `313.0` / max `391.0`
+- **内存与心跳**：IRAM/DMA/PSRAM/Flash 全部 `0 B` 漂移；uptime `7083218 -> 7638660 ms` 严格单调；1 kHz 心跳在 555,441 ticks 内观测到 8 次 `>1100 µs` 抖动（最大 `1180 µs`，如实记录于原始日志）。

@@ -1069,8 +1069,29 @@ class MdlHarness:
                     timing_ms=timing,
                     details={"module": verified_mod},
                 )
-            reported_crc = str(verified_mod.get("crc32") or "").upper()
-            if reported_crc and expected_crc and reported_crc != expected_crc:
+            reported_crc = str(verified_mod.get("crc32") or "").strip().upper()
+            if not expected_crc or not reported_crc or not reported_crc.startswith("0X") or len(reported_crc) != 10:
+                return _err_resp(
+                    "push",
+                    code="outcome_unknown",
+                    message=(
+                        f"Module '{mod_name}' reports state='running', but device inspect() did not "
+                        f"provide an unambiguous CRC32 identity (reported={reported_crc!r}, expected={expected_crc!r}). "
+                        f"Cannot verify whether the newly pushed image is running."
+                    ),
+                    next_action="Upgrade device firmware to report per-slot crc32 or verify image identity manually.",
+                    exit_code=EXIT_DEVICE_ERROR,
+                    timing_ms=timing,
+                    details={
+                        "verified": False,
+                        "outcome_unknown": True,
+                        "reason": "missing_or_ambiguous_crc32",
+                        "expected_crc32": expected_crc,
+                        "reported_crc32": reported_crc or None,
+                        "module": verified_mod,
+                    },
+                )
+            if reported_crc != expected_crc:
                 return _err_resp(
                     "push",
                     code="crc_mismatch_after_push",
@@ -1081,9 +1102,27 @@ class MdlHarness:
                     next_action="Inspect device state and logs; replacement did not take effect.",
                     exit_code=EXIT_DEVICE_ERROR,
                     timing_ms=timing,
-                    details={"expected_crc32": expected_crc, "reported_crc32": reported_crc},
+                    details={"verified": False, "expected_crc32": expected_crc, "reported_crc32": reported_crc},
                 )
-            if persist and insp["data"].get("persisted_modules_reported"):
+            if persist:
+                if not insp["data"].get("persisted_modules_reported"):
+                    return _err_resp(
+                        "push",
+                        code="outcome_unknown",
+                        message=(
+                            f"Module '{mod_name}' was pushed with persist=True, but device inspect() "
+                            f"omitted the persisted_modules manifest; Flash persistence cannot be verified."
+                        ),
+                        next_action="Upgrade firmware to report persisted_modules or inspect Flash bank manually.",
+                        exit_code=EXIT_DEVICE_ERROR,
+                        timing_ms=timing,
+                        details={
+                            "verified": False,
+                            "outcome_unknown": True,
+                            "reason": "missing_persisted_modules",
+                            "expected_crc32": expected_crc,
+                        },
+                    )
                 p_match = next(
                     (pm for pm in insp["data"]["persisted_modules"] if pm.get("name") == mod_name),
                     None,
@@ -1099,10 +1138,29 @@ class MdlHarness:
                         next_action="Inspect Flash persist store and retry after checking available bytes.",
                         exit_code=EXIT_DEVICE_ERROR,
                         timing_ms=timing,
-                        details={"persisted_modules": insp["data"]["persisted_modules"]},
+                        details={"verified": False, "persisted_modules": insp["data"]["persisted_modules"]},
                     )
-                p_crc = str(p_match.get("crc32") or "").upper()
-                if p_crc and expected_crc and p_crc != expected_crc:
+                p_crc = str(p_match.get("crc32") or "").strip().upper()
+                if not p_crc or not p_crc.startswith("0X") or len(p_crc) != 10:
+                    return _err_resp(
+                        "push",
+                        code="outcome_unknown",
+                        message=(
+                            f"Persisted Flash record for '{mod_name}' has missing/ambiguous CRC32 "
+                            f"({p_crc!r}); persistence identity cannot be confirmed."
+                        ),
+                        next_action="Inspect Flash bank record and re-persist if needed.",
+                        exit_code=EXIT_DEVICE_ERROR,
+                        timing_ms=timing,
+                        details={
+                            "verified": False,
+                            "outcome_unknown": True,
+                            "reason": "missing_persisted_crc32",
+                            "expected_crc32": expected_crc,
+                            "persisted_record": p_match,
+                        },
+                    )
+                if p_crc != expected_crc:
                     return _err_resp(
                         "push",
                         code="persist_crc_mismatch",
@@ -1112,7 +1170,7 @@ class MdlHarness:
                         next_action="Inspect Flash bank status and re-persist if needed.",
                         exit_code=EXIT_DEVICE_ERROR,
                         timing_ms=timing,
-                        details={"expected_crc32": expected_crc, "persisted_crc32": p_crc},
+                        details={"verified": False, "expected_crc32": expected_crc, "persisted_crc32": p_crc},
                     )
 
         return _ok_resp(
@@ -1203,7 +1261,20 @@ class MdlHarness:
                     timing_ms=timing,
                     details={"active_modules": [m["name"] for m in post_insp["data"]["modules"]]},
                 )
-            if forget_persist and post_insp["data"].get("persisted_modules_reported"):
+            if forget_persist:
+                if not post_insp["data"].get("persisted_modules_reported"):
+                    return _err_resp(
+                        "unload",
+                        code="outcome_unknown",
+                        message=(
+                            f"Unloaded '{name}' with forget_persist=True, but post-unload inspect() "
+                            f"omitted persisted_modules manifest; Flash removal cannot be verified."
+                        ),
+                        next_action="Inspect Flash persist bank manually.",
+                        exit_code=EXIT_DEVICE_ERROR,
+                        timing_ms=timing,
+                        details={"verified": False, "outcome_unknown": True, "reason": "missing_persisted_modules"},
+                    )
                 still_in_flash = any(
                     pm.get("name") == name for pm in post_insp["data"]["persisted_modules"]
                 )
@@ -1215,7 +1286,7 @@ class MdlHarness:
                         next_action="Inspect Flash persist store and retry forget explicitly.",
                         exit_code=EXIT_DEVICE_ERROR,
                         timing_ms=timing,
-                        details={"persisted_modules": post_insp["data"]["persisted_modules"]},
+                        details={"verified": False, "persisted_modules": post_insp["data"]["persisted_modules"]},
                     )
             if before_neighbors is not None:
                 after_neighbors = self._neighbor_map(post_insp["data"], name)

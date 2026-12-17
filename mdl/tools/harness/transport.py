@@ -1279,10 +1279,10 @@ class SerialDeviceTransport(DeviceTransport):
             slots_out.append(entry)
 
         has_persisted_list = "persisted_modules" in doc and isinstance(doc.get("persisted_modules"), list)
-        named_unload_supported = bool(
-            doc.get("named_unload")
-            or (arch_reported and int(reported_arch) == MDL_ARCH_RV32)
-        )
+        if "named_unload" in doc:
+            named_unload_supported = bool(doc.get("named_unload"))
+        else:
+            named_unload_supported = bool(arch_reported and int(reported_arch) == MDL_ARCH_RV32)
         snap = {
             "transport": f"serial://{self.port}@{self.baud}",
             "arch_id": int(doc.get("arch", self.profile.arch_id)),
