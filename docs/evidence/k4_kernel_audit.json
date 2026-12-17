@@ -1,0 +1,86 @@
+{
+  "artifacts": {
+    "elf": {
+      "path": "mdl/tests/hil/esp32s31_kernel/build/esp32s31_kernel.elf",
+      "bytes": 6527416,
+      "kib": 6374.43,
+      "sha256": "305c8e963aee74eb711d2e5a442eb5cddd1877b298ac19f2da09264755870856"
+    },
+    "map": {
+      "path": "mdl/tests/hil/esp32s31_kernel/build/esp32s31_kernel.map",
+      "bytes": 3687105,
+      "kib": 3600.69,
+      "sha256": "244fd9ebbec102d6b928b2b689ad5ebb473bbea08033de59552ac9b098d444c3"
+    },
+    "bin": {
+      "path": "mdl/tests/hil/esp32s31_kernel/build/esp32s31_kernel.bin",
+      "bytes": 273872,
+      "kib": 267.45,
+      "sha256": "543f421b4f0575994670c2591061b1174c380734c4cfd746c922fe20d442481e"
+    }
+  },
+  "meets_350kib_target": true,
+  "idf_size_json": {
+    "version": "1.2",
+    "total_size": 273476,
+    "layout": [
+      {
+        "name": "Flash",
+        "total": 0,
+        "used": 206424,
+        "free": 0,
+        "parts": {
+          ".text": {
+            "size": 143940
+          },
+          ".rodata": {
+            "size": 61924
+          },
+          ".init_array": {
+            "size": 288
+          },
+          ".appdesc": {
+            "size": 256
+          },
+          ".tdata": {
+            "size": 16
+          }
+        }
+      },
+      {
+        "name": "DIRAM",
+        "total": 503744,
+        "used": 170924,
+        "free": 332820,
+        "parts": {
+          ".bss": {
+            "size": 103584
+          },
+          ".text": {
+            "size": 56138
+          },
+          ".data": {
+            "size": 11202
+          }
+        }
+      },
+      {
+        "name": "LP SRAM",
+        "total": 32768,
+        "used": 24,
+        "free": 32744,
+        "parts": {
+          ".rtc_reserved": {
+            "size": 24
+          }
+        }
+      }
+    ]
+  },
+  "forbidden_audit_kernel_elf": {
+    "forbidden_patterns_checked": 14,
+    "symbol_hits": {},
+    "string_hits": {},
+    "clean": true
+  }
+}

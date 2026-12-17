@@ -205,3 +205,47 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   - `BUILD_PASS`：集成进 `esp32s31_kernel` 并导出 `irqs` 控制台命令，`esp32s31_kernel.bin` 编译链接通过（`249,392 B = 243.55 KiB <= 350 KiB`）。
   - `MOCK_PASS`：宿主机单元测试 [test_k3_irq_router.c](../mdl/tests/hil/esp32s31_kernel/host_tests/test_k3_irq_router.c) **4/4 PASS**（GPIO IRQ 两段路由与冲突拒绝、Hardware Timer 最小周期护栏与 5 连发 `COALESCE` 合并计数、DMA `DROP_OLDEST` vs `DROP_NEWEST` 背压、模块退出/崩溃自动全硬件回收且不影响相邻槽）。
   - `HIL_PASS`：**`BLOCKED`**（等待授权刷写 `esp32s31_kernel` 后上板验证）。
+
+---
+
+## 10. K4 驱动动态化验证（WS2812 + GT1151）与上板刷写授权提案（2026-12-17）
+
+- **状态分级**：
+  - `IMPLEMENTED`：
+    - 宿主仅保留器件无关的总线原语：[mdl_bus_api.h](../mdl/host/mdl_bus_api.h) 与 [mdl_bus_esp.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_bus_esp.c)（仅提供通用 RMT 原始脉冲发射 `pulse_tx` 与既有通用 I2C 主机事务；按 `MDL_RES_GPIO`/`MDL_RES_I2C` 仲裁并随 K1 reclaim hook 自动释放硬件通道）。
+    - 标准化服务契约 [mdl_std_services.h](../mdl/host/mdl_std_services.h)（`led.rgb` v1.x、`input.touch` v1.x + `input.touch.evt`；宿主永不 include）。
+    - 真正动态化的器件驱动与消费应用：
+      - `ws2812_drv.mdl`（[ws2812_drv/module.c](../mdl/tests/modules/ws2812_drv/module.c)）：全部 GRB 字节序、300/900 ns 脉冲时序、320 µs 复位锁存与 `led.rgb` v1.0 服务归属驱动模块；
+      - `ws2812_rgb_order_drv.mdl`（[ws2812_rgb_order_drv/module.c](../mdl/tests/modules/ws2812_rgb_order_drv/module.c)）：RGB 字节序 / SK6812 时序热替换变体（`led.rgb` v1.1），证明不重编宿主即可切换器件协议；
+      - `gt1151_touch.mdl`（[gt1151_touch/module.c](../mdl/tests/modules/gt1151_touch/module.c)）：全部 `0x14` 地址、`0x8140`/`0x814E`/`0x8150` 寄存器协议与 K3 50 Hz 定时两段式驱动归属驱动模块，导出 `input.touch` v1.0 与 `input.touch.evt`；
+      - `app_touch_led_demo.mdl`（[app_touch_led_demo/module.c](../mdl/tests/modules/app_touch_led_demo/module.c)）：零硬件声明，仅通过 K2 标准化服务句柄消费 `input.touch` 与 `led.rgb`，并在驱动热替换后透明重获新代次句柄。
+  - `BUILD_PASS`：
+    - 完整 K0+K1+K2+K3+K4 极简宿主 `esp32s31_kernel.bin` 编译通过：**`273,872 B (267.45 KiB) <= 350 KiB`**（SHA256 `543f421b4f0575994670c2591061b1174c380734c4cfd746c922fe20d442481e`；Flash `206,424 B`，DIRAM 静态 `170,924 B` 含 K2 订阅队列 `.bss 103,584 B`，剩余 DIRAM `332,820 B`），证据：[k4_kernel_audit.json](evidence/k4_kernel_audit.json) / [k4_esp32s31_kernel_summary.txt](evidence/k4_esp32s31_kernel_summary.txt)。
+    - `esp32s31_kernel.elf` 14 项禁止模式（含 `ws2812`, `gt1151`, `lvgl`, `springboard`, `st7262`, `es8389`）静态审计：**符号命中 0、字符串命中 0（`forbidden_clean=true`）**。
+    - 全部 4 个 K4 RV32 模块交叉编译打包通过：`ws2812_drv.mdl`（`1268 B`, `0xB34E82A0`）、`ws2812_rgb_order_drv.mdl`（`1088 B`, `0xA92D3FD8`）、`gt1151_touch.mdl`（`1466 B`, `0x7EA8CD08`）、`app_touch_led_demo.mdl`（`1348 B`, `0xEC5F4F26`）。
+  - `MOCK_PASS`：
+    - K4 端到端动态驱动测试 [test_k4_dynamic_drivers.c](../mdl/tests/hil/esp32s31_kernel/host_tests/test_k4_dynamic_drivers.c) **ALL PASS**（安装自动注册服务、GRB 脉冲输出校验、热替换 RGB/SK6812 协议不影响 `gt1151_touch` 且消费应用自动重获句柄、K3 定时器触发 GT1151 读点清状态并驱动 LED、卸载驱动后服务与定时器资源完全回收）。
+    - 全量 Python Harness 单测回归 **38/38 OK**。
+  - `HIL_PASS`：**`BLOCKED`**（当前授权禁止重刷 `COM7` `factory` 分区；等待用户确认下述刷写方案后即可上板实测）。
+
+### 10.1 后续外设控制器（I2C / SPI / UART / ADC / RMT）动态安装边界评估
+
+- **应留在极简宿主（器件无关总线/DMA/时钟/仲裁原语）**：时钟树与电源域管理、引脚矩阵与排他资源仲裁、硬件 ISR 顶半部入口、DMA 通道与缓存一致性管理、通用总线事务原语（I2C master xfer、SPI full-duplex xfer、UART stream、ADC channel sample、RMT raw pulse tx）。
+- **应完全下沉为动态 `.mdl` 驱动**：所有外接芯片寄存器映射、I2C/SPI 从机地址与时序编码（WS2812/SK6812/GT1151/ES8389/ST7262/IMU/传感器）、初始化序列、滤波/校准状态机、标准化 K2 服务暴露与事件发布。
+- **边界结论**：只有需要直接操作特权 SoC 时钟/中断矩阵/DMA 描述符的**总线控制器本身**由极简宿主托管；其上一切外接器件协议、系统服务、UI 引擎、桌面与业务应用均可 100% 动态安装与热替换。
+
+### 10.2 上板验证刷写范围、兼容性、恢复方案与风险报告（待授权）
+
+- **刷写范围（仅刷新 `factory` app 分区，零擦除 Flash，零触碰 `mdl_store`）**：
+  - 仅写入 `0x10000`：`mdl/tests/hil/esp32s31_kernel/build/esp32s31_kernel.bin`（`273,872 B`，占 `factory 0x180000` 的 17%）。
+  - **不动** `0x2000` bootloader、`0x8000` 分区表、`0x9000` NVS、以及 **`0x190000`（256 KiB）`mdl_store`**！
+- **与现有 `mdl_store` 兼容性说明**：
+  - `esp32s31_kernel` 采用完全相同的 `partitions.csv` 与 `MDB1` 双 Bank 格式，开机时不会破坏 `mdl_store` 中现有 3 个持久化 App（`app_handwrite`, `app_rgb_lab`, `smart_pad`）。
+  - **重要兼容提示**：现有 3 个持久化 App 依赖旧 `esp32s31_mdl` 的静态 LVGL SpringBoard 扩展指针（`MDL_HOST_EXT_MAGIC = 0x4D554931`），在无 LVGL 的 `esp32s31_kernel` 上开机恢复时会在 `module_init()` 返回负值并被安全跳过（打印 `[kernel] skipped persisted MDL`），**不会修改或删除 Flash 中的 `mdl_store` 数据**。
+- **一键恢复原固件方案**：
+  - 仅向 `0x10000` 回刷未改动的参考固件 `mdl/tests/hil/esp32s31_mdl/build/esp32s31_mdl.bin`（`814,848 B`）：
+    `python -m esptool --chip esp32s31 -p COM7 -b 460800 --before default-reset --after hard-reset --no-stub write-flash 0x10000 mdl/tests/hil/esp32s31_mdl/build/esp32s31_mdl.bin`
+  - 恢复后，原有 LVGL SpringBoard 与 `mdl_store` 中保留的 3 个用户应用将自动恢复显示与运行。
+- **风险与缓解**：
+  1. K1 真机故障注入测试（`k1_fault_null`, `k1_fault_illegal`, `k1_hang_init`, `k1_hang_cmd`）首次在真机运行 `__wrap_xt_unhandled_exception`，若遇到未预见的 ESP-IDF 异常栈帧差异，最坏情况触发单次芯片复位（不会损毁 `mdl_store`）；
+  2. 刷写期间建议只加载 RAM-only 测试模块（`persist=False`），确保 `mdl_store` 始终保持只读完好，验收完毕后随时可一键回刷 `esp32s31_mdl.bin`。

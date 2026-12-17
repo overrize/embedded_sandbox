@@ -22,6 +22,7 @@
 #include "mdl_dict_v1.h"
 #include "mdl_k1_lifecycle.h"
 #include "mdl_k1_trap.h"
+#include "mdl_bus_esp.h"
 #include "mdl_irq_esp.h"
 #include "mdl_kernel_ext.h"
 #include "mdl_persist_esp.h"
@@ -984,7 +985,9 @@ void mdl_kernel_init(void)
     };
     mdl_svc_broker_init(&svc_ops);
     mdl_irq_esp_init();
+    mdl_bus_esp_init();
     s_host_api_ext.irq = mdl_irq_esp_get_api();
+    s_host_api_ext.bus = mdl_bus_esp_get_api();
     mdl_k1_trap_init(k1_fault_trampoline);
     mdl_persist_init();
     if (s_supervisor_task == NULL) {
@@ -1498,7 +1501,7 @@ void mdl_kernel_print_json(const mdl_hb_snapshot_t *hb)
 
     snprintf(buf, sizeof(buf),
              "{\"abi\":%u,\"arch\":%u,\"board\":%u,\"build\":\"esp32s31-kernel-v1\","
-             "\"kernel_profile\":\"k1-isolated-tasks\","
+             "\"kernel_profile\":\"k4-microkernel\","
              "\"isolation_model\":\"per-task+hw-stack-guard+trap-recovery+watchdog (non-PMP-sandbox)\","
              "\"named_unload\":true,\"app_elf_sha256\":\"%s\",\"uptime_ms\":%" PRIu32 ","
              "\"max_slots\":%d,\"stored\":%" PRIu32 ",",
