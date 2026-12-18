@@ -1,0 +1,329 @@
+{
+  "schema_version": "mdl.p4.k01_cross_runtime_offline.v1",
+  "ok": true,
+  "offline_only": true,
+  "serial_port_opened": false,
+  "board_mcu_measured": false,
+  "pc_speed_substituted_for_board": false,
+  "environment": {
+    "timestamp_utc": "2026-12-18T09:58:19Z",
+    "git_commit": "82d5796",
+    "git_dirty": true,
+    "os_platform": "Windows-11-10.0.26300-SP0",
+    "machine": "AMD64",
+    "cpu_count_logical": 16,
+    "python_version": "3.12.10 (tags/v3.12.10:0cc8128, Apr  8 2025, 12:21:36) [MSC v.1943 64 bit (AMD64)]"
+  },
+  "specification": {
+    "batch_n": 4096,
+    "warmup_batches": 10,
+    "timed_batches": 100,
+    "seeds": [
+      0,
+      1,
+      17,
+      8191
+    ],
+    "expected_digests": [
+      59650,
+      18762,
+      47994,
+      21952
+    ],
+    "arithmetic_width": "signed 32-bit int (int32_t); zero overflow; all / and % dividends >= 0",
+    "logging_excluded_from_timing": true,
+    "import_and_steady_state_separated": true
+  },
+  "arithmetic_bounds_proof": {
+    "ok": true,
+    "batch_n": 4096,
+    "seeds": [
+      0,
+      1,
+      17,
+      8191
+    ],
+    "expected_digests": [
+      59650,
+      18762,
+      47994,
+      21952
+    ],
+    "observed_digests": [
+      59650,
+      18762,
+      47994,
+      21952
+    ],
+    "digests_match": true,
+    "intermediate_bounds": {
+      "seed_mul_add": {
+        "min": 89,
+        "max": 892908
+      },
+      "x": {
+        "min": -4096,
+        "max": 4094
+      },
+      "e": {
+        "min": -17544,
+        "max": 17524
+      },
+      "sum_pre_clip": {
+        "min": -50311,
+        "max": 50007
+      },
+      "y_pre_clip": {
+        "min": -96743,
+        "max": 96539
+      },
+      "h_pre_mod": {
+        "min": 0,
+        "max": 2090655
+      }
+    },
+    "global_min": -96743,
+    "global_max": 2090655,
+    "fits_signed_int32_no_overflow": true,
+    "fits_micropython_30bit_small_int": true,
+    "fits_lua32_float_exact_int": true,
+    "all_div_mod_dividends_non_negative": true
+  },
+  "artifacts": {
+    "canonical_k01_mdl_c": {
+      "path": "mdl/tests/modules/k01_bench/module.c",
+      "size_bytes": 5661,
+      "sha256": "fa467d10249f97036ac88cdef9ef08ed225497acce4987494e19ffc4eee97442"
+    },
+    "canonical_workload_c": {
+      "path": "mdl/tests/hil/esp32s31_probe/main/workload.c",
+      "size_bytes": 566,
+      "sha256": "2e158ea2e5f461dcf0204b7c3fedab3a4d94dab0cc4bddb0a9427f65950c1553"
+    },
+    "static_c_driver": {
+      "path": "mdl/tests/bench/k01_cross_runtime/k01_static_c_driver.c",
+      "size_bytes": 6314,
+      "sha256": "1e13b273f2e699733d61d421e1abc46cbf714da885da9b980d39360338550855"
+    },
+    "luatos_workload_lua": {
+      "path": "mdl/tests/bench/k01_cross_runtime/luatos/k01_workload.lua",
+      "size_bytes": 1783,
+      "sha256": "b2e92a6792c54d9cfa41be890612cc82a2e1cbffef0f57efc24ebfd8f3161628"
+    },
+    "luatos_driver_lua": {
+      "path": "mdl/tests/bench/k01_cross_runtime/luatos/k01_bench_luatos.lua",
+      "size_bytes": 5391,
+      "sha256": "6e9061d95f0d0c9d1c281de0179f4363ae6f767a491de361f9d212af48616396"
+    },
+    "micropython_workload_py": {
+      "path": "mdl/tests/bench/k01_cross_runtime/micropython/k01_workload.py",
+      "size_bytes": 1806,
+      "sha256": "4639ce19104ff9a6142666bfe574141fca120f67d4852d40a39a2c734659e7fd"
+    },
+    "micropython_driver_py": {
+      "path": "mdl/tests/bench/k01_cross_runtime/micropython/k01_bench_mpy.py",
+      "size_bytes": 6510,
+      "sha256": "dc34a1932d4c68754dcc4125969fe52d8e97b776409f35f0b3c6e83252a14ef0"
+    }
+  },
+  "local_runtime_checks": {
+    "host_native_static_c": {
+      "status": "EXECUTED_HOST_NATIVE_OK",
+      "ok": true,
+      "compiler": "C:\\Users\\51771\\AppData\\Local\\Microsoft\\WinGet\\Packages\\BrechtSanders.WinLibs.POSIX.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe\\mingw64\\bin\\gcc.EXE",
+      "reused_workload_c": "mdl/tests/hil/esp32s31_probe/main/workload.c",
+      "is_board_mcu": false,
+      "not_board_warning": "Host PC native binary only; MUST NOT be used as ESP32-S31 MCU speed.",
+      "result": {
+        "runtime": "static_c",
+        "execution_env": "HOST_NATIVE_STATIC_C",
+        "is_board_mcu": false,
+        "batch_n": 4096,
+        "warmup_batches": 10,
+        "timed_batches": 100,
+        "import_us": null,
+        "logging_excluded_from_timing": true,
+        "seeds": [
+          0,
+          1,
+          17,
+          8191
+        ],
+        "expected_digests": [
+          59650,
+          18762,
+          47994,
+          21952
+        ],
+        "observed_digests": [
+          59650,
+          18762,
+          47994,
+          21952
+        ],
+        "digest_ok": true,
+        "fail_count": 0,
+        "steady_state_batch_us": {
+          "min": 12.2,
+          "avg": 12.606,
+          "p50": 12.2,
+          "p95": 15.51,
+          "max": 18.0
+        },
+        "steady_state_throughput": {
+          "batches_per_s_p50": 81967.13,
+          "points_per_s_p50": 335737368.99
+        }
+      }
+    },
+    "host_native_mdl_mock": {
+      "status": "EXECUTED_HOST_MOCK_OK",
+      "ok": true,
+      "execution_env": "HOST_NATIVE_MDL_MOCK",
+      "is_board_mcu": false,
+      "returncode": 0,
+      "init_seed0_digest_verified": true,
+      "timing_ms": {
+        "toolchain_probe_ms": 0.35,
+        "host_cache_ms": 1.563,
+        "compile_link_ms": 123.465,
+        "exec_ms": 53.956,
+        "total_ms": 181.844
+      }
+    },
+    "rv32_static_c_compile_only": {
+      "status": "RV32_COMPILE_ONLY_OK",
+      "ok": true,
+      "execution_env": "RV32_BUILD_ONLY_NO_BOARD",
+      "is_board_mcu": false,
+      "board_executed": false,
+      "compiler": "C:\\esp-tools\\tools\\riscv32-esp-elf\\esp-15.2.0_20251204\\riscv32-esp-elf\\bin\\riscv32-esp-elf-gcc.exe",
+      "compiler_version": "riscv32-esp-elf-gcc.exe (crosstool-NG esp-15.2.0_20251204) 15.2.0",
+      "obj_size_bytes": 1352,
+      "obj_sha256": "fb130c562c183d279d1d1a49df60a9a2cce3a5282b289640a3c3fd5cd9034ab7"
+    },
+    "desktop_cpython_mpy_sample": {
+      "status": "EXECUTED_DESKTOP_CPYTHON_OK",
+      "ok": true,
+      "execution_env": "DESKTOP_CPYTHON_INTERPRETER",
+      "is_board_mcu": false,
+      "not_board_warning": "Executed on desktop CPython interpreter for algorithmic digest & import/steady-state structure verification ONLY; MUST NOT be presented as MicroPython or ESP32-S31 MCU speed.",
+      "result": {
+        "runtime": "cpython_running_mpy_sample",
+        "implementation": "cpython",
+        "platform": "win32",
+        "execution_env": "DESKTOP_CPYTHON_INTERPRETER",
+        "is_board_mcu": false,
+        "batch_n": 4096,
+        "warmup_batches": 10,
+        "timed_batches": 100,
+        "logging_excluded_from_timing": true,
+        "import_timing_us": {
+          "cold_import_us": 1032.5,
+          "warm_reload_us": 540.3,
+          "heap_delta_bytes": null
+        },
+        "seeds": [
+          0,
+          1,
+          17,
+          8191
+        ],
+        "expected_digests": [
+          59650,
+          18762,
+          47994,
+          21952
+        ],
+        "observed_digests": [
+          59650,
+          18762,
+          47994,
+          21952
+        ],
+        "digest_ok": true,
+        "fail_count": 0,
+        "steady_state_batch_us": {
+          "min": 1050.5,
+          "avg": 1065.451,
+          "p50": 1058.25,
+          "p95": 1070.08,
+          "max": 1619.9
+        },
+        "steady_state_throughput": {
+          "batches_per_s_p50": 944.96,
+          "points_per_s_p50": 3870540.99
+        }
+      }
+    },
+    "micropython_runtime": {
+      "status": "MISSING_LOCAL_RUNTIME",
+      "ok": true,
+      "executed": false,
+      "is_board_mcu": false,
+      "probed_binaries": {
+        "micropython": null,
+        "mpy-cross": null
+      },
+      "note": "No local `micropython` executable installed; skipped without downloading dependencies."
+    },
+    "luatos_lua_runtime": {
+      "status": "MISSING_LOCAL_RUNTIME",
+      "ok": true,
+      "executed": false,
+      "is_board_mcu": false,
+      "probed_binaries": {
+        "luatos": null,
+        "lua": null,
+        "lua54": null,
+        "lua53": null,
+        "luac": null,
+        "luajit": null
+      },
+      "static_contract": {
+        "static_contract_ok": true,
+        "missing_workload_tokens": [],
+        "has_separate_import_and_reload": true,
+        "has_board_vs_desktop_env_split": true,
+        "no_logging_in_timed_window": true,
+        "no_logging_in_kernel": true,
+        "executed_in_lua_vm": false
+      },
+      "note": "No local Lua 5.3+ or LuatOS interpreter installed; static contract checked only (skipped execution without downloading dependencies)."
+    }
+  },
+  "board_hil_steps": {
+    "board_measured_in_p4": false,
+    "pc_speed_substituted_for_board": false,
+    "common_requirements": [
+      "Record exact SoC model, CPU clock MHz, firmware version/commit, and compiler/interpreter version.",
+      "Run K01 workload with batch_n=4096, seeds=[0,1,17,8191], expected=[59650,18762,47994,21952], 10 warmup + 100 timed trials.",
+      "Keep timing brackets strictly around `bench_run` (zero console/UART print inside timed loop).",
+      "Report import/load/flash latency separately from steady-state throughput (batch_us p50/p95/max & points/s)."
+    ],
+    "static_c_esp_idf": {
+      "status": "NOT_MEASURED_IN_P4",
+      "steps": [
+        "1. Reuse `mdl/tests/hil/esp32s31_probe` (which links `main/workload.c` directly at -O2) after explicit board flash authorization.",
+        "2. Measure incremental `idf.py build` (touch `workload.c`) + `esptool write-flash` + boot-to-ready time for edit-to-effective baseline.",
+        "3. Capture `K01_SUMMARY` (`elapsed_us`, `cycles`, `points_s`) from serial console and compare 1:1 against MDL `k01_bench.mdl` `k01 100`."
+      ]
+    },
+    "luatos_mcu": {
+      "status": "NOT_MEASURED_IN_P4",
+      "steps": [
+        "1. Deploy `mdl/tests/bench/k01_cross_runtime/luatos/k01_workload.lua` and `k01_bench_luatos.lua` to an authorized LuatOS target board (note exact SoC/clock if not ESP32-S31).",
+        "2. Measure script push-to-ready time separately from on-board `cold_import_us`, `warm_reload_us`, `heap_delta_bytes`, and 100-batch steady-state `steady_state_batch_us`.",
+        "3. Verify `execution_env == \"BOARD_LUATOS_MCU\"`, `digest_ok == true`, and `observed_digests == [59650, 18762, 47994, 21952]`."
+      ]
+    },
+    "micropython_mcu": {
+      "status": "NOT_MEASURED_IN_P4",
+      "steps": [
+        "1. Copy `mdl/tests/bench/k01_cross_runtime/micropython/k01_workload.py` (and optional `mpy-cross` compiled `k01_workload.mpy`) plus `k01_bench_mpy.py` to an authorized MicroPython board (note exact SoC/clock if not ESP32-S31).",
+        "2. Separately record PC `mpy-cross` time (if `.mpy`), serial upload time, and on-board JSON output (`cold_import_us`, `warm_reload_us`, `heap_delta_bytes`, 100-batch `steady_state_batch_us`).",
+        "3. Verify `execution_env == \"BOARD_MICROPYTHON_MCU\"`, `digest_ok == true`, and `observed_digests == [59650, 18762, 47994, 21952]`."
+      ]
+    }
+  }
+}

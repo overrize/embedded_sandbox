@@ -767,3 +767,32 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   - 全量 Harness Python 离线回归：**112/112 PASS**（`MOCK_PASS`）。
   - 刷新离线模拟证据 [docs/evidence/p3_esp32s31_e2e_mock.json](evidence/p3_esp32s31_e2e_mock.json)（SHA256 `8633fec434c3a69159e5dc7d2035696fd8bbca0f9c7bbfb29050ccc1fe05ae63`，5/5 `simulated_all_nodes_ok`，`transport_class=mock`、`offline_only=true`、`serial_port_opened=false`、`transport_opened=false`、`serial_open_count=0`，`e2e p50=525.888 ms / p95=556.103 ms`，`hardware_e2e_verified=false`）。
 - **未验证项**：`HIL_NOT_RUN`（未连接 `COM7` 或任何物理设备，真实串口硬件 `< 2s` 保持未验证）。
+
+---
+
+## 35. P4 K01 同负载跨运行时对照样例与离线正确性校验（2026-12-18）
+
+- **复用原则与统一同负载口径**：
+  - 直接复用既有规范核 [k01_bench/module.c](../mdl/tests/modules/k01_bench/module.c) 与 [esp32s31_probe/main/workload.c](../mdl/tests/hil/esp32s31_probe/main/workload.c)（未改动固件源码），在 `mdl/tests/bench/k01_cross_runtime/` 补齐可执行对照样例与离线校验器：
+    - **静态 C 驱动**：[k01_static_c_driver.c](../mdl/tests/bench/k01_cross_runtime/k01_static_c_driver.c)（直接链接 `esp32s31_probe/main/workload.c`，零复制核代码）；
+    - **LuatOS Lua 5.3+**：[k01_workload.lua](../mdl/tests/bench/k01_cross_runtime/luatos/k01_workload.lua) 与 [k01_bench_luatos.lua](../mdl/tests/bench/k01_cross_runtime/luatos/k01_bench_luatos.lua)（整数 `//` 运算，单列冷 `require`、热重载、`collectgarbage("count")` 堆增量与 100 批稳态吞吐，区分 `BOARD_LUATOS_MCU` 与 `DESKTOP_LUA_INTERPRETER`）；
+    - **MicroPython**：[k01_workload.py](../mdl/tests/bench/k01_cross_runtime/micropython/k01_workload.py) 与 [k01_bench_mpy.py](../mdl/tests/bench/k01_cross_runtime/micropython/k01_bench_mpy.py)（纯整数无浮点，单列冷 `import`、热重导入、`gc.mem_alloc()` 堆增量与 100 批稳态吞吐，区分 `BOARD_MICROPYTHON_MCU`、`DESKTOP_MICROPYTHON_UNIX` 与 `DESKTOP_CPYTHON_INTERPRETER`）；
+    - **离线校验器**：[verify_k01_cross_runtime.py](../mdl/tests/bench/k01_cross_runtime/verify_k01_cross_runtime.py)（不下载依赖、不开串口）。
+  - **运算位宽、溢出与计时口径证明**：
+    - 有效批量 `n = 4096`，固定 4 种子 `[0, 1, 17, 8191]`，精确摘要 `[59650, 18762, 47994, 21952]`，10 轮预热 + 100 轮稳态计时（计时窗口内零日志输出），导入/加载与稳态单列；
+    - 穷举全部 `4 × 4096` 步中间值范围实证：`[-96743, 2090655]`（`seed*109+89 ∈ [89, 892908]`、`x ∈ [-4096, 4094]`、`e ∈ [-17544, 17524]`、`sum_pre_clip ∈ [-50311, 50007]`、`y_pre_clip ∈ [-96743, 96539]`、`h_pre_mod ∈ [0, 2090655]`），零 32 位有符号溢出、全部 `/` 与 `%` 被除数非负（C99/C11、Lua 5.3 `LUA_32BITS`、MicroPython 30-bit small-int 逐位等价）。
+- **本机可用运行时实跑结果（严格区分宿主/桌面解释器/编译校验/缺失运行时，禁止以 PC 速度冒充板端）**：
+  - 证据文件：[docs/evidence/p4_k01_cross_runtime_offline.json](evidence/p4_k01_cross_runtime_offline.json)（SHA256 `639d7a40b710f60755ccef8f68fbced701015b05f6aa795729aa4a79a1b5a5fe`，`offline_only=true`、`serial_port_opened=false`、`board_mcu_measured=false`、`pc_speed_substituted_for_board=false`）。
+  - **宿主原生静态 C（`HOST_NATIVE_STATIC_C`，`is_board_mcu=false`）**：MinGW `gcc -std=c11 -O2 -Wall -Wextra -Werror` 链接 `workload.c` 实跑 `EXECUTED_HOST_NATIVE_OK`，4/4 摘要 `[59650, 18762, 47994, 21952]` 全过（`fail=0`；PC 参考值 `p50=12.200 µs / p95=15.510 µs`，不代表 MCU）；
+  - **宿主 MDL `mock_host`（`HOST_NATIVE_MDL_MOCK`，`is_board_mcu=false`）**：`EXECUTED_HOST_MOCK_OK`（`k01_bench v1 ready`，seed=0 摘要 `59650` 通过）；
+  - **ESP32-S31 RV32 静态 C 仅编译（`RV32_BUILD_ONLY_NO_BOARD`，`board_executed=false`）**：`riscv32-esp-elf-gcc 15.2.0 -O2 -c workload.c` 通过（`workload.o` `1352 B`，SHA256 `fb130c562c18...`）；
+  - **桌面 CPython 运行 MicroPython 样例（`DESKTOP_CPYTHON_INTERPRETER`，`is_board_mcu=false`）**：`EXECUTED_DESKTOP_CPYTHON_OK`，4/4 摘要 `[59650, 18762, 47994, 21952]` 全过（`fail=0`；PC 桌面 CPython 仅作算法与结构校验，冷导入 `1032.5 µs` / 热重载 `540.3 µs` / 稳态 `p50=1058.250 µs`，严禁冒充 MicroPython 或 MCU）；
+  - **MicroPython（`micropython` / `mpy-cross`）**：本机未安装 → 如实记录 `MISSING_LOCAL_RUNTIME`（未下载、未虚构）；
+  - **LuatOS / 桌面 Lua（`luatos` / `lua` / `lua53` / `lua54` / `luac` / `luajit`）**：本机未安装 → 如实记录 `MISSING_LOCAL_RUNTIME`（仅通过静态公式/无计时日志/导入稳态分离契约检查，`executed_in_lua_vm=false`）。
+- **后续板端实测最小步骤**：
+  - **静态 C（ESP-IDF）**：获刷写授权后复用 `mdl/tests/hil/esp32s31_probe`（`-O2` 链接 `workload.c`），分别记录改单文件增量 `idf.py build + esptool write-flash + reset` 耗时及串口 `K01_SUMMARY`，与 `k01_bench.mdl` `k01 100` 1:1 对照；
+  - **LuatOS MCU**：将 `luatos/k01_workload.lua` + `k01_bench_luatos.lua` 部署至已授权 LuatOS 目标板（如非 ESP32-S31 须显式记录芯片与主频），单列推送生效耗时及板端输出的 `cold_import_us`/`warm_reload_us`/`heap_delta_bytes`/`steady_state_batch_us` 并校验 `execution_env == "BOARD_LUATOS_MCU"` 与 4 摘要；
+  - **MicroPython MCU**：将 `micropython/k01_workload.py`（及可选 `mpy-cross` `.mpy`）+ `k01_bench_mpy.py` 部署至已授权 MicroPython 目标板，单列 PC `mpy-cross`、串口上传与板端 `cold_import_us`/`warm_reload_us`/`heap_delta_bytes`/`steady_state_batch_us` 并校验 `execution_env == "BOARD_MICROPYTHON_MCU"` 与 4 摘要。
+- **验证分级与未验证项**：
+  - **离线单元测试（`MOCK_PASS`）**：新增 [test_p4_k01_cross_runtime.py](../mdl/tools/harness/test_p4_k01_cross_runtime.py)（6/6 PASS，含静态 C 与 Python 摘要篡改失败关闭反例、缺失运行时诚实报告与非板端标注校验）；全量 Harness Python 离线回归 **118/118 PASS**。
+  - **未验证项**：`HIL_NOT_RUN` / `NOT_MEASURED_ON_BOARD`（未操作设备；本机缺 `lua`/`luatos`/`micropython`/`mpy-cross`，Lua 样例未在 Lua VM 执行，三类运行时板端实机性能均未测）。
