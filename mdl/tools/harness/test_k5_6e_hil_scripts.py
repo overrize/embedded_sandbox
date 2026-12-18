@@ -225,6 +225,16 @@ class MockKernelSession:
             "persist_bank": {"active_bank": 0, "seq": 3, "count": 3},
             "services": list(self.services.values()),
             "rpc_pool": {"cap": 16, "in_use": 0, "hwm": 1, "total": self.rpc_total, "late": 0, "exhausted": 0},
+            "deferred_reclaim": {
+                "cap": 32,
+                "pending": 0,
+                "reserved": 0,
+                "in_slot_retiring": 0,
+                "total": 0,
+                "recovered": 0,
+                "overflows": 0,
+                "items": [],
+            },
             "fault": self.fault,
         }
 
@@ -237,7 +247,17 @@ class MockKernelSession:
                 "psram: free=16677216B largest=16000000B total=16777216B | flash_persist: free=96372B used=34700B total=131072B\r\n> "
             )
         if c == "slots":
-            return f"{len(self.slots)} active modules | Flash: 34700/131072B (3 persisted)\r\n> "
+            lines = []
+            for idx, (nm, info) in enumerate(self.slots.items()):
+                st = info.get("state", "RUNNING")
+                lines.append(
+                    f"slot[{idx}] {nm:<16s} state={st:<7s} task=1 cmd={'-':<12s} text=0x40810000 alloc=512B"
+                )
+            lines.append(
+                f"{len(self.slots)} active modules | deferred_reclaim=0/32 (in_slot_retiring=0) "
+                f"| Flash: 34700/131072B ({len(self.persisted_modules)} persisted)"
+            )
+            return "\r\n".join(lines) + "\r\n> "
         if c == "services":
             return f"{len(self.services)} active services\r\n> "
         if c == "hb":

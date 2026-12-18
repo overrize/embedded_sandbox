@@ -36,6 +36,7 @@ from hil_common import (  # noqa: E402
     assert_persisted_unchanged,
     git_head_info,
     new_run_id,
+    parse_slots_summary,
     snapshot_persisted,
     validate_and_load_backup_evidence,
     validate_console_command_output,
@@ -180,13 +181,15 @@ def run_l0(
         )
 
         # 3. Strict semantic verification for all read-only console commands
+        cmd_outputs: dict[str, str] = {}
         for cmd in ("mem", "slots", "services", "irqs", "hb"):
             out = session.console_cmd(cmd)
+            cmd_outputs[cmd] = out
             rep.log_raw(f"cmd_{cmd}", out)
             ok_cmd, reason = validate_console_command_output(cmd, out)
             rep.record(f"uart_cmd_{cmd}_semantic_ok", ok_cmd, {"reason": reason, "raw": out.strip()})
 
-        # 4. Verify 3 persisted user apps readable, unique, not auto-executed, and match backup evidence
+        # 4. Verify 3 persisted user apps readable, unique, not auto-executed, reclaim clean, and match backup evidence
         pmods = js0["persisted_modules"]
         pbank = js0["persist_bank"]
         persisted_names = [m["name"] for m in pmods]
@@ -205,10 +208,36 @@ def run_l0(
                 "persist_bank": pbank,
             },
         )
+        slots_summary = parse_slots_summary(cmd_outputs["slots"])
+        dr0 = js0["deferred_reclaim"]
+        reclaim_clean_json = (
+            dr0["pending"] == 0
+            and dr0["reserved"] == 0
+            and dr0["in_slot_retiring"] == 0
+            and dr0["overflows"] == 0
+            and len(dr0["items"]) == 0
+        )
+        reclaim_clean_slots_cmd = (
+            slots_summary is not None
+            and slots_summary["active"] == 0
+            and slots_summary["entry_lines"] == 0
+            and slots_summary["deferred_pending"] == 0
+            and slots_summary["in_slot_retiring"] == 0
+            and slots_summary["persisted"] == len(pmods)
+        )
         rep.record(
             "empty_slots_no_auto_exec",
-            len(js0["slots"]) == 0 and len(js0["services"]) == 0,
-            {"slots": js0["slots"], "services": js0["services"]},
+            len(js0["slots"]) == 0
+            and len(js0["services"]) == 0
+            and reclaim_clean_json
+            and reclaim_clean_slots_cmd,
+            {
+                "slots": js0["slots"],
+                "services": js0["services"],
+                "deferred_reclaim": dr0,
+                "slots_cmd_summary": slots_summary,
+                "persisted_count": len(pmods),
+            },
         )
 
         if bm_exp is not None:

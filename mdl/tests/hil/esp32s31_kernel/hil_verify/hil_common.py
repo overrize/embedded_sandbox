@@ -571,12 +571,68 @@ def validate_kernel_json_schema(js: Any) -> list[str]:
         for k in ("cap", "in_use", "hwm", "total", "late", "exhausted"):
             req_key(rpc, k, lambda v: _is_int(v) and v >= 0, "int >= 0", "rpc_pool.")
 
+    dr = req_key(js, "deferred_reclaim", lambda v: isinstance(v, dict), "dict")
+    if isinstance(dr, dict):
+        cap = req_key(dr, "cap", lambda v: _is_int(v) and v > 0, "int > 0", "deferred_reclaim.")
+        pend = req_key(dr, "pending", lambda v: _is_int(v) and v >= 0, "int >= 0", "deferred_reclaim.")
+        resv = req_key(dr, "reserved", lambda v: _is_int(v) and v >= 0, "int >= 0", "deferred_reclaim.")
+        for k in ("in_slot_retiring", "total", "recovered", "overflows"):
+            req_key(dr, k, lambda v: _is_int(v) and v >= 0, "int >= 0", "deferred_reclaim.")
+        req_key(dr, "items", lambda v: isinstance(v, list), "list", "deferred_reclaim.")
+        if _is_int(cap) and _is_int(pend) and pend > cap:
+            errs.append(f"field 'deferred_reclaim.pending' ({pend}) exceeds cap ({cap})")
+        if _is_int(cap) and _is_int(pend) and _is_int(resv) and (pend + resv) > cap:
+            errs.append(f"field 'deferred_reclaim.pending+reserved' ({pend + resv}) exceeds cap ({cap})")
+
     if "fault" not in js:
         errs.append("missing required field 'fault'")
     elif js["fault"] is not None and not isinstance(js["fault"], dict):
         errs.append(f"field 'fault' must be null or dict, got {js['fault']!r}")
 
     return errs
+
+
+SLOTS_SUMMARY_RE = re.compile(
+    r"^(?P<active>\d+)\s+active\s+modules\s*\|\s*"
+    r"deferred_reclaim=(?P<pending>\d+)/(?P<cap>\d+)\s+"
+    r"\(in_slot_retiring=(?P<retiring>\d+)\)\s*\|\s*"
+    r"Flash:\s*(?P<flash_used>\d+)/(?P<flash_total>\d+)B\s+"
+    r"\((?P<persisted>\d+)\s+persisted\)$"
+)
+SLOTS_ENTRY_RE = re.compile(
+    r"^slot\[\d+\]\s+\S+\s+state=(?:EMPTY|LOADED|RUNNING|FAULTED)\s+task=[01]\s+cmd=\S+\s+text=0x[0-9a-fA-F]+\s+alloc=\d+B$"
+)
+
+
+def parse_slots_summary(raw: str) -> dict[str, int] | None:
+    """Parse real firmware `mdl_kernel_print_slots()` output summary and validate counts."""
+    if not isinstance(raw, str):
+        return None
+    matches: list[re.Match[str]] = []
+    entry_count = 0
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s == ">":
+            continue
+        if SLOTS_ENTRY_RE.match(s):
+            entry_count += 1
+            continue
+        m = SLOTS_SUMMARY_RE.match(s)
+        if m:
+            matches.append(m)
+    if len(matches) != 1:
+        return None
+    m = matches[0]
+    return {
+        "active": int(m.group("active")),
+        "entry_lines": entry_count,
+        "deferred_pending": int(m.group("pending")),
+        "deferred_cap": int(m.group("cap")),
+        "in_slot_retiring": int(m.group("retiring")),
+        "flash_used": int(m.group("flash_used")),
+        "flash_total": int(m.group("flash_total")),
+        "persisted": int(m.group("persisted")),
+    }
 
 
 def validate_console_command_output(cmd: str, raw: str) -> tuple[bool, str]:
@@ -602,8 +658,30 @@ def validate_console_command_output(cmd: str, raw: str) -> tuple[bool, str]:
             if not re.search(p, raw):
                 return False, f"'mem' output missing expected pattern {p!r}"
     elif c == "slots":
-        if not re.search(r"\d+\s+active\s+modules\s*\|\s*Flash:\s*\d+/\d+B\s*\(\d+\s+persisted\)", raw):
-            return False, "'slots' output missing summary line '<N> active modules | Flash: ...'"
+        parsed = parse_slots_summary(raw)
+        if parsed is None:
+            return (
+                False,
+                "'slots' output missing valid firmware summary line "
+                "'<N> active modules | deferred_reclaim=<P>/<C> (in_slot_retiring=<R>) | Flash: <U>/<T>B (<M> persisted)'",
+            )
+        if parsed["deferred_cap"] <= 0:
+            return False, f"'slots' output has illegal deferred_reclaim cap={parsed['deferred_cap']} (must be > 0)"
+        if parsed["deferred_pending"] > parsed["deferred_cap"]:
+            return (
+                False,
+                f"'slots' output has illegal deferred_reclaim pending={parsed['deferred_pending']} > cap={parsed['deferred_cap']}",
+            )
+        if parsed["flash_total"] <= 0 or parsed["flash_used"] > parsed["flash_total"]:
+            return (
+                False,
+                f"'slots' output has illegal Flash usage {parsed['flash_used']}/{parsed['flash_total']}B",
+            )
+        if parsed["entry_lines"] != parsed["active"]:
+            return (
+                False,
+                f"'slots' output entry lines ({parsed['entry_lines']}) != active modules ({parsed['active']})",
+            )
     elif c == "services":
         if not re.search(r"\d+\s+active\s+services", raw):
             return False, "'services' output missing '<N> active services' summary line"
