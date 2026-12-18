@@ -642,6 +642,11 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-19 antigravity（K5.9-I 独立非破坏性 RAM 1000 轮验收入口与 Codex L0/L1 复核补录）
+
+- **补录 Codex K5.9-H 实板 L0/L1 复核结果与限制（`docs/mdl_audit.md` §45）**：记录 `dc16bdb` 在 `COM7 SAFE_BOOT de28a8063aaf766a`（`hil-20261218T172122Z-8c5c0f5f`）L0 17/17、L1 25/25 实测通过及未验证项（物理灯色、触摸精度、长稳与隔离）。
+- **新增独立非破坏性 RAM 1000 轮验收入口（不改 L2、零固件改动）**：新增 `mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_ram1000.py`，复用同设备/同固件/同 run L1 前置、严格 K01 判定与 `k01_bench.mdl` 头校验，要求 `SAFE_BOOT` 禁写、空槽与存储 CRC 同 L1 一致方启动；每轮 RAM-only 加载→`k01`→具名卸载，流式落盘 `ram1000_rounds.jsonl` 与原子断点 `ram1000_checkpoint.json`，首错即停并仅具名清理本轮 `k01_bench`，缺指标标 `"UNVERIFIED"`，严拒短跑算 1000 轮与 MOCK 冒充 HIL；新增 `mdl/tools/harness/test_k5_9i_ram1000.py`（**6/6 PASS**），全量 Python 回归 **140/140 PASS**；严格离线未碰设备（`HIL_RAM1000_NOT_RUN_ON_BOARD`），详见 `docs/mdl_audit.md` §46。
+
 ### 2026-12-19 antigravity（K5.9-H 离线修正 L1 `k01`/`touch_led` 严格判据、失败具名清理与 RV32 模块构建）
 
 - **修正 L1 成功判据与中途失败具名清理（零固件改动）**：依据 §43 与 `docs/evidence/k59g_s31_hil_summary.json`，在 `hil_common.py` 新增 `validate_k01_command_output()`（严格校验单行 `K01_DYN:`、`trials`、`fail=0`、单调正周期、`cmd_ret == p50 > 0`，拒绝 `cmd_ret=0`/负值/重复/截断/失配）与 `validate_touch_led_command_output()`；更新 `run_hil_l1.py` 接入严格判据、`ws2812_fail_v3` `-42/rolled back` 校验、`deferred_reclaim` 零基线及异常路径逆序具名 RAM-only 清理（禁空名全卸与 `--forget`）；新增可复现离线构建器 `build_l1_rv32_modules.py`（6/6 L1 RV32 `.mdl` 实编与头/CRC 校验通过）。

@@ -943,3 +943,39 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   - 全量 Harness Python 离线回归：**134/134 PASS**（18 套件，含 `test_k5_6e_hil_scripts` 与 `test_k5_7e_hil_bytestream_sim` 全链 L0–L3 模拟通过）。
 - **未验证项**：
   - **`HIL_L1_NOT_RUN_ON_BOARD`**：本轮严格离线，未连接设备、未刷写、未在实板 `COM7` 执行修正后的完整 L1–L3（§43 仅验证过 `28cef87` 的 L0 与 `k01_bench` 局部加载，完整 L1 驱动热替换与失败回滚仍待授权实板运行）。
+
+---
+
+## 45. K5.9-H 实板 L0/L1 独立复核结果与限制补录（2026-12-19，据 Codex 复核记录）
+
+- **实板验收记录（`dc16bdb`、`COM7`、`SAFE_BOOT` `de28a8063aaf766a`，`run_id=hil-20261218T172122Z-8c5c0f5f`）**：
+  - 独立复核 `dc16bdb` 离线单测 6/6 及 6 个 RV32 L1 模块离线构建通过后，Codex 在实板 `COM7` 执行 L0 与完整 L1，结果 **L0 17/17 PASS、L1 25/25 PASS**。
+  - **关键实板事实**：`k01 100` `fail=0`；`led.rgb` 完成动态驱动热替换 `1.0 gen3 → 1.1 gen7`；`input.touch 1.0` 注册成功；`app_touch_led` 三次服务调用（V1、V2 句柄刷新、V3 `-42` 初始化失败回滚后）全部成功；具名卸载后 `slots`/`services` 为空、`rpc_pool.in_use=0`、`deferred_reclaim.pending=0`、`Bank 0 seq 3` 三个既有持久化用户应用 CRC 不变、`uptime` 连续。
+  - **原始实板证据位置**：本机 `.agents/hil/k59h_01`（不入 Git，本轮未读取）。
+- **明确限制与未验证范围**：
+  - 本次 L1 通过**未验证**物理 WS2812 灯珠肉眼色彩、GT1151 触摸坐标精度、千轮长稳（RAM 1000 轮）及硬件隔离/异常恢复（L2/L3）。
+
+---
+
+## 46. K5.9-I 独立非破坏性 RAM 1000 轮验收入口与离线正反回归（2026-12-19）
+
+- **架构边界与 L2 隔离**：
+  - 现有 [run_hil_l2.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_l2.py) 含 `k1_hang_init`/`k1_hang_cmd` 看门狗故障注入，本轮**不运行、不修改、不降低其任何门槛**。
+  - 新增完全独立的非破坏性长稳验收入口 [run_hil_ram1000.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_ram1000.py)，复用 [hil_common.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/hil_common.py) 证据链校验（`require_prior_stage(..., "L1")`）与严格 `validate_k01_command_output()`，并复用 [build_l1_rv32_modules.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/build_l1_rv32_modules.py) 校验 `k01_bench.mdl` 二进制头与载荷 CRC32。
+- **门控、执行与防假通过设计**：
+  - **前置门控（HIL 模式下串口打开前失败关闭）**：必须提供同设备 `MAC`、同固件 `app_elf_sha256`、同 `run_id` 且 `mode="HIL"` 的通过态 `hil_l1_report.json`（严格拒收 `MOCK` 证据）；默认 `--rounds 1000`，`--rounds < 1000` 未显式加 `--allow-short-run` 直接退出码 `2` 拒跑；首轮前核验实机 `safe_boot=true`/`auto_restore=false`/`persist_write=false`、空槽、零服务/零 `rpc_pool.in_use`/零 `deferred_reclaim.pending` 及 `persist_bank`/`persisted_modules` CRC 与 L1 逐项一致。
+  - **每轮闭环与断点证据**：每轮仅执行 RAM-only `mdlc_load(k01_bench, persist=False)` → `k01` 严格校验（`trials`、`fail=0`、单调正周期、`cmd_ret == p50 > 0`）→ 具名 RAM 卸载 `mdlc_unload("k01_bench")`（禁止空名全卸与 `--forget`）；逐轮流式落盘 `ram1000_rounds.jsonl`（供独立重算 `min/p50/p95/p99/max`），定期原子写入进度断点 `ram1000_checkpoint.json` 并探测 `uptime_ms` 单调性、槽位/资源零残留、堆水位与 `mdl_store` CRC 一致性。
+  - **首错即停与单轮具名清理**：任意轮失败立即终止（不进入下一轮），若本轮已加载则仅按名卸载 `k01_bench`，记录 `cleanup_on_failure` 并校验残余槽位与 `mdl_store` 不变；缺失指标一律显式标 `"UNVERIFIED"` 并判失败。
+  - **严格验收口径**：`hil_1000_accepted` 仅在 `mode == "HIL"`、`completed_rounds >= 1000`、`failed_rounds == 0` 且全项核查通过时为 `true`（`acceptance_verdict="HIL_1000_PASS"`）；短跑永不计作 1000 轮（`HIL_SHORT_RUN_NOT_1000`），模拟永不冒充 HIL（`MOCK_1000_NOT_HIL` / `MOCK_SHORT_RUN_NOT_HIL`）。
+- **获授权后可复现真机命令（本轮严禁执行）**：
+  ```powershell
+  python mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_ram1000.py `
+    --port COM7 --baud 921600 --rounds 1000 --k01-trials 100 --checkpoint-every 50 `
+    --run-id <L1_RUN_ID> --device-mac <DEVICE_MAC> --expected-elf-sha256 de28a8063aaf766a `
+    --modules-dir <BUILT_L1_RV32_DIR> --evidence-dir <L1_EVIDENCE_DIR>
+  ```
+- **离线验证结果（`MOCK_PASS`）**：
+  - 新增 [test_k5_9i_ram1000.py](../mdl/tools/harness/test_k5_9i_ram1000.py) **6/6 PASS**：覆盖串口前门控（缺 L1、MOCK 冒充 HIL、身份失配、短跑无确认）、轮前设备门控（非 `SAFE_BOOT`/非空槽/存储 CRC 漂移/未净延迟回收）、完整 1000 轮离线模拟（1000 行 JSONL 独立重算分位数、`MOCK_1000_NOT_HIL` 绝不冒充 HIL）、HIL 短跑绝不计 1000 轮（`HIL_SHORT_RUN_NOT_1000`）、第 3 轮 K01 失败与第 2 轮加载失败首错即停与单轮具名清理、以及板卡复位/堆泄漏/缺指标标 `UNVERIFIED`/中途存储篡改反例。
+  - 全量 Harness Python 离线回归：**140/140 PASS**（19 套件）。
+- **未验证项**：
+  - **`HIL_RAM1000_NOT_RUN_ON_BOARD`**：本轮严格离线，未连接或操作 `COM7`、未执行真机 RAM 1000 轮长稳、未触碰固件、旧应用、L2 或 `.agents/`。
