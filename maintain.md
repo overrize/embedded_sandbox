@@ -642,6 +642,13 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-18 antigravity（P1 ESP32-S31 离线性能基准工具与真实 PC 计时）
+
+- **复用现有 Harness/Packer/Mock 构建离线 PC 性能基准工具**：新增 `mdl/tools/harness/offline_bench.py` 并在 `mdl/tools/harness/cli.py` 接入 `bench-offline` 子命令（严格离线，拒收 `--port`、不打开串口），复用 `MdlHarness.check()`、`_percentile()`、`probe_toolchain()`、`packer.py` 与 `mock_host/run.py`；同步将 `mdl/tools/harness/core.py` 计时升级为亚毫秒级 `time.perf_counter()` 并单列 `toolchain_probe`，修复 `mdl/tools/mock_host/run.py` 缺失 `-I mdl/spec` 导致 `k01_bench` 无法执行 mock 的问题。
+- **真实 PC 计时采集与单元测试**：
+  - 执行 `python -m mdl.tools.harness bench-offline --target esp32s31 --warm-runs 10 --out docs/evidence/p1_esp32s31_offline_bench.json`，完成 5 个可编译 ESP32-S31 模块（`hello`、`k01_bench`、`ws2812_drv`、`gt1151_touch`、`heap`）×（1 冷 + 10 热）= **55/55 真实样本 PASS**（5/5 `.mdl` 产物跨 11 轮 100% 确定性一致）：纯 `build+pack` 热态 p50 为 `205.3–263.0 ms`（p95 `220.1–294.6 ms`），含 `mock_host` 的 `total` 热态 p50 为 `949.5–1032.3 ms`（p95 `961.3–1102.0 ms`）。
+  - 新增 `mdl/tools/harness/test_p1_offline_bench.py`（15 项分位数与失败路径单测），全量 Harness Python 回归 **96/96 PASS**；在证据与 `docs/mdl_audit.md` §31 明确声明“保存到生效 `<2s`”仍缺 USB/串口与设备确认实测（不用模拟代替），并定义后续 LuatOS / MicroPython / 静态 C 可比口径（零虚构结果）；未改动固件、预检基线或 `.agents/`。
+
 ### 2026-12-18 antigravity（K5.8-D 关闭两项离线阻塞与默认目录干净重建预检）
 
 - **关闭 `BLOCKER_L0_SLOTS_REGEX_DRIFT`（代码与测试提交 `767688b`）**：按 `mdl_kernel_rt.c:2358-2382` 实际输出更新 `hil_common.py` `slots` 解析与 `deferred_reclaim` schema 校验（严检非法计数、不放宽错误/截断拦截），在 `run_hil_l0.py` 强制校验 L0 控制台与 JSON 槽位为空且延迟回收净空，同步更新模拟器并新增 `test_k5_8d_slots_validation.py`（4/4 PASS）；全量 Python 回归 **81/81 PASS**、C 主机回归 **14/14 PASS**。

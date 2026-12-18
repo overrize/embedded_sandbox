@@ -640,3 +640,44 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   - C 主机测试：**14/14 PASS**（`-std=c11 -Wall -Wextra -Werror`）；Python 离线回归：**81/81 PASS**（10 套件）；
   - 无参 3 脚本纯 Dry-Run（`backup_flash.ps1`、`flash_kernel_factory.ps1`、`restore_reference_factory.ps1`）全部 `exit 0 / [DRY-RUN PASS]`；
   - 刷新 [docs/evidence/preflight_report.json](evidence/preflight_report.json)（同步 [k5_6_safe_boot_audit.json](evidence/k5_6_safe_boot_audit.json)）：`offline_blockers=[]`、`READY_FOR_BACKUP=true`、`READY_FOR_FLASH=false`、`READY_FOR_L0_HIL=false`（实机备份、刷写与 L0 仍保持未授权、未运行）。
+
+---
+
+## 31. P1 ESP32-S31 离线性能基准工具与真实 PC 计时（2026-12-18）
+
+- **执行边界与去重核查**：
+  - 严格离线执行：**未打开任何串口**、未触碰 `COM7`、未修改任何固件 C 代码、未修改 `docs/evidence/preflight_report.json` / `docs/evidence/k5_6_safe_boot_audit.json` 或 `.agents/`。
+  - 核查仓库已有同类工具：`MdlHarness.bench_summary()` 仅统计实时 `inspect()` 或外部样本均值；`docs/analyze_s31_evidence.py` 仅离线分析 1000 轮真机 JSONL；`docs/esp32s31_stage1_verify.py` 为真机串口压测脚本——均不含离线 PC 编译/打包/mock 基准。
+  - 直接复用 [core.py](../mdl/tools/harness/core.py)（`MdlHarness.check()`、`_percentile()`）、[targets.py](../mdl/tools/harness/targets.py)（`probe_toolchain()`）、[packer.py](../mdl/tools/packer.py) 与 [mock_host/run.py](../mdl/tools/mock_host/run.py)，新增 [offline_bench.py](../mdl/tools/harness/offline_bench.py) 并在 [cli.py](../mdl/tools/harness/cli.py) 接入 `bench-offline` 子命令（拒绝 `--port`，不创建任何传输层）。
+  - 顺带修复两处实测发现的既有复用链路问题：(1) `core.py` 将耗时测量从 Windows 15.625 ms 粒度的 `time.monotonic()` 升级为亚毫秒级 `time.perf_counter()`，并单列 `toolchain_probe` 耗时；(2) `mock_host/run.py` 补齐 `-I mdl/spec`，使包含 `mdl_dict_v1.h` 的 `k01_bench` 可正常执行原生 mock 检查。
+- **可重复执行命令**：
+  ```powershell
+  python -m mdl.tools.harness bench-offline --target esp32s31 --warm-runs 10 --out docs/evidence/p1_esp32s31_offline_bench.json
+  ```
+- **实测环境与证据文件**：
+  - 证据文件：[docs/evidence/p1_esp32s31_offline_bench.json](evidence/p1_esp32s31_offline_bench.json)（SHA256 `7145d642b011f84d939ed93f8e5954c905c838cdcc3df5dc78cc0aedc849e3f5`，采集基线 commit `7b23052`，`offline_only=true`、`serial_port_opened=false`）。
+  - 主机环境：Windows 11 (`10.0.26300`, AMD64, 16 logical CPUs)，Python `3.12.10`，交叉编译器 `riscv32-esp-elf-gcc 15.2.0` (`esp-15.2.0_20251204`)，宿主编译器 MinGW-W64 `gcc 16.1.0`。
+  - 口径说明：每模块第 0 轮记为 `cold`（本进程首次独立临时目录构建，用户态不清理 OS 页缓存）；后续 10 轮记为 `warm`（每轮独立全新临时目录从源码重编 `.o`/`.so`/`.mdl`，不复用中间产物）；分位数采用线性插值 `idx = pct/100 * (n - 1)`。`mock_host` 在 Windows MinGW 下会先尝试 `-fsanitize=address,undefined` 失败后回退无 sanitizer 重编再运行（故单次约 `707–761 ms`）。
+- **真实 PC 测量结果（5 个可编译 ESP32-S31 样例 × 1 冷 + 10 热 = 55/55 PASS，0 失败，5/5 产物 SHA256 跨 11 轮 100% 确定性一致）**：
+
+  | 模块 | `.mdl` 大小 / CRC32 / SHA256 前 12 位 | 冷编 `compile` / `build+pack` / `total` (ms) | 热 `compile` p50/p95 (ms) | 热 `link` p50/p95 (ms) | 热 `pack` p50/p95 (ms) | 热 `mock_host` p50/p95 (ms) | 热 `build+pack` p50/p95 (ms) | 热 `total` p50/p95 (ms) |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | `hello` | `428 B` / `0x10A94AFF` / `449a82b8f21d` | `129.048` / `207.414` / `982.980` | `128.191` / `141.650` | `68.489` / `77.379` | `6.321` / `7.757` | `707.343` / `729.091` | `205.323` / `220.149` | `949.502` / `961.293` |
+  | `k01_bench` | `2334 B` / `0xD2B1EAB8` / `bf0e235bf1d5` | `184.786` / `276.663` / `1044.269` | `187.145` / `200.184` | `67.431` / `92.916` | `6.450` / `7.704` | `740.544` / `756.091` | `263.034` / `294.607` | `1032.256` / `1060.544` |
+  | `ws2812_drv` | `1268 B` / `0xB34E82A0` / `62f0e56e8015` | `158.616` / `234.044` / `1062.956` | `147.072` / `162.162` | `65.775` / `75.468` | `5.874` / `6.970` | `738.550` / `781.324` | `220.307` / `238.246` | `986.289` / `1029.414` |
+  | `gt1151_touch` | `1466 B` / `0x7EA8CD08` / `3ac96976ee4e` | `151.053` / `221.391` / `986.723` | `153.630` / `169.031` | `69.836` / `74.293` | `5.891` / `7.185` | `760.851` / `829.690` | `230.154` / `245.223` | `1023.568` / `1102.015` |
+  | `heap` | `1748 B` / `0x9C525DF1` / `951136d9a731` | `183.240` / `255.862` / `1048.071` | `169.681` / `196.014` | `66.157` / `77.638` | `6.344` / `7.685` | `761.029` / `787.335` | `244.149` / `271.354` | `1023.828` / `1080.031` |
+
+  - 注：纯交叉编译+链接+打包（`build+pack`，不含 `toolchain_probe` ~25 ms 与 `mock_host` ~707–761 ms）热态 p50 为 `205.3–263.0 ms`（p95 `220.1–294.6 ms`）；含 `mock_host` 与工具链探测的 `total` 热态 p50 为 `949.5–1032.3 ms`（p95 `961.3–1102.0 ms`）。
+- **“保存到生效 `< 2s`”缺口诚实声明（`UNVERIFIED_OFFLINE_ONLY`）**：
+  - 本次 P1 仅测量 PC 离线侧耗时，**尚未验证**端到端“保存到生效 `< 2s`”，且**严禁使用模拟串口/设备耗时替代实机数据**。
+  - 端到端 `< 2s` 尚缺以下实机阶段：(1) 文件监听/编辑器保存防抖（如经 `watch.py`）；(2) PC 至 ESP32-S31 的 USB/UART 串口分帧与载荷传输；(3) 设备端 MDLC 接收、CRC32 校验、IRAM/DRAM 分配、`R_RISCV_RELATIVE` 重定位与 `esp_cache_msync`/`fence.i`；(4) 可选 Flash 持久化写入（`mdl_store` MDB1）；(5) `module_init()` 执行、`RESP_OK` 回包与上位机回读确认（`inspect`/`slots`）。
+- **后续跨运行时可比口径（全部 `NOT_MEASURED_YET`，零虚构数据）**：
+  - **基准负载统一锚点**：`mdl/tests/modules/k01_bench/module.c` 中的 `bench_run(seed, 4096)` 整型控制/DSP 环路，4 组固定种子 `{0, 1, 17, 8191}` 与精确摘要校验 `{59650, 18762, 47994, 21952}`，10 轮预热 + 100 轮硬件周期/微秒计时。
+  - **LuatOS（同负载吞吐）**：`NOT_MEASURED_YET`；同 SoC 时钟（若芯片不同须显式标注芯片与主频差异）运行等价 `k01_bench` 环路并校验 4 组摘要一致，报告单批 `min/p50/p95/max` (µs)、吞吐（batches/s）、堆增量与脚本推送生效耗时。
+  - **MicroPython（导入与部署耗时）**：`NOT_MEASURED_YET`；以 `.py` 与 `mpy-cross` 预编译 `.mpy` 双形态实现同 `k01_bench`，分项记录：(1) PC 侧 `mpy-cross` 耗时；(2) 串口写入 VFS/RAM 耗时；(3) `time.ticks_us()` 冷 `import` 耗时；(4) 驱逐 `sys.modules` + `gc.collect()` 后的热重导入耗时；(5) 100 轮稳态吞吐与 `gc.mem_alloc()` 堆增量。
+  - **静态 C（ESP-IDF 传统固件基线）**：`NOT_MEASURED_YET`；同版本 `riscv32-esp-elf-gcc` 与 `-O2` 将 `k01_bench` 静编入 ESP-IDF App，对比双维度：(1) 迭代生效耗时——修改单 `.c` 文件后的增量 `idf.py build` + `esptool write-flash` + 芯片复位就绪，对比 MDL PC 构建打包 + 无复位热加载；(2) 计算开销比——静态 C `bench_run` 周期数（1.00× 基线）对比 MDL RV32 PIC 动态模块周期数。
+- **验证分级与未验证项**：
+  - **单元测试（`MOCK_PASS`）**：新增 [test_p1_offline_bench.py](../mdl/tools/harness/test_p1_offline_bench.py)（15 项用例覆盖空/单值/乱序线性插值分位数与越界异常、冷热分离、独立目录、产物哈希确定性检测、缺失文件/编译错/链接错/工具链不可用/mock 失败/部分失败剔除统计/非法参数/`--port` 拒判与零开串口校验）；全量 Python 离线回归 **96/96 PASS**。
+  - **PC 离线真测（`PC_BENCH_PASS`）**：上述 55/55 真实 `riscv32-esp-elf-gcc` + `packer.py` + `mock_host/run.py` 样本全过并落盘证据 JSON；沙箱下无交叉编译器权限实测失败关闭（`0/55`, `toolchain_unavailable`, 非 0 退出码）。
+  - **未验证项**：`HIL_NOT_RUN`（端到端 `< 2s` 含 USB/串口与 ESP32-S31 设备确认耗时未实测；LuatOS、MicroPython、静态 C 实机对照全部 `NOT_MEASURED_YET`）。

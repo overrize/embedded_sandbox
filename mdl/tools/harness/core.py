@@ -178,30 +178,30 @@ class MdlHarness:
                 message="No device transport configured for this harness operation.",
                 next_action="Pass --port <COMx> for hardware or --mock for offline simulation.",
                 exit_code=EXIT_ARG_ERROR,
-                timing_ms={"total": _ms(time.monotonic() - t0)},
+                timing_ms={"total": _ms(time.perf_counter() - t0)},
             )
         return self.transport
 
     # ---- Targets & Dictionary info ----
 
     def targets_info(self, *, probe: bool = False) -> dict[str, Any]:
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         items = list_targets(probe=probe)
         return _ok_resp(
             "targets",
             {"targets": items, "dict": self.dict_codec.info()},
-            {"total": _ms(time.monotonic() - t0)},
+            {"total": _ms(time.perf_counter() - t0)},
         )
 
     # ---- Inspect (zero-local-cache full device panorama) ----
 
     def inspect(self) -> dict[str, Any]:
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         dev = self._require_transport("inspect", t0)
         if isinstance(dev, dict):
             return dev
 
-        t_q0 = time.monotonic()
+        t_q0 = time.perf_counter()
         try:
             raw = dev.inspect()
         except TransportError as exc:
@@ -211,12 +211,12 @@ class MdlHarness:
                 message=exc.message,
                 next_action=exc.next_action,
                 exit_code=exc.exit_code,
-                timing_ms={"query_device": _ms(time.monotonic() - t_q0), "total": _ms(time.monotonic() - t0)},
+                timing_ms={"query_device": _ms(time.perf_counter() - t_q0), "total": _ms(time.perf_counter() - t0)},
                 details=exc.details,
             )
-        t_q = time.monotonic() - t_q0
+        t_q = time.perf_counter() - t_q0
 
-        t_d0 = time.monotonic()
+        t_d0 = time.perf_counter()
         arch_info = self.dict_codec.expand_arch(int(raw.get("arch_id", 0)))
         board_info = self.dict_codec.expand_board(int(raw.get("board_id", 0)))
 
@@ -350,11 +350,11 @@ class MdlHarness:
                     }
                 )
 
-        t_d = time.monotonic() - t_d0
+        t_d = time.perf_counter() - t_d0
         timing = {
             "query_device": _ms(t_q),
             "dict_expand": _ms(t_d),
-            "total": _ms(time.monotonic() - t0),
+            "total": _ms(time.perf_counter() - t0),
         }
 
         data = {
@@ -514,7 +514,7 @@ class MdlHarness:
         against_device: bool = False,
         keep_dir: Path | None = None,
     ) -> dict[str, Any]:
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         timing: dict[str, float] = {}
 
         # 1. Resolve target profile
@@ -527,11 +527,11 @@ class MdlHarness:
                 message=str(exc),
                 next_action="Pass --target at32f435 or --target esp32s31 (run `targets` to list profiles).",
                 exit_code=EXIT_ARG_ERROR,
-                timing_ms={"total": _ms(time.monotonic() - t0)},
+                timing_ms={"total": _ms(time.perf_counter() - t0)},
             )
 
         # 2. Prepare input & metadata
-        t_prep0 = time.monotonic()
+        t_prep0 = time.perf_counter()
         try:
             inp = self._resolve_input(
                 source_or_dir,
@@ -547,12 +547,12 @@ class MdlHarness:
                 message=str(exc),
                 next_action="Provide a valid module.c path, module directory, .mdl file, or inline C source.",
                 exit_code=EXIT_ARG_ERROR,
-                timing_ms={"prepare": _ms(time.monotonic() - t_prep0), "total": _ms(time.monotonic() - t0)},
+                timing_ms={"prepare": _ms(time.perf_counter() - t_prep0), "total": _ms(time.perf_counter() - t0)},
             )
-        timing["prepare"] = _ms(time.monotonic() - t_prep0)
+        timing["prepare"] = _ms(time.perf_counter() - t_prep0)
 
         # 3. Encode & verify compact dictionary metadata
-        t_dict0 = time.monotonic()
+        t_dict0 = time.perf_counter()
         raw_meta = inp["meta"]
         try:
             dict_meta_bytes = self.dict_codec.encode_binary(raw_meta, allow_unknown=False)
@@ -566,11 +566,11 @@ class MdlHarness:
                 exit_code=EXIT_BUILD_ERROR,
                 timing_ms={
                     **timing,
-                    "dict_encode": _ms(time.monotonic() - t_dict0),
-                    "total": _ms(time.monotonic() - t0),
+                    "dict_encode": _ms(time.perf_counter() - t_dict0),
+                    "total": _ms(time.perf_counter() - t0),
                 },
             )
-        timing["dict_encode"] = _ms(time.monotonic() - t_dict0)
+        timing["dict_encode"] = _ms(time.perf_counter() - t_dict0)
 
         diagnostics: list[str] = []
         image_bytes: bytes
@@ -579,7 +579,7 @@ class MdlHarness:
 
         # 4. Build / validate .mdl artifact
         if inp["kind"] == "prebuilt_mdl":
-            t_p0 = time.monotonic()
+            t_p0 = time.perf_counter()
             image_bytes = inp["mdl_bytes"]
             try:
                 manifest = parse_mdl_image(image_bytes)
@@ -590,7 +590,7 @@ class MdlHarness:
                     message=exc.message,
                     next_action=exc.next_action,
                     exit_code=exc.exit_code,
-                    timing_ms={**timing, "pack": _ms(time.monotonic() - t_p0), "total": _ms(time.monotonic() - t0)},
+                    timing_ms={**timing, "pack": _ms(time.perf_counter() - t_p0), "total": _ms(time.perf_counter() - t0)},
                 )
             if manifest["arch"] != profile.arch_id:
                 return _err_resp(
@@ -602,14 +602,14 @@ class MdlHarness:
                     ),
                     next_action=f"Pass --target matching arch={manifest['arch']} or rebuild for '{profile.name}'.",
                     exit_code=EXIT_BUILD_ERROR,
-                    timing_ms={**timing, "pack": _ms(time.monotonic() - t_p0), "total": _ms(time.monotonic() - t0)},
+                    timing_ms={**timing, "pack": _ms(time.perf_counter() - t_p0), "total": _ms(time.perf_counter() - t0)},
                 )
             build_mode = "prebuilt_mdl"
             mdl_path = inp["source_path"]
-            timing["pack"] = _ms(time.monotonic() - t_p0)
+            timing["pack"] = _ms(time.perf_counter() - t_p0)
         elif synthetic:
             # Offline synthetic cross-arch .mdl builder (exact 96B header + CRC32 + annotations)
-            t_s0 = time.monotonic()
+            t_s0 = time.perf_counter()
             ann = inp["annotations"]
             ev = ann.get("events") or {}
             src_len = len(inp["source_text"].encode("utf-8"))
@@ -632,10 +632,12 @@ class MdlHarness:
                 mdl_path = keep_dir / f"{inp['name']}.mdl"
                 mdl_path.write_bytes(image_bytes)
             timing["compile"] = 0.0
-            timing["pack"] = _ms(time.monotonic() - t_s0)
+            timing["pack"] = _ms(time.perf_counter() - t_s0)
         else:
             # Real cross-compilation path
+            t_probe0 = time.perf_counter()
             probe = probe_toolchain(profile, query_version=True)
+            timing["toolchain_probe"] = _ms(time.perf_counter() - t_probe0)
             if not probe["found"] or not probe["runnable"]:
                 return _err_resp(
                     "check",
@@ -647,7 +649,7 @@ class MdlHarness:
                     next_action=probe["next_action"]
                     or f"Install {profile.toolchain.gcc_name} or pass --synthetic for offline verification.",
                     exit_code=EXIT_BUILD_ERROR,
-                    timing_ms={**timing, "total": _ms(time.monotonic() - t0)},
+                    timing_ms={**timing, "total": _ms(time.perf_counter() - t0)},
                     details={"toolchain_probe": probe},
                 )
 
@@ -662,7 +664,7 @@ class MdlHarness:
             ]
 
             if run_mock:
-                t_m0 = time.monotonic()
+                t_m0 = time.perf_counter()
                 mock_script = TOOLS_DIR / "mock_host" / "run.py"
                 if mock_script.is_file():
                     try:
@@ -681,15 +683,15 @@ class MdlHarness:
                                 message=(mproc.stdout + mproc.stderr).strip() or "mock_host failed",
                                 next_action="Fix the native logic/ASan error reported by mock_host before cross-compiling.",
                                 exit_code=EXIT_BUILD_ERROR,
-                                timing_ms={**timing, "mock_host": _ms(time.monotonic() - t_m0), "total": _ms(time.monotonic() - t0)},
+                                timing_ms={**timing, "mock_host": _ms(time.perf_counter() - t_m0), "total": _ms(time.perf_counter() - t0)},
                             )
                     except subprocess.TimeoutExpired:
                         diagnostics.append("mock_host timed out after 5s (resident module; skipped)")
-                timing["mock_host"] = _ms(time.monotonic() - t_m0)
+                timing["mock_host"] = _ms(time.perf_counter() - t_m0)
 
             gcc = probe["compiler_path"]
             obj_file = work / "module.o"
-            t_c0 = time.monotonic()
+            t_c0 = time.perf_counter()
             cproc = subprocess.run(
                 [gcc, *profile.toolchain.cflags, *inc_flags, "-c", str(src_file), "-o", str(obj_file)],
                 capture_output=True,
@@ -697,7 +699,7 @@ class MdlHarness:
                 encoding="utf-8",
                 errors="replace",
             )
-            timing["compile"] = _ms(time.monotonic() - t_c0)
+            timing["compile"] = _ms(time.perf_counter() - t_c0)
             if cproc.returncode != 0:
                 return _err_resp(
                     "check",
@@ -705,13 +707,13 @@ class MdlHarness:
                     message=cproc.stderr.strip() or f"{gcc} failed with code {cproc.returncode}",
                     next_action="Fix the C compiler error(s) in module source and re-run check().",
                     exit_code=EXIT_BUILD_ERROR,
-                    timing_ms={**timing, "total": _ms(time.monotonic() - t0)},
+                    timing_ms={**timing, "total": _ms(time.perf_counter() - t0)},
                 )
             if cproc.stderr.strip():
                 diagnostics.append(cproc.stderr.strip())
 
             so_file = work / "module.so"
-            t_l0 = time.monotonic()
+            t_l0 = time.perf_counter()
             lproc = subprocess.run(
                 [gcc, *profile.toolchain.ldflags, str(obj_file), "-o", str(so_file)],
                 capture_output=True,
@@ -719,7 +721,7 @@ class MdlHarness:
                 encoding="utf-8",
                 errors="replace",
             )
-            timing["link"] = _ms(time.monotonic() - t_l0)
+            timing["link"] = _ms(time.perf_counter() - t_l0)
             if lproc.returncode != 0:
                 return _err_resp(
                     "check",
@@ -727,7 +729,7 @@ class MdlHarness:
                     message=lproc.stderr.strip() or "Link failed",
                     next_action="Ensure module calls only host_api_t functions (no libc symbols like printf).",
                     exit_code=EXIT_BUILD_ERROR,
-                    timing_ms={**timing, "total": _ms(time.monotonic() - t0)},
+                    timing_ms={**timing, "total": _ms(time.perf_counter() - t0)},
                 )
 
             if not profile.native_packer_supported:
@@ -741,11 +743,11 @@ class MdlHarness:
                     ),
                     next_action="Use --synthetic to verify RV32 metadata/transport flows or provide a prebuilt RV32 .mdl.",
                     exit_code=EXIT_BUILD_ERROR,
-                    timing_ms={**timing, "total": _ms(time.monotonic() - t0)},
+                    timing_ms={**timing, "total": _ms(time.perf_counter() - t0)},
                     details={"elf_so": str(so_file)},
                 )
 
-            t_p0 = time.monotonic()
+            t_p0 = time.perf_counter()
             mdl_path = work / "module.mdl"
             try:
                 buf = io.StringIO()
@@ -776,17 +778,17 @@ class MdlHarness:
                         else "Fix ABI/size/event declaration issue reported by packer.py."
                     ),
                     exit_code=EXIT_CONFLICT_ERROR if is_conflict else EXIT_BUILD_ERROR,
-                    timing_ms={**timing, "pack": _ms(time.monotonic() - t_p0), "total": _ms(time.monotonic() - t0)},
+                    timing_ms={**timing, "pack": _ms(time.perf_counter() - t_p0), "total": _ms(time.perf_counter() - t0)},
                 )
-            timing["pack"] = _ms(time.monotonic() - t_p0)
+            timing["pack"] = _ms(time.perf_counter() - t_p0)
             build_mode = "real_toolchain"
 
         # 5. Optional live-device compatibility precheck
         device_check: dict[str, Any] | None = None
         if against_device:
-            t_dc0 = time.monotonic()
+            t_dc0 = time.perf_counter()
             insp = self.inspect()
-            timing["device_check"] = _ms(time.monotonic() - t_dc0)
+            timing["device_check"] = _ms(time.perf_counter() - t_dc0)
             if not insp["ok"]:
                 return _err_resp(
                     "check",
@@ -794,7 +796,7 @@ class MdlHarness:
                     message=f"against_device failed: {insp['error']['message']}",
                     next_action=insp["error"]["next_action"],
                     exit_code=insp["error"]["exit_code"],
-                    timing_ms={**timing, "total": _ms(time.monotonic() - t0)},
+                    timing_ms={**timing, "total": _ms(time.perf_counter() - t0)},
                 )
             dev_info = insp["data"]["device"]
             if int(dev_info["abi_ver"]) != int(manifest["abi_ver"]):
@@ -806,7 +808,7 @@ class MdlHarness:
                     ),
                     next_action="Rebuild module against matching HOST_API_ABI_VERSION.",
                     exit_code=EXIT_DEVICE_ERROR,
-                    timing_ms={**timing, "total": _ms(time.monotonic() - t0)},
+                    timing_ms={**timing, "total": _ms(time.perf_counter() - t0)},
                 )
             if int(dev_info["arch"]["id"]) != int(manifest["arch"]):
                 return _err_resp(
@@ -818,7 +820,7 @@ class MdlHarness:
                     ),
                     next_action=f"Re-run check/push with --target {dev_info['target']}.",
                     exit_code=EXIT_DEVICE_ERROR,
-                    timing_ms={**timing, "total": _ms(time.monotonic() - t0)},
+                    timing_ms={**timing, "total": _ms(time.perf_counter() - t0)},
                 )
             will_replace = any(m["name"] == inp["name"] for m in insp["data"]["modules"])
             device_check = {
@@ -828,7 +830,7 @@ class MdlHarness:
                 "will_replace": will_replace,
             }
 
-        timing["total"] = _ms(time.monotonic() - t0)
+        timing["total"] = _ms(time.perf_counter() - t0)
         data: dict[str, Any] = {
             "name": inp["name"],
             "target": profile.name,
@@ -876,7 +878,7 @@ class MdlHarness:
         one_shot: bool = False,
         completion_marker: str | None = None,
     ) -> dict[str, Any]:
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         dev = self._require_transport("push", t0)
         if isinstance(dev, dict):
             return dev
@@ -894,7 +896,7 @@ class MdlHarness:
                     message=f"Pre-push device inspect failed (device untouched): {pre_insp['error']['message']}",
                     next_action=pre_insp["error"]["next_action"],
                     exit_code=pre_insp["error"]["exit_code"],
-                    timing_ms={"total": _ms(time.monotonic() - t0)},
+                    timing_ms={"total": _ms(time.perf_counter() - t0)},
                     details=pre_insp["error"].get("details"),
                 )
 
@@ -927,7 +929,7 @@ class MdlHarness:
                 message=f"Pre-push check failed (device untouched): {chk['error']['message']}",
                 next_action=chk["error"]["next_action"],
                 exit_code=chk["error"]["exit_code"],
-                timing_ms={"check": chk["timing_ms"]["total"], "total": _ms(time.monotonic() - t0)},
+                timing_ms={"check": chk["timing_ms"]["total"], "total": _ms(time.perf_counter() - t0)},
                 details=chk["error"].get("details"),
             )
 
@@ -942,7 +944,7 @@ class MdlHarness:
         )
 
         # 2. Transfer to device (never automatically retried on failure/unknown outcome)
-        t_tx0 = time.monotonic()
+        t_tx0 = time.perf_counter()
         try:
             tx_res = dev.push(
                 image_bytes,
@@ -960,17 +962,17 @@ class MdlHarness:
                 exit_code=exc.exit_code,
                 timing_ms={
                     "check": chk["timing_ms"]["total"],
-                    "transfer": _ms(time.monotonic() - t_tx0),
-                    "total": _ms(time.monotonic() - t0),
+                    "transfer": _ms(time.perf_counter() - t_tx0),
+                    "total": _ms(time.perf_counter() - t0),
                 },
                 details=exc.details,
             )
-        t_tx = time.monotonic() - t_tx0
+        t_tx = time.perf_counter() - t_tx0
 
         # 3. Strict post-push readback verification via zero-cache inspect()
-        t_v0 = time.monotonic()
+        t_v0 = time.perf_counter()
         insp = self.inspect()
-        t_v = time.monotonic() - t_v0
+        t_v = time.perf_counter() - t_v0
 
         timing = {
             "prepare": chk["timing_ms"].get("prepare", 0.0),
@@ -979,7 +981,7 @@ class MdlHarness:
             "pack": chk["timing_ms"].get("pack", 0.0),
             "transfer": _ms(t_tx),
             "verify": _ms(t_v),
-            "total": _ms(time.monotonic() - t0),
+            "total": _ms(time.perf_counter() - t0),
         }
 
         if not insp["ok"]:
@@ -1195,7 +1197,7 @@ class MdlHarness:
     # ---- Unload ----
 
     def unload(self, name: str | None = None, *, forget_persist: bool = False) -> dict[str, Any]:
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         dev = self._require_transport("unload", t0)
         if isinstance(dev, dict):
             return dev
@@ -1209,12 +1211,12 @@ class MdlHarness:
                 message=f"Pre-unload inspect failed (device untouched): {pre_insp['error']['message']}",
                 next_action=pre_insp["error"]["next_action"],
                 exit_code=pre_insp["error"]["exit_code"],
-                timing_ms={"total": _ms(time.monotonic() - t0)},
+                timing_ms={"total": _ms(time.perf_counter() - t0)},
                 details=pre_insp["error"].get("details"),
             )
         before_neighbors = self._neighbor_map(pre_insp["data"], name) if name else None
 
-        t_u0 = time.monotonic()
+        t_u0 = time.perf_counter()
         try:
             res = dev.unload(name, forget_persist=forget_persist)
         except TransportError as exc:
@@ -1224,16 +1226,16 @@ class MdlHarness:
                 message=exc.message,
                 next_action=exc.next_action,
                 exit_code=exc.exit_code,
-                timing_ms={"unload": _ms(time.monotonic() - t_u0), "total": _ms(time.monotonic() - t0)},
+                timing_ms={"unload": _ms(time.perf_counter() - t_u0), "total": _ms(time.perf_counter() - t0)},
                 details=exc.details,
             )
-        t_u = time.monotonic() - t_u0
+        t_u = time.perf_counter() - t_u0
 
         # Post-unload readback verification: confirm target disappeared AND neighbors survived!
-        t_v0 = time.monotonic()
+        t_v0 = time.perf_counter()
         post_insp = self.inspect()
-        t_v = time.monotonic() - t_v0
-        timing = {"unload": _ms(t_u), "verify": _ms(t_v), "total": _ms(time.monotonic() - t0)}
+        t_v = time.perf_counter() - t_v0
+        timing = {"unload": _ms(t_u), "verify": _ms(t_v), "total": _ms(time.perf_counter() - t0)}
 
         if not post_insp["ok"]:
             return _err_resp(
@@ -1329,12 +1331,12 @@ class MdlHarness:
     # ---- Online Parameter Hot-Read / Hot-Update ----
 
     def param_get(self, module: str, key: str | int | None = None) -> dict[str, Any]:
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         dev = self._require_transport("param_get", t0)
         if isinstance(dev, dict):
             return dev
 
-        t_g0 = time.monotonic()
+        t_g0 = time.perf_counter()
         try:
             raw = dev.param_get(module, key)
         except TransportError as exc:
@@ -1344,10 +1346,10 @@ class MdlHarness:
                 message=exc.message,
                 next_action=exc.next_action,
                 exit_code=exc.exit_code,
-                timing_ms={"query_device": _ms(time.monotonic() - t_g0), "total": _ms(time.monotonic() - t0)},
+                timing_ms={"query_device": _ms(time.perf_counter() - t_g0), "total": _ms(time.perf_counter() - t0)},
                 details=exc.details,
             )
-        t_g = time.monotonic() - t_g0
+        t_g = time.perf_counter() - t_g0
 
         def _enrich(item: dict[str, Any]) -> dict[str, Any]:
             kid = int(item["key_id"])
@@ -1374,11 +1376,11 @@ class MdlHarness:
         return _ok_resp(
             "param_get",
             enriched,
-            {"query_device": _ms(t_g), "total": _ms(time.monotonic() - t0)},
+            {"query_device": _ms(t_g), "total": _ms(time.perf_counter() - t0)},
         )
 
     def param_set(self, module: str, key: str | int, value: Any) -> dict[str, Any]:
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         dev = self._require_transport("param_set", t0)
         if isinstance(dev, dict):
             return dev
@@ -1397,10 +1399,10 @@ class MdlHarness:
                 message=f"Parameter value '{value}' is not a valid integer or boolean.",
                 next_action="Pass an integer (decimal or 0x hex) or boolean (true/false).",
                 exit_code=EXIT_ARG_ERROR,
-                timing_ms={"total": _ms(time.monotonic() - t0)},
+                timing_ms={"total": _ms(time.perf_counter() - t0)},
             )
 
-        t_s0 = time.monotonic()
+        t_s0 = time.perf_counter()
         try:
             raw = dev.param_set(module, key, ival)
         except TransportError as exc:
@@ -1410,10 +1412,10 @@ class MdlHarness:
                 message=exc.message,
                 next_action=exc.next_action,
                 exit_code=exc.exit_code,
-                timing_ms={"device_set": _ms(time.monotonic() - t_s0), "total": _ms(time.monotonic() - t0)},
+                timing_ms={"device_set": _ms(time.perf_counter() - t_s0), "total": _ms(time.perf_counter() - t0)},
                 details=exc.details,
             )
-        t_s = time.monotonic() - t_s0
+        t_s = time.perf_counter() - t_s0
 
         kid = raw.get("key_id")
         if kid is not None:
@@ -1428,13 +1430,13 @@ class MdlHarness:
         return _ok_resp(
             "param_set",
             raw,
-            {"device_set": _ms(t_s), "total": _ms(time.monotonic() - t0)},
+            {"device_set": _ms(t_s), "total": _ms(time.perf_counter() - t0)},
         )
 
     # ---- Logs ----
 
     def logs(self, max_lines: int = 50) -> dict[str, Any]:
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         dev = self._require_transport("logs", t0)
         if isinstance(dev, dict):
             return dev
@@ -1447,13 +1449,13 @@ class MdlHarness:
                 message=exc.message,
                 next_action=exc.next_action,
                 exit_code=exc.exit_code,
-                timing_ms={"total": _ms(time.monotonic() - t0)},
+                timing_ms={"total": _ms(time.perf_counter() - t0)},
                 details=exc.details,
             )
         return _ok_resp(
             "logs",
             {"count": len(lines), "lines": lines},
-            {"total": _ms(time.monotonic() - t0)},
+            {"total": _ms(time.perf_counter() - t0)},
         )
 
     # ---- Benchmark Summary ----
@@ -1465,7 +1467,7 @@ class MdlHarness:
         iterations: int = 5,
     ) -> dict[str, Any]:
         """Compute deterministic latency statistics from provided samples or live inspect cycles."""
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         collected: list[dict[str, float]] = []
 
         if samples is not None:
@@ -1488,7 +1490,7 @@ class MdlHarness:
                         message=f"Benchmark inspect iteration failed: {r['error']['message']}",
                         next_action=r["error"]["next_action"],
                         exit_code=r["error"]["exit_code"],
-                        timing_ms={"total": _ms(time.monotonic() - t0)},
+                        timing_ms={"total": _ms(time.perf_counter() - t0)},
                     )
                 collected.append(r["timing_ms"])
 
@@ -1511,5 +1513,5 @@ class MdlHarness:
         return _ok_resp(
             "bench_summary",
             summary,
-            {"total": _ms(time.monotonic() - t0)},
+            {"total": _ms(time.perf_counter() - t0)},
         )

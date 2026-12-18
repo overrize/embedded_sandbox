@@ -28,6 +28,10 @@ if __package__ in (None, ""):
         sys.path.insert(0, _REPO_ROOT)
 
 from mdl.tools.harness.core import MdlHarness  # noqa: E402
+from mdl.tools.harness.offline_bench import (  # noqa: E402
+    format_human_report as format_offline_bench_human,
+    run_offline_benchmark,
+)
 from mdl.tools.harness.dict_codec import (  # noqa: E402
     DEFAULT_C_HEADER_PATH,
     DEFAULT_DICT_PATH,
@@ -174,6 +178,23 @@ def _build_parser() -> argparse.ArgumentParser:
     # bench
     p_b = sub.add_parser("bench", parents=[sub_common], help="Measure and summarize latency.")
     p_b.add_argument("--iterations", type=int, default=5, help="Number of measured inspect iterations.")
+
+    # bench-offline
+    p_bo = sub.add_parser(
+        "bench-offline",
+        parents=[sub_common],
+        help="Offline PC compile/link/pack/mock benchmark (never opens serial).",
+    )
+    p_bo.add_argument("--target", default="esp32s31", help="Target profile (default: esp32s31).")
+    p_bo.add_argument(
+        "--modules",
+        nargs="+",
+        default=None,
+        help="Module .c file(s) or directories to benchmark.",
+    )
+    p_bo.add_argument("--warm-runs", type=int, default=10, help="Warm iterations per module (default: 10).")
+    p_bo.add_argument("--no-mock", action="store_true", help="Skip native mock_host stage.")
+    p_bo.add_argument("--out", default=None, help="Optional JSON report output file path.")
 
     # targets
     p_t = sub.add_parser("targets", parents=[sub_common], help="List supported cross-arch target profiles.")
@@ -423,6 +444,58 @@ def main(argv: list[str] | None = None) -> int:
             },
             as_json,
         )
+
+    # Handle `bench-offline` strictly offline BEFORE opening any transport
+    if args.command == "bench-offline":
+        if getattr(args, "port", None):
+            return _emit(
+                {
+                    "ok": False,
+                    "action": "bench_offline",
+                    "timing_ms": {"total": 0.0},
+                    "error": {
+                        "code": "offline_only",
+                        "exit_code": EXIT_ARG_ERROR,
+                        "message": "`bench-offline` is strictly offline and does not accept --port.",
+                        "next_action": "Re-run without --port.",
+                    },
+                },
+                as_json,
+            )
+        try:
+            cli_cmd = "python -m mdl.tools.harness " + " ".join(raw_argv)
+            report = run_offline_benchmark(
+                modules=args.modules,
+                target=args.target,
+                warm_runs=args.warm_runs,
+                run_mock=not bool(args.no_mock),
+                dict_path=args.dict_path,
+                cli_command=cli_cmd.strip(),
+            )
+        except (ValueError, KeyError, DictError, OSError) as exc:
+            return _emit(
+                {
+                    "ok": False,
+                    "action": "bench_offline",
+                    "timing_ms": {"total": 0.0},
+                    "error": {
+                        "code": "invalid_arguments",
+                        "exit_code": EXIT_ARG_ERROR,
+                        "message": str(exc),
+                        "next_action": "Check --target, --modules, --warm-runs, and --dict.",
+                    },
+                },
+                as_json,
+            )
+        if args.out:
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        if as_json:
+            sys.stdout.write(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+        else:
+            sys.stdout.write(format_offline_bench_human(report) + "\n")
+        return int(report["exit_code"])
 
     transport = None
     state_path = None
