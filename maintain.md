@@ -642,6 +642,11 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-18 antigravity（K5.8-C 干净基线 `02b79cb` 首次上板前离线预检）
+
+- **离线预检与独立新目录干净构建（未改产品代码、未触板）**：在干净基线 `02b79cb` 独立新目录从零构建标准版（`288,224 B` / `281.47 KiB`，BIN SHA256 `78b1bc89...`，ELF prefix16 `fa72673f3cb05f9a`）与 SAFE_BOOT 版（`284,448 B` / `277.78 KiB`，BIN SHA256 `bb7c1971...`，ELF prefix16 `a2cbdc80320e47ae`），两者嵌入版本均为干净 `02b79cb`、14 项静态器件依赖 0 命中、SAFE_BOOT `mdl_persist_esp.c.obj` 写/擦符号 0 命中、5 份分区表逐字节一致；重跑全量 **14/14 组 C 主机测试**与 **77/77 项 Python 离线测试**全过；离线核验本机 `esptool v5.4.0` 全部参数兼容。
+- **实测检出 2 项上板前阻断并刷新预检证据**：刷新 `docs/evidence/preflight_report.json`（及兼容 `k5_6_safe_boot_audit.json`），设置 `READY_FOR_BACKUP=true`、`READY_FOR_FLASH=false`、`READY_FOR_L0_HIL=false`，明确记录：(1) `BLOCKER_L0_SLOTS_REGEX_DRIFT`（真实固件 `slots` 输出含 `deferred_reclaim=...`，不匹配 `hil_common.py` 旧正则）；(2) `BLOCKER_DEFAULT_BUILD_DIR_STALE`（默认 `build_safe_boot/` 仍为前轮 `1c6938d-dirty` 构建，无参 `flash_kernel_factory.ps1` 触发 `ERR_FW_SHA256_MISMATCH`，显式指向独立新目录 Dry-Run 通过）。详见 `docs/mdl_audit.md` §29。
+
 ### 2026-12-18 antigravity（K5.8-B1 分区表参考哈希三方绑定修复）
 
 - **补齐分区表参考哈希三方绑定（`44535caa` REVIEW 反例）**：仅修改离线验证工具、PowerShell 刷写/恢复门控、离线测试与文档（未改固件 C 代码、未触板）：

@@ -604,3 +604,22 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   - **未验证项**：
     - `HIL_NOT_RUN`：未实连 `COM7`、未执行实机备份/刷写/恢复/L0–L3；
     - 未修改固件 C 代码，未重编 ESP-IDF 固件、未重跑 C 主机测试；`docs/evidence/preflight_report.json` 与 `docs/evidence/k5_6_safe_boot_audit.json` 保持既有快照待后续统一预检刷新。
+
+---
+
+## 29. K5.8-C 干净基线 `02b79cb` 首次上板前离线预检（2026-12-18）
+
+- **执行边界**：保持全部产品实现不变，未触碰 `COM7`，仅在独立新目录执行从零干净构建、离线回归、Dry-Run 与静态核对，并刷新 [docs/evidence/preflight_report.json](evidence/preflight_report.json)（同步兼容 [docs/evidence/k5_6_safe_boot_audit.json](evidence/k5_6_safe_boot_audit.json)）。
+- **独立新目录干净构建（`BUILD_PASS`，ESP-IDF v6.1，嵌入干净版本 `02b79cb`）**：
+  - **标准版**（独立新目录 `scratch/k58c_build_normal`）：`288,224 B`（`281.47 KiB <= 350 KiB`，82% 分区空闲），BIN SHA256 `78b1bc89bf26f329af62351c26aa381e2a3023c1837c500578d3201cf59df203`，ELF prefix16 `fa72673f3cb05f9a`，14 项静态器件依赖 0 命中。
+  - **SAFE_BOOT 版**（独立新目录 `Temp/k58c_sb`；避开 Windows 260 字符 `MAX_PATH`）：`284,448 B`（`277.78 KiB <= 350 KiB`，82% 分区空闲），BIN SHA256 `bb7c19710be187c916dac10ca8a8ddc27a3c78865432ea92fae42e4325c80796`，ELF prefix16 `a2cbdc80320e47ae`；`mdl_persist_esp.c.obj` 经 `riscv32-esp-elf-nm -u`（`WRITE_ERASE_HITS=0`）与 ELF32 符号表双重核验 0 处 Flash 写/擦符号引用，14 项静态器件依赖 0 命中。
+  - **旧版参考固件**（`esp32s31_mdl.bin`，保持未触碰）：`814,848 B`（`795.75 KiB`），BIN SHA256 `8debf0d157749ea41df1b95325cf750e6f00c5d106cdee924c49b97e0b74ad92`，ELF prefix16 `fd12acd7f3c1e5d4`。
+  - **分区表一致性**：旧版参考、独立新目录标准/SAFE_BOOT、默认目录标准/SAFE_BOOT 共 5 份 `partition-table.bin`（`3,072 B`）逐字节一致，SHA256 均为 `55aa485f09df5a8a2ff26ff318f32246dfd993ae3cd2d7f004344b37d0517d39`。
+- **离线回归与工具兼容核对（`MOCK_PASS`）**：
+  - 全量 **14/14 组 C 主机测试**（`-std=c11 -Wall -Wextra -Werror`，含 K5.8-A `CAP=2`/`CAP=1`）**ALL PASS**；
+  - 全量 **77/77 项 Python 离线回归测试**（9 套件）**ALL PASS**；
+  - **本机 `esptool v5.4.0` 离线参数兼容**：`read-mac`、`read-flash`、`write-flash`、`verify-flash` CLI 参数全部离线解析通过，`ESP32S31ROM` 支持 `--no-stub` 下的 `READ_FLASH_SLOW` 与 `flash_md5sum`，`read_mac` 输出匹配正则 `MAC:\s*([0-9a-fA-F:]{17})`；运维注意：`ESP32S31StubLoader` 在 v5.4.0 无 `STUB_CODE`，`--no-stub` 按 64B 块读取 ~1.85 MiB 较慢，且 `read-flash` 未显式指定 `--flash-size`（依赖 ROM 自动探测）。
+- **实测检出的 2 项上板前阻断（`READY_FOR_BACKUP=true`、`READY_FOR_FLASH=false`、`READY_FOR_L0_HIL=false`）**：
+  1. **`BLOCKER_L0_SLOTS_REGEX_DRIFT`**：真实固件 [mdl_kernel_rt.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_kernel_rt.c#L2380-L2382) `slots` 输出为 `0 active modules | deferred_reclaim=0/32 (in_slot_retiring=0) | Flash: ...`，被 [hil_common.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/hil_common.py) `validate_console_command_output("slots")` 旧正则拒判（`json` 及 `mem`/`services`/`irqs`/`hb` 全部兼容），真机 L0 将在 `uart_cmd_slots_semantic_ok` 必败。
+  2. **`BLOCKER_DEFAULT_BUILD_DIR_STALE`**：默认脚本引用的 `mdl/tests/hil/esp32s31_kernel/build_safe_boot/esp32s31_kernel.bin` 仍为前轮 `1c6938d-dirty` 构建（`c92733f6...`），无参 Dry-Run `flash_kernel_factory.ps1` 报 `exit 6 / ERR_CODE=ERR_FW_SHA256_MISMATCH`；显式指定独立新目录 `-FirmwarePath`/`-SdkconfigPath` 的 Dry-Run 及 `backup_flash.ps1`、`restore_reference_factory.ps1` 无参 Dry-Run 均 `exit 0 / [DRY-RUN PASS]`。
+- **未验证项**：`HIL_NOT_RUN`（未实连 `COM7`、未执行真机备份/刷写/恢复/L0–L3）。
