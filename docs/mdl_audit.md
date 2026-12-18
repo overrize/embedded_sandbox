@@ -420,3 +420,17 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   - **主机模拟（`MOCK_PASS`）**：[test_k5_6c_irq_bus_reliability.c](../mdl/tests/hil/esp32s31_kernel/host_tests/test_k5_6c_irq_bus_reliability.c) **ALL PASS**（验证非 DMA RMT 完成仅计入 `RMT_TX_DONE` 而不触发 `GDMA`、超时立即触发 `hw_abort` 静止硬件且后续发射恢复正常、卸载回收 `opens == closes` 且路由归 0）。
   - **实际固件编译（`BUILD_PASS`）**：标准版 `283,664 B (277.02 KiB)`、安全启动版 `280,016 B (273.45 KiB)` 双配置编译通过。
   - **真机验证（`BLOCKED`）**：未刷写 `COM7`。
+
+---
+
+## 19. K5.6-D 刷写前安全检查与 MDB1 双 Bank 校验强化（2026-12-18）
+
+- **交付物与安全门控**：
+  1. **MDB1 双 Bank 解析校验器** [mdb1_verify.py](safe_boot/mdb1_verify.py)：按 `mdl_format.h` 精确 96 字节 `mdl_header_t` 布局解析 `mdl_store` 256 KiB 双 Bank（`0x00000` / `0x20000`），校验 `MDB1` 魔数、有效长度、Bank CRC32、`seq` 选优、逐条 `MDL0` 魔数与载荷 CRC32，并强制确认 `app_handwrite` / `app_rgb_lab` / `smart_pad` 三个持久化应用齐全；任一失败返回非零退出码。
+  2. **强化只读备份脚本** [backup_flash.ps1](safe_boot/backup_flash.ps1)：先执行 `esptool read-mac` 核对芯片确为 `ESP32-S31` 并采集 MAC 写入 manifest；备份 5 分区后逐份核对字节数、SHA256 与分区表逐字节一致性；调用 `mdb1_verify.py` 校验 3 个持久化应用；显式告知 ROM 下载复位与业务中断影响。
+  3. **强化 `factory` 刷写脚本** [flash_kernel_factory.ps1](safe_boot/flash_kernel_factory.ps1)：默认 Dry-Run；实刷强制同时要求 `-ConfirmFlash` 与有效 `-BackupManifestPath`，核对全部 5 份备份文件 SHA256、`mdb1_verified=true`、目标设备 MAC 与备份 MAC 一致、安全启动版 `sdkconfig` 三标志（`SAFE_BOOT=y`, `AUTO_RESTORE=n`, `PERSIST_WRITE=n`）与最新安全启动固件 SHA256（`79f54f6cf4e0e06eba310393d90165d1af09cdc7890dff648e5262f756cc4d19`），限制仅写 `0x10000`（69 扇区 `0x00010000..0x00055000`，距 `mdl_store` 留 `1,290,240 B` 隔离带），刷后强制 `verify-flash`。
+  4. **强化恢复脚本** [restore_reference_factory.ps1](safe_boot/restore_reference_factory.ps1)：同时支持直接用备份 manifest 中的实机 `factory_0x10000.bin` 或本地参考 `esp32s31_mdl.bin` 恢复，并支持 `-VerifyPostRestore` 在恢复后只读校验 `firmware identity` 与 3 个持久化用户应用状态。
+  5. **最新双固件二进制核查证据**：[k5_6_safe_boot_audit.json](evidence/k5_6_safe_boot_audit.json)（分区表 3 份逐字节一致 `55aa485f09df...`，安全启动版 `mdl_persist_esp.c.obj` 0 处 Flash 写/擦引用，ELF 14 项禁止模式 0 命中，`com7_flashed=false`）。
+- **验证分级**：
+  - **主机模拟（`MOCK_PASS`）**：离线单元测试 [test_k5_6_safe_boot_tools.py](../mdl/tools/harness/test_k5_6_safe_boot_tools.py) **5/5 PASS**（双 Bank 选优、坏 Bank 自动回退、缺应用非零退出、内部 MDL CRC 篡改拒绝、以及 PowerShell 全部 fail-closed 拦截，全程零触碰 `COM7`）。
+  - **真机验证（`BLOCKED`）**：未执行任何 `COM7` 复位或刷写。
