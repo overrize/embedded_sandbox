@@ -918,3 +918,9 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   - **预检证据刷新**：同步更新 [docs/evidence/preflight_report.json](evidence/preflight_report.json) 与 [docs/evidence/k5_6_safe_boot_audit.json](evidence/k5_6_safe_boot_audit.json)（SHA256 `854331b1ebdf76e219e169df66d2072f0bcb0225b05eca55900ac3b692b6b6c9`，`READY_FOR_BACKUP=true`、`READY_FOR_FLASH=false`、`READY_FOR_L0_HIL=false`）。
 - **未验证项**：
   - **`HIL_NOT_RUN_FOR_NEW_BUILD`**：新构建的 `28cef87` 镜像**尚未刷写上板，未在实机 `COM7` 执行 L0–L3 验证**；旧板 K5.9-E（`da2329a`）首次上板 L0 失败证据完整保留于 §41，本轮未接触设备、未读备份、未再次刷写。
+
+## 43. K5.9-G 修正版 SAFE_BOOT 真机 L0 与 RAM 局部验收（2026-12-19）
+
+- COM7 的 factory 刷入 28cef87 的 285568 B 镜像，verify-flash 一致。板端返回 de28a8063aaf766a，L0 17 项通过。三个原应用保留且未运行，Bank 0 seq 3。原始记录在本机 .agents/hil/k59f_20261219_010243/，脱敏摘要见 [实测数据](evidence/k59g_s31_hil_summary.json)。
+- 真实 RV32 K01 的 SHA256 与 P2 一致，单次加载后运行 k01 100，fail=0。具名卸载后，watch-e2e 以临时源码自动保存、真实 mock 和物理串口连续 5 次仅加载 RAM。5 个不同 CRC 均读回 RUNNING，耗时 p50 651.577 ms、p95 769.041 ms（线性插值）、最大 793.472 ms。仅此样例与本机，不推及其他业务或平台。
+- 最后一次 k01 100 仍 fail=0，卸载后空槽、无待回收项，应用清单、大小和 CRC 不变。未执行完整 L1–L3。L1 中 k01 误要求 cmd_ret=0，真实成功值为正的 p50 周期数，需修改测试判据。

@@ -642,6 +642,10 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-19 Codex（K5.9-G 实板）
+
+- 新内核 L0 17/17，K01 自动保存至实板生效 5/5 低于 2 秒，详见审计 §43。完整 L1 尚未执行。
+
 ### 2026-12-18 antigravity（K5.9-F 离线修复 `app_elf_sha256` 9 位截断与 `28cef87` 双配置预检重建）
 
 - **关闭 K5.9-E 实机 L0 截断缺陷（独立代码提交 `28cef87`）**：新增 `mdl/tests/hil/esp32s31_kernel/main/mdl_app_id.h/.c` 实现 `mdl_format_elf_sha256_prefix16()`，经 `const volatile uint8_t *` 直接读取 `esp_app_get_description()->app_elf_sha256` 前 8 字节编码为严格 16 位小写十六进制（保留前导零、防 `-O2`/`-Os` 常量折叠、短输入/空指针失败关闭不补零不伪造），替换 `mdl_kernel_rt.c` 中受 `CONFIG_APP_RETRIEVE_LEN_ELF_SHA=9` 截断的 `esp_app_get_elf_sha256()`；HIL L0 严格 16 位校验零放宽；新增 C 回归 `test_k5_9f_app_elf_sha256.c`（`-O2`/`-Os`）与 Python 回归 `test_k5_9f_l0_elf_sha256.py`。

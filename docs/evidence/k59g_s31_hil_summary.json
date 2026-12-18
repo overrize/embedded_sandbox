@@ -1,0 +1,150 @@
+{
+  "date": "2026-12-19T01:05:53+08:00",
+  "commit": "28cef87",
+  "elf_prefix": "de28a8063aaf766a",
+  "bin_sha256": "b00b114c8f69c847a83117c23bc413fc5fc34919bae28ba7bcbbb61a96edf7b0",
+  "l0_run_id": "hil-20261218T170400Z-a816d549",
+  "l0_checks": 17,
+  "l0_passed": true,
+  "board": "esp32s31-kernel-v1",
+  "mode": "SAFE_BOOT",
+  "automatic_temp_file_saves": true,
+  "transport": "physical_serial",
+  "baud": 921600,
+  "persist": false,
+  "workload": "k01_bench",
+  "samples": [
+    {
+      "crc32": "0xD9ACC3E6",
+      "timing_ms": {
+        "detect_ms": 17.354,
+        "mock_ms": 218.287,
+        "compile_ms": 222.51,
+        "link_ms": 78.079,
+        "pack_ms": 11.422,
+        "compile_pack_ms": 312.011,
+        "pre_inspect_ms": 114.91,
+        "send_ms": 20.304,
+        "device_ack_ms": 10.3,
+        "transfer_ms": 60.692,
+        "verify_ms": 36.469,
+        "push_total_ms": 775.929,
+        "end_to_end_ms": 793.472
+      },
+      "passed": true
+    },
+    {
+      "crc32": "0x4C04F60E",
+      "timing_ms": {
+        "detect_ms": 17.083,
+        "mock_ms": 200.503,
+        "compile_ms": 203.257,
+        "link_ms": 70.427,
+        "pack_ms": 14.871,
+        "compile_pack_ms": 288.555,
+        "pre_inspect_ms": 25.481,
+        "send_ms": 20.609,
+        "device_ack_ms": 13.916,
+        "transfer_ms": 60.334,
+        "verify_ms": 27.402,
+        "push_total_ms": 634.331,
+        "end_to_end_ms": 651.577
+      },
+      "passed": true
+    },
+    {
+      "crc32": "0x89B3E769",
+      "timing_ms": {
+        "detect_ms": 17.289,
+        "mock_ms": 220.962,
+        "compile_ms": 205.389,
+        "link_ms": 71.042,
+        "pack_ms": 13.944,
+        "compile_pack_ms": 290.375,
+        "pre_inspect_ms": 24.683,
+        "send_ms": 20.209,
+        "device_ack_ms": 14.4,
+        "transfer_ms": 51.519,
+        "verify_ms": 33.35,
+        "push_total_ms": 653.893,
+        "end_to_end_ms": 671.318
+      },
+      "passed": true
+    },
+    {
+      "crc32": "0xBC259B9F",
+      "timing_ms": {
+        "detect_ms": 16.221,
+        "mock_ms": 199.985,
+        "compile_ms": 197.424,
+        "link_ms": 70.044,
+        "pack_ms": 13.792,
+        "compile_pack_ms": 281.26,
+        "pre_inspect_ms": 24.657,
+        "send_ms": 20.242,
+        "device_ack_ms": 15.144,
+        "transfer_ms": 61.458,
+        "verify_ms": 34.716,
+        "push_total_ms": 634.667,
+        "end_to_end_ms": 651.019
+      },
+      "passed": true
+    },
+    {
+      "crc32": "0x79928AF8",
+      "timing_ms": {
+        "detect_ms": 16.804,
+        "mock_ms": 201.437,
+        "compile_ms": 197.209,
+        "link_ms": 71.04,
+        "pack_ms": 13.985,
+        "compile_pack_ms": 282.234,
+        "pre_inspect_ms": 24.661,
+        "send_ms": 20.214,
+        "device_ack_ms": 14.191,
+        "transfer_ms": 54.421,
+        "verify_ms": 26.087,
+        "push_total_ms": 620.936,
+        "end_to_end_ms": 637.887
+      },
+      "passed": true
+    }
+  ],
+  "before": "K01_DYN: trials=100 fail=0 cyc(min=184374 p50=185565 p95=185612 max=185616) runs=1\r\ncmd_ret=185565\r\n> ",
+  "after": "K01_DYN: trials=100 fail=0 cyc(min=184374 p50=185598 p95=185608 max=185608) runs=1\r\ncmd_ret=185598\r\n> ",
+  "uptime_ms": [
+    70666,
+    118517
+  ],
+  "slots_after": [],
+  "bank": {
+    "active_bank": 0,
+    "seq": 3,
+    "count": 3
+  },
+  "persisted_modules": [
+    {
+      "name": "app_handwrite",
+      "stored_bytes": 11524,
+      "crc32": "0xC7CE2CE1"
+    },
+    {
+      "name": "app_rgb_lab",
+      "stored_bytes": 2783,
+      "crc32": "0x9E50EB8B"
+    },
+    {
+      "name": "smart_pad",
+      "stored_bytes": 1682,
+      "crc32": "0xF9C058DA"
+    }
+  ],
+  "full_l1_run": false,
+  "raw_log_sha256": {
+    "flash.log": "ad3e7cf1c7740c1fa33e3ed6829fe2ffecad346e4b953d28d83c80a7423f8213",
+    "l0/hil_l0_report.json": "28092c4f1710dcef5809878eb88f2ba0c3c6cdd1f731863329e65ee650893d36",
+    "k01-smoke.json": "686e28f8a11a81ecfa8f0c7a86a5f8d06241923a5ac2d80decf7af148a5199d6",
+    "e2e.json": "49a52dad6dba10e1e210748fcafb4d1fee4325513eba78e54b277eb3d04f9551",
+    "after-e2e.json": "01c655bfed4474295074dde2c0321702db72d17e1674ceb5f6358cf7d166b383"
+  }
+}
