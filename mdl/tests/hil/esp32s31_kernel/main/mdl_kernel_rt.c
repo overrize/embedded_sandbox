@@ -1600,6 +1600,7 @@ bool mdl_kernel_load_image(const uint8_t *image, size_t len, bool persist,
         }
         detach_slot_and_close_gate(target_idx, staging, true);
         bool can_free = stop_worker_task(staging, true);
+        mdl_bus_esp_rollback(staging->inst);
         reclaim_slot_resources(staging, false);
         if (can_free) free(staging);
         rt_unlock();
@@ -1611,6 +1612,7 @@ bool mdl_kernel_load_image(const uint8_t *image, size_t len, bool persist,
             /* ---- TX ROLLBACK on persist failure: old_inst stays 100% live! ---- */
             detach_slot_and_close_gate(target_idx, staging, true);
             bool can_free = stop_worker_task(staging, false);
+            mdl_bus_esp_rollback(staging->inst);
             reclaim_slot_resources(staging, false);
             if (can_free) free(staging);
             rt_unlock();
@@ -1620,7 +1622,7 @@ bool mdl_kernel_load_image(const uint8_t *image, size_t len, bool persist,
         staging->persisted = true;
     }
 
-    /* ---- TX Phase 3: COMMIT (atomic promotion of new_inst & service generation flip) ---- */
+    /* ---- TX Phase 3: COMMIT (atomic promotion of new_inst & service/bus ownership flip) ---- */
     portENTER_CRITICAL(&s_wq_mux);
     s_slots[target_idx] = staging;
     s_staging_slots[target_idx] = NULL;
@@ -1629,6 +1631,8 @@ bool mdl_kernel_load_image(const uint8_t *image, size_t len, bool persist,
         backup->wq_gate.state = MDL_WQ_STATE_CLOSING;
     }
     portEXIT_CRITICAL(&s_wq_mux);
+
+    mdl_bus_esp_commit(old_inst, staging->inst);
 
     svc_lock();
     mdl_svc_broker_commit_instance(old_inst, staging->inst);

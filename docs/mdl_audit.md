@@ -384,3 +384,20 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   - **主机模拟（`MOCK_PASS`）**：真实多线程 OS 并发测试 [test_k5_6a_wq_concurrency.c](../mdl/tests/hil/esp32s31_kernel/host_tests/test_k5_6a_wq_concurrency.c) **4/4 套件 ALL PASS**（队列销毁魔数哨兵防 UAF、双线程阻塞发送遭并发卸载及时中止、双线程持锁等待与卡锁拒杀、4 线程 60 轮热替换/卸载/重建交错并发压测：`rpc_ok=92`, `rpc_gone=57`, `timeout_or_busy=34`, `pool_in_use=0`）。
   - **实际固件编译（`BUILD_PASS`）**：`esp32s31_kernel.bin` `281,680 B (275.08 KiB <= 350 KiB)`。
   - **真机验证（`BLOCKED`）**：未刷写 `COM7`。
+
+---
+
+## 17. K5.6-B 硬件资源事务回滚（PREPARE / COMMIT / ROLLBACK）（2026-12-18）
+
+- **缺陷定位**：原 `mdl_bus_esp.c:get_or_create_chan()` 允许同槽新实例在 `COMMIT` 之前直接 `release_chan()` 释放旧实例 V1 的 RMT 通道并改写归属权，若 V2 随后初始化失败回滚，将破坏 V1 正在使用的通道或遗留错误的硬件配置。
+- **修复实现**：
+  - 新增便携硬件总线事务管理器 [mdl_bus_tx.h](../mdl/tests/hil/esp32s31_kernel/main/mdl_bus_tx.h) / [mdl_bus_tx.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_bus_tx.c)，接入 [mdl_bus_esp.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_bus_esp.c) 与 `mdl_kernel_rt.c` 的 `COMMIT`/`ROLLBACK` 钩子。
+  - **严格 PREPARE / COMMIT / ROLLBACK 边界**：
+    - `is_staging == true`（`PREPARE/INITIALIZE` 期间）：保留旧实例 `owner_inst` 不变，仅登记 `staging_inst` 与 `staging_resolution_hz`；若与旧实例同频则零关闭无损复用；若改频则标记 `needs_restore_on_rollback`。
+    - `ROLLBACK`：自动执行 `hw_close + hw_open(committed_resolution_hz)` 恢复旧实例 V1 的硬件配置，绝不释放 V1 所有权；若是全新槽位失败则直接关闭并归零。
+    - `COMMIT`：原子将通道所有权从 `old_inst` 过户至 `new_inst`，随后 `RETIRE_OLD(old_inst)` 绝不关闭已过户给 `new_inst` 的硬件通道。
+  - **不可逆物理硬件操作约束（明确标注）**：宿主事务回滚仅恢复 SoC 侧外设通道归属、回调绑定与控制器配置（如 RMT `resolution_hz`、GPIO 归属）；**已经发往物理总线的电脉冲或写入外部从芯片的寄存器状态（如 WS2812 锁存像素、外部传感器/EEPROM 写操作）属于物理世界不可逆副作用**，动态驱动应在 `module_init()` 避免破坏性外部写操作或确保服务调用具备幂等重刷能力。
+- **验证分级**：
+  - **主机模拟（`MOCK_PASS`）**：有状态 HAL 集成测试 [test_k5_6b_bus_tx_rollback.c](../mdl/tests/hil/esp32s31_kernel/host_tests/test_k5_6b_bus_tx_rollback.c) **ALL PASS**（V1 在 `10 MHz` 正常输出 → V2 staging 改 `20 MHz` 后初始化失败 → 回滚自动恢复 `10 MHz`（`config_restores=1`）→ V1 服务与硬件调用继续成功 → V2 成功 COMMIT 后旧实例回收零关闭新通道 → 跨槽抢占被拒 → 全部卸载 `opens=4 == closes=4` 零泄漏）。
+  - **实际固件编译（`BUILD_PASS`）**：`esp32s31_kernel.bin` `283,040 B (276.41 KiB <= 350 KiB)`。
+  - **真机验证（`BLOCKED`）**：未刷写 `COM7`。
