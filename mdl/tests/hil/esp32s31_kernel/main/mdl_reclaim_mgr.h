@@ -97,6 +97,8 @@ typedef struct {
     void           (*close_gate_only)(void *slot_obj, void *ctx);
     /* Atomically remove slot_obj from s_slots[idx] (or s_staging_slots[idx]) and close gate. */
     void           (*detach_slot)(uint32_t idx, void *slot_obj, bool is_staging, void *ctx);
+    /* Optional: true if an in-flight staging instance matches name (or any staging if name==NULL/""). */
+    bool           (*has_staging_name)(const char *name, void *ctx);
     void          *ctx;
 } mdl_slot_table_ops_t;
 

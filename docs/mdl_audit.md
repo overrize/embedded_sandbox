@@ -822,3 +822,28 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
 - **未验证项与预检固件口径声明**：
   - **整包预检固件待刷新（`PREFLIGHT_REBUILD_PENDING`）**：本轮修改了 `esp32s31_kernel/main/` 固件源码，**尚未重新执行完整 ESP-IDF 双配置链接构建（`build/`、`build_safe_boot/`）与 `docs/evidence/preflight_report.json` / `k5_6_safe_boot_audit.json` 刷新**；旧 `767688b` 预检固件哈希已过时，**严禁沿用旧哈希代表 K5.9-A 修改后的固件身份**。
   - **`HIL_NOT_RUN`**：未连接或操作 `COM7` 及任何物理设备，板端实机行为未验证。
+
+---
+
+## 37. K5.9-A1 修复双代同名组合卸载误删持久化副本反例（2026-12-18）
+
+- **问题根因（前轮 `b0ae232` REVIEW 退回项）**：
+  - [mdl_reclaim_mgr.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_reclaim_mgr.c) 原 `mdl_reclaim_unload_named()` 在扫描到第一个同名活动槽位并成功停止后立即返回 `MDL_UNLOAD_OK`，跳过后续同名槽位及 `DEFERRED_RECLAIM` 表中尚未回收的旧代同名实例（例如同名热替换后旧代挂起在延迟回收表、或 watchdog 关联旧代未退场同时存在同名新代），导致组合卸载 `mdl_reclaim_unload_and_forget(..., forget=true)` 误报 `ok=true` 并提前删除 Flash 持久化副本。
+- **生产代码修复**：
+  - [mdl_reclaim_mgr.h](../mdl/tests/hil/esp32s31_kernel/main/mdl_reclaim_mgr.h)：在 `mdl_slot_table_ops_t` 增加可选回调 `has_staging_name(name, ctx)`，覆盖在途 `s_staging_slots[]` 同名实例窗口。
+  - [mdl_reclaim_mgr.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_reclaim_mgr.c)：
+    - `mdl_reclaim_unload_named()` 改为完整扫描全部槽位（不再遇首槽提前返回），对每一同名槽执行 `mdl_reclaim_detach_and_retire_slot()`，并按严格优先级 `RETAINED_TABLE_FULL > DEFERRED_PENDING > ALREADY_DEFERRED(mgr pending 或仍有同名活动/staging 实例) > OK > NOT_FOUND` 汇总返回；异名邻居完全不受阻塞；
+    - `mdl_reclaim_unload_all()` 同步计入活动 `staging` 槽，避免在途加载窗口误清空持久化；
+    - `mdl_reclaim_unload_and_forget()` 在 `MDL_UNLOAD_OK` 与 `MDL_UNLOAD_NOT_FOUND` 写前入口增加纵深防御检查（只要同名在 `DEFERRED_RECLAIM`、活动槽或 `staging` 仍有未回收实例，一律拒报成功并禁止触发 `remove_named`）。
+  - [mdl_kernel_rt.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_kernel_rt.c)：在 `s_slot_table_ops` 接入 `slot_tbl_has_staging_name()` 查询 `s_staging_slots[]`。
+- **离线验证结果**：
+  - **PC 宿主 C 单元测试（`MOCK_PASS`）**：扩展 [test_k5_9a_unload_forget.c](../mdl/tests/hil/esp32s31_kernel/host_tests/test_k5_9a_unload_forget.c) 新增 `T06`–`T08`（直接链接生产 `mdl_reclaim_mgr.c` + 带计数器假存储）：
+    - `T06`：完整复现 REVIEW 反例（`busy_app` 旧代在 `DEFERRED_RECLAIM` + `slot[1]` 新代可停 -> 新代干净释放，仍返回 `MDL_UF_ERR_RAM_ALREADY_DEFERRED`、`ok=false`、`remove_calls=0`、Flash 保留）、同槽真实热替换（`reserve` + `retire_with_ticket` 旧代挂起 + 新代在槽）、异名邻居 `"neighbor"` 正常卸载遗忘不阻塞、监督回收完成后重试仅删除一次（再重试 `NOT_FOUND` 且 0 次额外写）；
+    - `T07`：watchdog 关联槽（`free_obj=false, keep_fault_state=true`）直卸、watchdog 后热替换新代、监督先回收到 `FAULTED` 再卸载、以及 `TABLE_FULL` 满表滞留 + 异名可停邻居不被阻塞 + `supervisor_retry_in_slot` 恢复后重试仅删一次；
+    - `T08`：同槽表双同名槽与在途 `staging` 同名保护及异名邻居不阻塞。
+    - 在 `-std=c11 -O2 -Wall -Wextra -Werror` 下以 `CAP=1`、`CAP=2`、`CAP=32` 全部 PASS，联动回归 `test_k5_8a_reclaim_ownership.c`（`CAP=2`/`CAP=1`）与 `test_k5_7c_deferred_reclaim.c` 共 **6/6 C 二进制 PASS**。
+  - **全量 Harness Python 离线回归（`MOCK_PASS`）**：**121/121 PASS**。
+  - **RV32 目标对象独立编译检查（`OBJ_COMPILE_PASS`）**：`normal` / `safe_boot` 双配置独立编译全部 4 个内核 C 文件 **8/8 PASS**，`safe_boot/mdl_persist_esp.c.obj` `nm -u` Flash 写/擦引用为 **0**（未触碰 `build/`、`build_safe_boot/` 与预检报告）。
+- **未验证项**：
+  - **`PREFLIGHT_REBUILD_PENDING`**：本轮按约束未刷新整包预检固件与 `docs/evidence/preflight_report.json` / `k5_6_safe_boot_audit.json` 哈希，旧 `767688b` 哈希不代表 K5.9-A1 修改后的固件。
+  - **`HIL_NOT_RUN`**：严格离线执行，未接触串口或物理板卡。

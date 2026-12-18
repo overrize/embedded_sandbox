@@ -34,6 +34,7 @@ typedef struct {
     bool          holding_lock;
     bool          retire_pending;
     bool          persisted;
+    bool          faulted_reclaimed;
     bool          reclaimed;
     bool          freed;
 } mock_slot_t;
@@ -45,6 +46,7 @@ typedef struct {
 
 typedef struct {
     mock_slot_t         *slots[TEST_MAX_SLOTS];
+    const char          *staging_names[TEST_MAX_SLOTS];
     fake_persist_entry_t store[TEST_MAX_PERSIST];
     bool                 force_erase_fail;
     uint32_t             has_calls;
@@ -115,11 +117,15 @@ static bool op_try_stop(void *obj, bool force_kill, void *ctx)
 
 static void op_reclaim(void *obj, bool keep_fault, void *ctx)
 {
-    (void)keep_fault;
     harness_ctx_t *h = (harness_ctx_t *)ctx;
     mock_slot_t *s = (mock_slot_t *)obj;
-    assert(!s->reclaimed);
-    s->reclaimed = true;
+    if (keep_fault) {
+        assert(!s->reclaimed && !s->faulted_reclaimed);
+        s->faulted_reclaimed = true;
+    } else {
+        assert(!s->reclaimed);
+        s->reclaimed = true;
+    }
     h->reclaim_calls++;
 }
 
@@ -127,7 +133,7 @@ static void op_free(void *obj, void *ctx)
 {
     harness_ctx_t *h = (harness_ctx_t *)ctx;
     mock_slot_t *s = (mock_slot_t *)obj;
-    assert(s->reclaimed && !s->freed);
+    assert((s->reclaimed || s->faulted_reclaimed) && !s->freed);
     s->freed = true;
     h->free_calls++;
     free(s);
@@ -182,6 +188,17 @@ static void tbl_detach(uint32_t idx, void *obj, bool is_staging, void *ctx)
     harness_ctx_t *h = (harness_ctx_t *)ctx;
     assert(idx < TEST_MAX_SLOTS && h->slots[idx] == obj);
     h->slots[idx] = NULL;
+}
+
+static bool tbl_has_staging_name(const char *name, void *ctx)
+{
+    harness_ctx_t *h = (harness_ctx_t *)ctx;
+    for (uint32_t i = 0; i < TEST_MAX_SLOTS; i++) {
+        if (h->staging_names[i] == NULL) continue;
+        if (name == NULL || name[0] == '\0') return true;
+        if (strncmp(h->staging_names[i], name, 16u) == 0) return true;
+    }
+    return false;
 }
 
 /* ---- Persistence ops with strict counters ---- */
@@ -254,6 +271,7 @@ static void init_env(harness_ctx_t *h, mdl_reclaim_mgr_t *mgr,
     tbl->set_retire_pending = tbl_set_retire_pending;
     tbl->close_gate_only    = tbl_close_gate;
     tbl->detach_slot        = tbl_detach;
+    tbl->has_staging_name   = tbl_has_staging_name;
     tbl->ctx                = h;
 
     memset(pops, 0, sizeof(*pops));
@@ -512,16 +530,378 @@ static void test_05_unload_all_success_and_persist_erase_failures(void)
     printf("[PASS] T05 unload-all & Flash erase failure propagation\n");
 }
 
+static void test_06_two_gen_same_name_review_counterexample_and_hotswap(void)
+{
+    harness_ctx_t h;
+    mdl_reclaim_mgr_t mgr;
+    mdl_slot_table_ops_t tbl;
+    mdl_persist_ops_t pops;
+    init_env(&h, &mgr, &tbl, &pops, true);
+
+    /*
+     * 6a. Exact REVIEW.md counterexample:
+     *   - gen1 "busy_app" unloaded into DEFERRED_RECLAIM (pending=1, 0 Flash writes)
+     *   - gen2 "busy_app" loaded into slot 1 (stoppable)
+     *   - unload+forget "busy_app" MUST stop gen2 cleanly yet STILL report pending
+     *     (ok=false, remove_calls=0, Flash copy preserved) because gen1 is unreclaimed!
+     */
+    mock_slot_t *gen1 = alloc_slot(&h, 0, "busy_app", true, true);
+    alloc_slot(&h, 2, "neighbor", false, true);
+    fake_store_put(&h, "busy_app");
+    fake_store_put(&h, "neighbor");
+
+    mdl_unload_forget_report_t rep;
+    assert(mdl_reclaim_unload_and_forget(&mgr, &tbl, &pops, "busy_app", true, 600u, &rep)
+           == MDL_UF_ERR_RAM_DEFERRED_PENDING);
+    assert(!rep.ok && !rep.persist_write_called && h.remove_calls == 0u);
+    assert(mdl_reclaim_pending_count(&mgr) == 1u);
+    assert(fake_store_exists(&h, "busy_app"));
+
+    /* Insert stoppable gen2 with the exact same name in slot 1 (REVIEW.md repro) */
+    alloc_slot(&h, 1, "busy_app", false, true);
+    assert(mdl_reclaim_unload_and_forget(&mgr, &tbl, &pops, "busy_app", true, 605u, &rep)
+           == MDL_UF_ERR_RAM_ALREADY_DEFERRED);
+    assert(!rep.ok && !rep.persist_write_called && !rep.persist_erased);
+    assert(h.remove_calls == 0u && h.forget_all_calls == 0u);
+    assert(h.slots[1] == NULL); /* gen2 cleanly stopped & freed */
+    assert(mdl_reclaim_pending_count(&mgr) == 1u); /* gen1 still tracked */
+    assert(fake_store_exists(&h, "busy_app") && fake_store_exists(&h, "neighbor"));
+
+    /* Plain unload without --forget MUST ALSO not falsely report ok while gen1 is pending */
+    alloc_slot(&h, 1, "busy_app", false, true);
+    assert(mdl_reclaim_unload_and_forget(&mgr, &tbl, &pops, "busy_app", false, 606u, &rep)
+           == MDL_UF_ERR_RAM_ALREADY_DEFERRED);
+    assert(!rep.ok && h.slots[1] == NULL && mdl_reclaim_pending_count(&mgr) == 1u);
+
+    /* 6b. Unrelated neighbor "neighbor" is NOT blocked by pending "busy_app" */
+    assert(mdl_reclaim_unload_and_forget(&mgr, &tbl, &pops, "neighbor", true, 608u, &rep)
+           == MDL_UF_OK);
+    assert(rep.ok && rep.persist_write_called && rep.persist_erased);
+    assert(h.slots[2] == NULL && !fake_store_exists(&h, "neighbor"));
+    assert(fake_store_exists(&h, "busy_app")); /* busy_app untouched! */
+    assert(h.remove_calls == 1u);
+
+    /* 6c. Supervisor recovers gen1 -> retry deletes "busy_app" ONCE; extra retry does 0 writes */
+    gen1->holding_lock = false;
+    assert(mdl_reclaim_supervisor_tick(&mgr, 610u) == 1u);
+    assert(mdl_reclaim_pending_count(&mgr) == 0u);
+
+    assert(mdl_reclaim_unload_and_forget(&mgr, &tbl, &pops, "busy_app", true, 615u, &rep)
+           == MDL_UF_OK_PERSIST_ONLY_FORGOTTEN);
+    assert(rep.ok && rep.persist_write_called && rep.persist_erased);
+    assert(!fake_store_exists(&h, "busy_app") && h.remove_calls == 2u);
+
+    /* Second retry after deletion: NOT_FOUND and ZERO additional Flash writes */
+    assert(mdl_reclaim_unload_and_forget(&mgr, &tbl, &pops, "busy_app", true, 616u, &rep)
+           == MDL_UF_ERR_NOT_FOUND);
+    assert(!rep.ok && !rep.persist_write_called && !rep.persist_erased);
+    assert(h.remove_calls == 2u);
+
+    /*
+     * 6d. Real reachable hot-swap on the SAME slot (slot 0):
+     *   - gen1 running in slot 0 holding lock
+     *   - hot-swap reserves ticket, promotes gen2 into slot 0, retires gen1 -> DEFERRED_RECLAIM
+     *   - unload+forget stops gen2, MUST still fail with 0 Flash writes until Supervisor reclaims gen1
+     */
+    mock_slot_t *hs_v1 = alloc_slot(&h, 0, "swap_app", true, true);
+    fake_store_put(&h, "swap_app");
+
+    mdl_reclaim_ticket_t ticket = MDL_RECLAIM_TICKET_INVALID;
+    assert(mdl_reclaim_reserve(&mgr, &ticket));
+    /* Atomic commit: slot 0 now points to hs_v2 (stoppable), hs_v1 retired with ticket */
+    mock_slot_t *hs_v2 = (mock_slot_t *)calloc(1u, sizeof(mock_slot_t));
+    assert(hs_v2 != NULL);
+    hs_v2->slot_id = 0;
+    hs_v2->inst.slot_id = 0;
+    hs_v2->inst.generation = s_next_gen++;
+    snprintf(hs_v2->name, sizeof(hs_v2->name), "%s", "swap_app");
+    hs_v2->holding_lock = false;
+    hs_v2->persisted = true;
+    h.slots[0] = hs_v2;
+    assert(mdl_reclaim_retire_with_ticket(&mgr, ticket, hs_v1, hs_v1->inst, "swap_app",
+                                          false, false, true, 620u)
+           == MDL_RECLAIM_DEFERRED_PENDING);
+    assert(mdl_reclaim_pending_count(&mgr) == 1u);
+
+    uint32_t before_rm = h.remove_calls;
+    assert(mdl_reclaim_unload_and_forget(&mgr, &tbl, &pops, "swap_app", true, 625u, &rep)
+           == MDL_UF_ERR_RAM_ALREADY_DEFERRED);
+    assert(!rep.ok && !rep.persist_write_called && h.remove_calls == before_rm);
+    assert(h.slots[0] == NULL && fake_store_exists(&h, "swap_app"));
+
+    /* Retry while hs_v1 still locked -> still ALREADY_DEFERRED, 0 writes */
+    assert(mdl_reclaim_unload_and_forget(&mgr, &tbl, &pops, "swap_app", true, 626u, &rep)
+           == MDL_UF_ERR_RAM_ALREADY_DEFERRED);
+    assert(!rep.ok && !rep.persist_write_called && h.remove_calls == before_rm);
+
+    /* Supervisor completes reclaim of hs_v1 -> retry deletes ONCE -> second retry NOT_FOUND */
+    hs_v1->holding_lock = false;
+    assert(mdl_reclaim_supervisor_tick(&mgr, 630u) == 1u);
+    assert(mdl_reclaim_pending_count(&mgr) == 0u);
+
+    assert(mdl_reclaim_unload_and_forget(&mgr, &tbl, &pops, "swap_app", true, 635u, &rep)
+           == MDL_UF_OK_PERSIST_ONLY_FORGOTTEN);
+    assert(rep.ok && rep.persist_write_called && rep.persist_erased);
+    assert(!fake_store_exists(&h, "swap_app") && h.remove_calls == before_rm + 1u);
+
+    assert(mdl_reclaim_unload_and_forget(&mgr, &tbl, &pops, "swap_app", true, 636u, &rep)
+           == MDL_UF_ERR_NOT_FOUND);
+    assert(!rep.ok && !rep.persist_write_called && h.remove_calls == before_rm + 1u);
+
+    cleanup_remaining(&h, &mgr, &tbl);
+    printf("[PASS] T06 two-gen same-name (REVIEW repro + real hot-swap + neighbor + single delete)\n");
+}
+
+static void test_07_watchdog_associated_slots_and_hotswap_and_table_full(void)
+{
+    harness_ctx_t h;
+    mdl_reclaim_mgr_t mgr;
+    mdl_slot_table_ops_t tbl;
+    mdl_persist_ops_t pops;
+    init_env(&h, &mgr, &tbl, &pops, true);
+
+    mdl_unload_forget_report_t rep;
+
+    /*
+     * 7a. Watchdog-associated slot (free_obj=false, keep_fault_state=true):
+     *     slot stays in s_slots[0] AND is tracked in DEFERRED_RECLAIM.
+     */
+    mock_slot_t *w0 = alloc_slot(&h, 0, "wdog_app", true, true);
+    alloc_slot(&h, 1, "ok_nb1", false, true);
+    fake_store_put(&h, "wdog_app");
+    fake_store_put(&h, "ok_nb1");
+
+    assert(mdl_reclaim_retire(&mgr, w0, w0->inst, "wdog_app", true, true, false, 700u)
+           == MDL_RECLAIM_DEFERRED_PENDING);
+    assert(h.slots[0] == w0 && mdl_reclaim_pending_count(&mgr) == 1u);
+
+    /* Unload+forget detaches slot 0, upgrades free_obj=true, MUST NOT erase Flash! */
+    assert(mdl_reclaim_unload_and_forget(&mgr, &tbl, &pops, "wdog_app", true, 705u, &rep)
+           == MDL_UF_ERR_RAM_DEFERRED_PENDING);
+    assert(!rep.ok && !rep.persist_write_called && h.remove_calls == 0u);
+    assert(h.slots[0] == NULL && mdl_reclaim_pending_count(&mgr) == 1u);
+    assert(fake_store_exists(&h, "wdog_app"));
+
+    /* Neighbor ok_nb1 unloads+forgets freely */
+    assert(mdl_reclaim_unload_and_forget(&mgr, &tbl, &pops, "ok_nb1", true, 706u, &rep)
+           == MDL_UF_OK);
+    assert(rep.ok && !fake_store_exists(&h, "ok_nb1") && fake_store_exists(&h, "wdog_app"));
+    assert(h.remove_calls == 1u);
+
+    /* Supervisor recovers & frees w0 -> retry deletes wdog_app ONCE */
+    uint32_t frees_before = h.free_calls;
+    w0->holding_lock = false;
+    assert(mdl_reclaim_supervisor_tick(&mgr, 710u) == 1u);
+    assert(h.free_calls == frees_before + 1u && mdl_reclaim_pending_count(&mgr) == 0u);
+
+    assert(mdl_reclaim_unload_and_forget(&mgr, &tbl, &pops, "wdog_app", true, 715u, &rep)
+           == MDL_UF_OK_PERSIST_ONLY_FORGOTTEN);
+    assert(rep.ok && rep.persist_erased && !fake_store_exists(&h, "wdog_app"));
+    assert(h.remove_calls == 2u);
+    assert(mdl_reclaim_unload_and_forget(&mgr, &tbl, &pops, "wdog_app", true, 716u, &rep)
+           == MDL_UF_ERR_NOT_FOUND);
+    assert(h.remove_calls == 2u);
+
+    /*
+     * 7b. Watchdog-deferred gen1 in slot 0 -> hot-swapped to gen2 in slot 0 -> unload+forget:
+     *     retire_with_ticket upgrades existing watchdog entry to free_obj=true;
+     *     unloading gen2 MUST STILL block Flash deletion until gen1 is reclaimed!
+     */
+    mock_slot_t *wh1 = alloc_slot(&h, 0, "wdog_hs", true, true);
+    fake_store_put(&h, "wdog_hs");
+    assert(mdl_reclaim_retire(&mgr, wh1, wh1->inst, "wdog_hs", true, true, false, 720u)
+           == MDL_RECLAIM_DEFERRED_PENDING);
+
+    mdl_reclaim_ticket_t tk = MDL_RECLAIM_TICKET_INVALID;
+    /* Note: when CAP=1, hot-swap cannot reserve a new ticket while wh1 holds the only entry;
+     * when CAP>=2, reserve succeeds and retire_with_ticket cancels the redundant ticket! */
+    bool reserved = mdl_reclaim_reserve(&mgr, &tk);
+    mock_slot_t *wh2 = (mock_slot_t *)calloc(1u, sizeof(mock_slot_t));
+    assert(wh2 != NULL);
+    wh2->slot_id = 0;
+    wh2->inst.slot_id = 0;
+    wh2->inst.generation = s_next_gen++;
+    snprintf(wh2->name, sizeof(wh2->name), "%s", "wdog_hs");
+    wh2->holding_lock = false;
+    wh2->persisted = true;
+    h.slots[0] = wh2;
+    assert(mdl_reclaim_retire_with_ticket(&mgr, reserved ? tk : MDL_RECLAIM_TICKET_INVALID,
+                                          wh1, wh1->inst, "wdog_hs",
+                                          false, false, true, 722u)
+           == MDL_RECLAIM_DEFERRED_PENDING);
+    assert(mdl_reclaim_pending_count(&mgr) == 1u);
+
+    uint32_t rm_before = h.remove_calls;
+    assert(mdl_reclaim_unload_and_forget(&mgr, &tbl, &pops, "wdog_hs", true, 725u, &rep)
+           == MDL_UF_ERR_RAM_ALREADY_DEFERRED);
+    assert(!rep.ok && !rep.persist_write_called && h.remove_calls == rm_before);
+    assert(h.slots[0] == NULL && fake_store_exists(&h, "wdog_hs"));
+
+    wh1->holding_lock = false;
+    assert(mdl_reclaim_supervisor_tick(&mgr, 730u) == 1u);
+    assert(mdl_reclaim_pending_count(&mgr) == 0u);
+    assert(mdl_reclaim_unload_and_forget(&mgr, &tbl, &pops, "wdog_hs", true, 735u, &rep)
+           == MDL_UF_OK_PERSIST_ONLY_FORGOTTEN);
+    assert(rep.ok && !fake_store_exists(&h, "wdog_hs") && h.remove_calls == rm_before + 1u);
+    assert(mdl_reclaim_unload_and_forget(&mgr, &tbl, &pops, "wdog_hs", true, 736u, &rep)
+           == MDL_UF_ERR_NOT_FOUND);
+    assert(h.remove_calls == rm_before + 1u);
+
+    /*
+     * 7c. Watchdog-deferred slot reclaimed by Supervisor FIRST (keep_fault_state=true,
+     *     slot remains FAULTED in slot 0) -> unload+forget cleans slot & deletes ONCE.
+     */
+    mock_slot_t *wf = alloc_slot(&h, 0, "wdog_flt", true, true);
+    fake_store_put(&h, "wdog_flt");
+    assert(mdl_reclaim_retire(&mgr, wf, wf->inst, "wdog_flt", true, true, false, 740u)
+           == MDL_RECLAIM_DEFERRED_PENDING);
+    wf->holding_lock = false;
+    assert(mdl_reclaim_supervisor_tick(&mgr, 745u) == 1u);
+    assert(mdl_reclaim_pending_count(&mgr) == 0u && h.slots[0] == wf && wf->faulted_reclaimed);
+
+    rm_before = h.remove_calls;
+    assert(mdl_reclaim_unload_and_forget(&mgr, &tbl, &pops, "wdog_flt", true, 750u, &rep)
+           == MDL_UF_OK);
+    assert(rep.ok && rep.persist_erased && h.slots[0] == NULL);
+    assert(!fake_store_exists(&h, "wdog_flt") && h.remove_calls == rm_before + 1u);
+    assert(mdl_reclaim_unload_and_forget(&mgr, &tbl, &pops, "wdog_flt", true, 751u, &rep)
+           == MDL_UF_ERR_NOT_FOUND);
+    assert(h.remove_calls == rm_before + 1u);
+
+    /*
+     * 7d. Watchdog TABLE_FULL: deferred table saturated -> watchdog returns TABLE_FULL ->
+     *     unload+forget retains in-slot with 0 Flash writes -> stoppable neighbor still
+     *     unloads+forgets cleanly -> Supervisor retry_in_slot frees wdog -> retry deletes ONCE!
+     */
+    uint32_t cap = MDL_DEFERRED_RECLAIM_CAP;
+    for (uint32_t i = 0; i < cap; i++) {
+        char nm[16];
+        snprintf(nm, sizeof(nm), "wfill_%u", (unsigned)i);
+        mock_slot_t *fl = (mock_slot_t *)calloc(1u, sizeof(mock_slot_t));
+        assert(fl != NULL);
+        fl->slot_id = (int)i;
+        fl->inst.slot_id = (int16_t)i;
+        fl->inst.generation = s_next_gen++;
+        snprintf(fl->name, sizeof(fl->name), "%s", nm);
+        fl->holding_lock = true;
+        assert(mdl_reclaim_retire(&mgr, fl, fl->inst, nm, false, false, true, 760u)
+               == MDL_RECLAIM_DEFERRED_PENDING);
+    }
+    mock_slot_t *wt = alloc_slot(&h, 0, "wdog_full", true, true);
+    alloc_slot(&h, 1, "ok_nb2", false, true);
+    fake_store_put(&h, "wdog_full");
+    fake_store_put(&h, "ok_nb2");
+
+    assert(mdl_reclaim_retire(&mgr, wt, wt->inst, "wdog_full", true, true, false, 765u)
+           == MDL_RECLAIM_TABLE_FULL);
+    rm_before = h.remove_calls;
+    assert(mdl_reclaim_unload_and_forget(&mgr, &tbl, &pops, "wdog_full", true, 766u, &rep)
+           == MDL_UF_ERR_RAM_RETAINED_TABLE_FULL);
+    assert(!rep.ok && !rep.persist_write_called && h.remove_calls == rm_before);
+    assert(h.slots[0] == wt && wt->retire_pending && fake_store_exists(&h, "wdog_full"));
+
+    /* Unrelated stoppable neighbor ok_nb2 succeeds even while deferred table is FULL! */
+    assert(mdl_reclaim_unload_and_forget(&mgr, &tbl, &pops, "ok_nb2", true, 767u, &rep)
+           == MDL_UF_OK);
+    assert(rep.ok && h.slots[1] == NULL && !fake_store_exists(&h, "ok_nb2"));
+    assert(fake_store_exists(&h, "wdog_full") && h.remove_calls == rm_before + 1u);
+
+    /* Release wt lock -> Supervisor retry_in_slot completes wt without needing deferred slot */
+    wt->holding_lock = false;
+    uint32_t prom = 0u, still = 0u;
+    assert(mdl_reclaim_supervisor_retry_in_slot(&mgr, &tbl, 770u, &prom, &still) == 1u);
+    assert(h.slots[0] == NULL && prom == 0u && still == 0u);
+
+    /* Retry unload+forget deletes wdog_full ONCE (even while unrelated fillers stay deferred!) */
+    assert(mdl_reclaim_unload_and_forget(&mgr, &tbl, &pops, "wdog_full", true, 775u, &rep)
+           == MDL_UF_OK_PERSIST_ONLY_FORGOTTEN);
+    assert(rep.ok && !fake_store_exists(&h, "wdog_full") && h.remove_calls == rm_before + 2u);
+    assert(mdl_reclaim_unload_and_forget(&mgr, &tbl, &pops, "wdog_full", true, 776u, &rep)
+           == MDL_UF_ERR_NOT_FOUND);
+    assert(h.remove_calls == rm_before + 2u);
+
+    cleanup_remaining(&h, &mgr, &tbl);
+    printf("[PASS] T07 watchdog-associated slots (direct / hot-swap / faulted / table-full)\n");
+}
+
+static void test_08_dual_slot_same_name_and_inflight_staging(void)
+{
+    harness_ctx_t h;
+    mdl_reclaim_mgr_t mgr;
+    mdl_slot_table_ops_t tbl;
+    mdl_persist_ops_t pops;
+    init_env(&h, &mgr, &tbl, &pops, true);
+
+    mdl_unload_forget_report_t rep;
+
+    /* 8a. Two slots in s_slots[] with same name: slot 0 stoppable, slot 1 holding lock */
+    alloc_slot(&h, 0, "dup_app", false, true);
+    mock_slot_t *d1 = alloc_slot(&h, 1, "dup_app", true, true);
+    fake_store_put(&h, "dup_app");
+
+    assert(mdl_reclaim_unload_and_forget(&mgr, &tbl, &pops, "dup_app", true, 800u, &rep)
+           == MDL_UF_ERR_RAM_DEFERRED_PENDING);
+    assert(!rep.ok && !rep.persist_write_called && h.remove_calls == 0u);
+    assert(h.slots[0] == NULL && h.slots[1] == NULL && mdl_reclaim_pending_count(&mgr) == 1u);
+    assert(fake_store_exists(&h, "dup_app"));
+
+    d1->holding_lock = false;
+    assert(mdl_reclaim_supervisor_tick(&mgr, 805u) == 1u);
+    assert(mdl_reclaim_unload_and_forget(&mgr, &tbl, &pops, "dup_app", true, 810u, &rep)
+           == MDL_UF_OK_PERSIST_ONLY_FORGOTTEN);
+    assert(rep.ok && !fake_store_exists(&h, "dup_app") && h.remove_calls == 1u);
+
+    /* 8b. Concurrent in-flight staging instance with same name */
+    alloc_slot(&h, 0, "stage_app", false, true);
+    alloc_slot(&h, 2, "ok_nb3", false, true);
+    h.staging_names[0] = "stage_app";
+    fake_store_put(&h, "stage_app");
+    fake_store_put(&h, "ok_nb3");
+
+    /* Unload+forget stops slot 0, sees staging "stage_app" still active -> 0 Flash writes */
+    assert(mdl_reclaim_unload_and_forget(&mgr, &tbl, &pops, "stage_app", true, 820u, &rep)
+           == MDL_UF_ERR_RAM_ALREADY_DEFERRED);
+    assert(!rep.ok && !rep.persist_write_called && h.remove_calls == 1u);
+    assert(h.slots[0] == NULL && fake_store_exists(&h, "stage_app"));
+
+    /* Unrelated neighbor ok_nb3 is NOT blocked by staging "stage_app" */
+    assert(mdl_reclaim_unload_and_forget(&mgr, &tbl, &pops, "ok_nb3", true, 822u, &rep)
+           == MDL_UF_OK);
+    assert(rep.ok && !fake_store_exists(&h, "ok_nb3") && fake_store_exists(&h, "stage_app"));
+    assert(h.remove_calls == 2u);
+
+    /* Unload-all --forget while staging is active -> incomplete, 0 forget_all calls */
+    assert(mdl_reclaim_unload_and_forget(&mgr, &tbl, &pops, "", true, 824u, &rep)
+           == MDL_UF_ERR_RAM_ALL_INCOMPLETE);
+    assert(!rep.ok && !rep.persist_write_called && h.forget_all_calls == 0u);
+    assert(fake_store_exists(&h, "stage_app"));
+
+    /* Staging finishes/clears -> retry deletes stage_app ONCE */
+    h.staging_names[0] = NULL;
+    assert(mdl_reclaim_unload_and_forget(&mgr, &tbl, &pops, "stage_app", true, 830u, &rep)
+           == MDL_UF_OK_PERSIST_ONLY_FORGOTTEN);
+    assert(rep.ok && !fake_store_exists(&h, "stage_app") && h.remove_calls == 3u);
+    assert(mdl_reclaim_unload_and_forget(&mgr, &tbl, &pops, "stage_app", true, 831u, &rep)
+           == MDL_UF_ERR_NOT_FOUND);
+    assert(h.remove_calls == 3u);
+
+    cleanup_remaining(&h, &mgr, &tbl);
+    printf("[PASS] T08 dual-slot same-name & in-flight staging protection\n");
+}
+
 int main(void)
 {
-    printf("=== K5.9-A Production Unload + Forget Decision Tests (CAP=%u) ===\n",
+    printf("=== K5.9-A / K5.9-A1 Production Unload + Forget Decision Tests (CAP=%u) ===\n",
            (unsigned)MDL_DEFERRED_RECLAIM_CAP);
     test_01_named_normal_and_ram_only_and_not_found();
     test_02_named_deferred_already_deferred_and_persist_only_after_reclaim();
     test_03_table_full_retained_in_slot_never_erases_flash();
     test_04_safe_boot_zero_flash_writes();
     test_05_unload_all_success_and_persist_erase_failures();
-    printf("ALL K5.9-A UNLOAD+FORGET TESTS PASSED (CAP=%u)!\n",
+    test_06_two_gen_same_name_review_counterexample_and_hotswap();
+    test_07_watchdog_associated_slots_and_hotswap_and_table_full();
+    test_08_dual_slot_same_name_and_inflight_staging();
+    printf("ALL K5.9-A / K5.9-A1 UNLOAD+FORGET TESTS PASSED (CAP=%u)!\n",
            (unsigned)MDL_DEFERRED_RECLAIM_CAP);
     return 0;
 }

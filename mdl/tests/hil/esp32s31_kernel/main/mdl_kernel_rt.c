@@ -1058,6 +1058,18 @@ static void slot_tbl_detach_slot(uint32_t idx, void *slot_obj, bool is_staging, 
     detach_slot_and_close_gate((int)idx, (kernel_slot_t *)slot_obj, is_staging);
 }
 
+static bool slot_tbl_has_staging_name(const char *name, void *ctx)
+{
+    (void)ctx;
+    for (int i = 0; i < MDL_KERNEL_MAX_SLOTS; i++) {
+        kernel_slot_t *s = s_staging_slots[i];
+        if (s == NULL) continue;
+        if (name == NULL || name[0] == '\0') return true;
+        if (strncmp(s->core.name, name, MDL_NAME_MAX) == 0) return true;
+    }
+    return false;
+}
+
 static const mdl_slot_table_ops_t s_slot_table_ops = {
     .max_slots          = MDL_KERNEL_MAX_SLOTS,
     .get_slot           = slot_tbl_get_slot,
@@ -1068,6 +1080,7 @@ static const mdl_slot_table_ops_t s_slot_table_ops = {
     .set_retire_pending = slot_tbl_set_retire_pending,
     .close_gate_only    = slot_tbl_close_gate_only,
     .detach_slot        = slot_tbl_detach_slot,
+    .has_staging_name   = slot_tbl_has_staging_name,
     .ctx                = NULL,
 };
 

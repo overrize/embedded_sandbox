@@ -642,6 +642,11 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-18 antigravity（K5.9-A1 修复双代同名组合卸载误删持久化副本反例）
+
+- **关闭 `b0ae232` REVIEW 双代同名反例**：修复 `mdl_reclaim_unload_named()` 扫描首个同名槽即提前返回而跳过 `DEFERRED_RECLAIM` 旧代或其他同名槽/在途 `staging` 槽的问题（`mdl_reclaim_mgr.h/.c` + `mdl_kernel_rt.c` 接入 `slot_tbl_has_staging_name`），并在 `mdl_reclaim_unload_and_forget()` 写前入口增加同名未回收实例纵深检查；保证只要同名仍有未回收实例绝不报完成或触发 `remove_named`，异名邻居卸载遗忘不阻塞，监督回收完成后重试只删除一次。
+- **离线验证与预检待刷新声明**：扩展 `test_k5_9a_unload_forget.c` 新增 `T06`–`T08`（复现 REVIEW 双代反例、同槽热替换旧代挂起、watchdog 关联槽四子场景、双槽与在途 `staging`、异名邻居不阻塞与单次删除断言），在 `CAP=1`/`CAP=2`/`CAP=32` 及 `k5_8a`(`CAP=2`/`CAP=1`)+`k5_7c` 共 **6/6 C 测试 PASS**，Python 回归 **121/121 PASS**，RV32 `normal`/`safe_boot` 独立 `.obj` 编译 **8/8 PASS**（`safe_boot` `nm -u` 0 写/擦引用）；未刷新预检固件哈希（`PREFLIGHT_REBUILD_PENDING`），`HIL_NOT_RUN`，详见 `docs/mdl_audit.md` §37。
+
 ### 2026-12-18 antigravity（K5.9-A 修复 `app_main.c` 卸载失败/延迟退场后意外删除持久化应用）
 
 - **消除 `unload --forget` 误删持久化应用与错误文本匹配**：新增只读查询 `mdl_persist_has_name()`（`mdl_persist_esp.h/.c`）、类型化生产决策函数 `mdl_reclaim_unload_and_forget()` 与 10 态 `mdl_unload_forget_status_t`（`mdl_reclaim_mgr.h/.c`），并由 `mdl_kernel_unload_ex()`（`mdl_kernel_rt.h/.c`）在 `rt_lock()` 内原子执行；`app_main.c` 移除卸载失败后无条件 `mdl_kernel_forget()` 及 `strncmp(err, "no loaded module", 16)`，覆盖具名/全量/仅持久化/纯 RAM/全局不存在/`SAFE_BOOT`/延迟退场/滞留表满/重复延迟/全量未清零/Flash 擦除失败全组合，关闭 `unload ghost --forget` 假成功。

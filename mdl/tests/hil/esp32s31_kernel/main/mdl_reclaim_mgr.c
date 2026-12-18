@@ -254,6 +254,26 @@ mdl_detach_outcome_t mdl_reclaim_detach_and_retire_slot(mdl_reclaim_mgr_t *mgr,
     return MDL_DETACH_RETAINED_IN_SLOT;
 }
 
+static bool slot_table_has_active_name(const mdl_slot_table_ops_t *tbl, const char *name)
+{
+    if (tbl == NULL || name == NULL || name[0] == '\0') return false;
+    if (tbl->get_slot != NULL) {
+        for (uint32_t i = 0; i < tbl->max_slots; i++) {
+            void *s = tbl->get_slot(i, tbl->ctx);
+            if (s == NULL) continue;
+            if (tbl->is_empty != NULL && tbl->is_empty(s, tbl->ctx)) continue;
+            const char *sname = (tbl->get_name != NULL) ? tbl->get_name(s, tbl->ctx) : NULL;
+            if (sname != NULL && strncmp(sname, name, 16u) == 0) {
+                return true;
+            }
+        }
+    }
+    if (tbl->has_staging_name != NULL && tbl->has_staging_name(name, tbl->ctx)) {
+        return true;
+    }
+    return false;
+}
+
 mdl_unload_result_t mdl_reclaim_unload_named(mdl_reclaim_mgr_t *mgr,
                                              const mdl_slot_table_ops_t *tbl,
                                              const char *name,
@@ -263,22 +283,44 @@ mdl_unload_result_t mdl_reclaim_unload_named(mdl_reclaim_mgr_t *mgr,
         return MDL_UNLOAD_NOT_FOUND;
     }
 
+    /*
+     * K5.9-A1: Scan ALL slots (never early-return on first match) AND always
+     * check deferred reclaim + staging for any remaining same-name generation.
+     * Stopping a newer generation cleanly MUST NOT report MDL_UNLOAD_OK while
+     * an older generation of the same name is still pending reclaim or retained.
+     */
+    bool matched_any_slot = false;
+    bool any_retained_table_full = false;
+    bool any_queued_deferred = false;
+
     for (uint32_t i = 0; i < tbl->max_slots; i++) {
         void *s = tbl->get_slot(i, tbl->ctx);
         if (s == NULL) continue;
         if (tbl->is_empty != NULL && tbl->is_empty(s, tbl->ctx)) continue;
         const char *sname = (tbl->get_name != NULL) ? tbl->get_name(s, tbl->ctx) : NULL;
         if (sname != NULL && strncmp(sname, name, 16u) == 0) {
+            matched_any_slot = true;
             mdl_detach_outcome_t dout = mdl_reclaim_detach_and_retire_slot(
                 mgr, tbl, i, s, false, true, now_ms);
-            if (dout == MDL_DETACH_DONE_NOW) return MDL_UNLOAD_OK;
-            if (dout == MDL_DETACH_QUEUED_DEFERRED) return MDL_UNLOAD_DEFERRED_PENDING;
-            return MDL_UNLOAD_RETAINED_TABLE_FULL;
+            if (dout == MDL_DETACH_QUEUED_DEFERRED) {
+                any_queued_deferred = true;
+            } else if (dout == MDL_DETACH_RETAINED_IN_SLOT) {
+                any_retained_table_full = true;
+            }
         }
     }
 
-    if (mdl_reclaim_has_pending_name(mgr, name)) {
+    if (any_retained_table_full) {
+        return MDL_UNLOAD_RETAINED_TABLE_FULL;
+    }
+    if (any_queued_deferred) {
+        return MDL_UNLOAD_DEFERRED_PENDING;
+    }
+    if (mdl_reclaim_has_pending_name(mgr, name) || slot_table_has_active_name(tbl, name)) {
         return MDL_UNLOAD_ALREADY_DEFERRED;
+    }
+    if (matched_any_slot) {
+        return MDL_UNLOAD_OK;
     }
     return MDL_UNLOAD_NOT_FOUND;
 }
@@ -311,6 +353,9 @@ bool mdl_reclaim_unload_all(mdl_reclaim_mgr_t *mgr,
             if (s != NULL) {
                 rep.total_retained++;
             }
+        }
+        if (tbl->has_staging_name != NULL && tbl->has_staging_name(NULL, tbl->ctx)) {
+            rep.total_retained++;
         }
     }
 
@@ -360,6 +405,14 @@ mdl_unload_forget_status_t mdl_reclaim_unload_and_forget(
 
         switch (r) {
         case MDL_UNLOAD_OK:
+            /* Defense-in-depth: never report OK or erase Flash if any same-name
+             * generation still resides in DEFERRED_RECLAIM, active slots, or staging. */
+            if (mdl_reclaim_has_pending_name(mgr, name) || slot_table_has_active_name(tbl, name)) {
+                rep.ram_named_result = MDL_UNLOAD_ALREADY_DEFERRED;
+                rep.status = MDL_UF_ERR_RAM_ALREADY_DEFERRED;
+                rep.ok = false;
+                break;
+            }
             if (!forget_flag) {
                 rep.status = MDL_UF_OK;
                 rep.ok = true;
@@ -408,6 +461,13 @@ mdl_unload_forget_status_t mdl_reclaim_unload_and_forget(
 
         case MDL_UNLOAD_NOT_FOUND:
         default:
+            /* Defense-in-depth: never treat as persist-only if any same-name instance remains. */
+            if (mdl_reclaim_has_pending_name(mgr, name) || slot_table_has_active_name(tbl, name)) {
+                rep.ram_named_result = MDL_UNLOAD_ALREADY_DEFERRED;
+                rep.status = MDL_UF_ERR_RAM_ALREADY_DEFERRED;
+                rep.ok = false;
+                break;
+            }
             /* Not loaded and not deferred in RAM. */
             if (forget_flag &&
                 persist->has_persisted_named != NULL &&
