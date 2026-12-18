@@ -63,6 +63,11 @@ bool mdl_kernel_current_is_staging(void);
 bool mdl_kernel_inst_has_resource(mdl_inst_id_t inst, uint8_t kind, uint8_t id);
 bool mdl_kernel_inst_is_running(mdl_inst_id_t inst);
 
+/* K5.6-A: Track host mutex nesting on the current module worker task so a
+ * forced kill NEVER deletes a task while it still holds a host lock. */
+void mdl_kernel_host_lock_enter(void);
+void mdl_kernel_host_lock_exit(void);
+
 /* Post an event to an exact module instance's independent worker task. */
 bool mdl_kernel_post_event(mdl_inst_id_t inst, const mdl_event_t *evt);
 

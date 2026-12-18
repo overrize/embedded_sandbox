@@ -368,3 +368,19 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   - **主机模拟（`MOCK_PASS`）**：全量 8 套 C 主机测试（K1/K2/K3/K4/K5.1/K5.2/K5.3/K5.4）+ 38/38 项 Python Harness 单测全部通过。
   - **实际固件编译（`BUILD_PASS`）**：标准模式（`273.81 KiB`）与安全启动模式（`270.25 KiB`）双配置编译通过，14 项禁止模式 ELF 扫描 0 命中。
   - **真机验证（`BLOCKED`）**：尚未执行任何 `COM7` 刷写（`com7_flashed=false`），已完备提交授权申请条件，等待用户审批后按 `backup -> flash safe_boot -> L0/L1/L2/L3 -> restore` 执行。
+
+---
+
+## 16. K5.6-A RPC 与 Provider 队列生命周期及强杀锁安全（2026-12-18）
+
+- **缺陷定位**：原 `mdl_kernel_rt.c` 在 `k2_dispatch_to_provider()`、`mdl_kernel_post_event()`、`mdl_kernel_run_command()` 中释放锁后向 `prov->work_q` 发送消息，与并发卸载路径的 `vQueueDelete()` + `free(slot)` 存在队列 UAF 竞态；且强制 `vTaskDelete()` 未校验该 worker 是否正持有宿主互斥锁。
+- **修复实现**：
+  - 新增便携队列门控与强杀锁守卫 [mdl_wq_lifecycle.h](../mdl/tests/hil/esp32s31_kernel/main/mdl_wq_lifecycle.h) / [mdl_wq_lifecycle.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_wq_lifecycle.c)（状态机 `OPEN -> CLOSING -> DESTROYED`）。
+  - 在 `mdl_kernel_rt.c` 中以单把叶子临界区 `s_wq_mux` 原子保护 `s_slots/s_staging_slots` 查表与 `in_flight_senders++`（`find_and_acquire_inst_wq`）以及摘除与 `CLOSING`（`detach_slot_and_close_gate`）。
+  - 所有跨任务队列发送改为 10ms 短片可取消循环：一旦 provider 进入 `CLOSING`，在途发送者立即中止并释放引用，新发送者立即被拒。
+  - `stop_worker_task()` 严格按 `CLOSING -> wait_senders_drained -> 优雅停机 -> wait_host_locks_released(host_lock_depth == 0) -> vTaskDelete -> mdl_wq_try_destroy -> vQueueDelete` 顺序执行；若极端情况等待窗口后 `host_lock_depth > 0`，拒绝盲目 `vTaskDelete` 制造永久死锁，记录 `host_lock_held_at_kill` 并暂缓释放对象。
+  - 全部宿主锁入口（`svc_lock`, `rpc_os_lock`, `s_bus_mtx`, `s_tx_mtx`）统一接入 `mdl_kernel_host_lock_enter/exit()`。
+- **验证分级**：
+  - **主机模拟（`MOCK_PASS`）**：真实多线程 OS 并发测试 [test_k5_6a_wq_concurrency.c](../mdl/tests/hil/esp32s31_kernel/host_tests/test_k5_6a_wq_concurrency.c) **4/4 套件 ALL PASS**（队列销毁魔数哨兵防 UAF、双线程阻塞发送遭并发卸载及时中止、双线程持锁等待与卡锁拒杀、4 线程 60 轮热替换/卸载/重建交错并发压测：`rpc_ok=92`, `rpc_gone=57`, `timeout_or_busy=34`, `pool_in_use=0`）。
+  - **实际固件编译（`BUILD_PASS`）**：`esp32s31_kernel.bin` `281,680 B (275.08 KiB <= 350 KiB)`。
+  - **真机验证（`BLOCKED`）**：未刷写 `COM7`。

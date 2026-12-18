@@ -8,6 +8,7 @@ idf_component_register(
         "mdl_k1_trap.c"
         "mdl_service.c"
         "mdl_rpc_pool.c"
+        "mdl_wq_lifecycle.c"
         "mdl_irq_router.c"
         "mdl_irq_esp.c"
         "mdl_bus_esp.c"

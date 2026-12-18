@@ -28,6 +28,7 @@
 #include "mdl_persist_esp.h"
 #include "mdl_rpc_pool.h"
 #include "mdl_service.h"
+#include "mdl_wq_lifecycle.h"
 #include "registry.h"
 #include "sdkconfig.h"
 
@@ -102,6 +103,7 @@ typedef struct {
     TaskHandle_t         worker_task;
     QueueHandle_t        work_q;
     SemaphoreHandle_t    done_sem;
+    mdl_wq_gate_t        wq_gate;    /* K5.6-A: CLOSING + in-flight sender refcount + host lock depth */
     volatile int         last_rc;
     volatile bool        stop_requested;
     mdl_k1_slot_guard_t  guard;
@@ -132,6 +134,7 @@ static uint32_t s_next_inst_gen = 0u;
 static SemaphoreHandle_t s_rt_mtx = NULL;
 static SemaphoreHandle_t s_svc_mtx = NULL;
 static SemaphoreHandle_t s_rpc_mtx = NULL;
+static portMUX_TYPE      s_wq_mux  = portMUX_INITIALIZER_UNLOCKED;
 static SemaphoreHandle_t s_rpc_wait_sems[MDL_RPC_POOL_CAP];
 static mdl_rpc_pool_t    s_rpc_pool;
 static void (*s_console_writer)(const char *data, size_t len) = NULL;
@@ -230,6 +233,88 @@ bool mdl_kernel_inst_is_running(mdl_inst_id_t inst)
 {
     kernel_slot_t *s = find_inst_obj(inst);
     return (s != NULL && s->core.state == MDL_SLOT_RUNNING);
+}
+
+static void wq_os_lock(void *ctx)   { (void)ctx; portENTER_CRITICAL(&s_wq_mux); }
+static void wq_os_unlock(void *ctx) { (void)ctx; portEXIT_CRITICAL(&s_wq_mux); }
+static void wq_os_sleep(uint32_t ms, void *ctx)
+{
+    (void)ctx;
+    vTaskDelay(pdMS_TO_TICKS(ms > 0u ? ms : 1u));
+}
+
+static int wq_send_slice_freertos(void *q_raw, const void *msg, uint32_t slice_ms, void *ctx)
+{
+    (void)ctx;
+    if (q_raw == NULL) return -1;
+    TickType_t ticks = (slice_ms > 0u) ? pdMS_TO_TICKS(slice_ms) : 0;
+    return (xQueueSend((QueueHandle_t)q_raw, msg, ticks) == pdTRUE) ? 1 : 0;
+}
+
+/* Atomically look up an active instance AND acquire a work-queue sender reference
+ * under s_wq_mux so concurrent unload/hot-swap CANNOT delete work_q or free the slot! */
+static bool find_and_acquire_inst_wq(mdl_inst_id_t inst, kernel_slot_t **out_slot)
+{
+    if (out_slot != NULL) *out_slot = NULL;
+    if (!mdl_inst_is_valid(inst) || inst.slot_id >= MDL_KERNEL_MAX_SLOTS) return false;
+
+    bool ok = false;
+    portENTER_CRITICAL(&s_wq_mux);
+    kernel_slot_t *cand = s_slots[inst.slot_id];
+    if (cand == NULL || !mdl_inst_eq(cand->inst, inst)) {
+        cand = s_staging_slots[inst.slot_id];
+        if (cand == NULL || !mdl_inst_eq(cand->inst, inst)) {
+            cand = NULL;
+        }
+    }
+    if (cand != NULL &&
+        cand->core.state == MDL_SLOT_RUNNING &&
+        cand->wq_gate.state == MDL_WQ_STATE_OPEN &&
+        cand->wq_gate.queue_handle != NULL) {
+        cand->wq_gate.in_flight_senders++;
+        if (out_slot != NULL) *out_slot = cand;
+        ok = true;
+    } else if (cand != NULL &&
+               (cand->wq_gate.state == MDL_WQ_STATE_CLOSING ||
+                cand->wq_gate.state == MDL_WQ_STATE_DESTROYED)) {
+        cand->wq_gate.rejected_while_closing++;
+    }
+    portEXIT_CRITICAL(&s_wq_mux);
+    return ok;
+}
+
+static void detach_slot_and_close_gate(int idx, kernel_slot_t *s, bool is_staging)
+{
+    portENTER_CRITICAL(&s_wq_mux);
+    if (idx >= 0 && idx < MDL_KERNEL_MAX_SLOTS) {
+        if (is_staging) {
+            if (s_staging_slots[idx] == s) s_staging_slots[idx] = NULL;
+        } else {
+            if (s_slots[idx] == s) s_slots[idx] = NULL;
+        }
+    }
+    if (s != NULL && s->wq_gate.state == MDL_WQ_STATE_OPEN) {
+        s->wq_gate.state = MDL_WQ_STATE_CLOSING;
+    }
+    portEXIT_CRITICAL(&s_wq_mux);
+}
+
+void mdl_kernel_host_lock_enter(void)
+{
+    kernel_slot_t *s = current_slot_obj();
+    if (s != NULL) {
+        mdl_wq_host_lock_enter(&s->wq_gate);
+        mdl_k1_trap_critical_enter(s->inst);
+    }
+}
+
+void mdl_kernel_host_lock_exit(void)
+{
+    kernel_slot_t *s = current_slot_obj();
+    if (s != NULL) {
+        mdl_k1_trap_critical_exit(s->inst);
+        mdl_wq_host_lock_exit(&s->wq_gate);
+    }
 }
 
 static inline void trap_phase_syscall_enter(mdl_inst_id_t inst)
@@ -475,15 +560,13 @@ static int host_spi_xfer_stub(int b, const void *t, void *r, uint32_t l) { (void
 
 static inline void svc_lock(void)
 {
-    mdl_inst_id_t inst = mdl_kernel_current_inst();
-    if (mdl_inst_is_valid(inst)) mdl_k1_trap_critical_enter(inst);
+    mdl_kernel_host_lock_enter();
     if (s_svc_mtx) xSemaphoreTake(s_svc_mtx, portMAX_DELAY);
 }
 static inline void svc_unlock(void)
 {
     if (s_svc_mtx) xSemaphoreGive(s_svc_mtx);
-    mdl_inst_id_t inst = mdl_kernel_current_inst();
-    if (mdl_inst_is_valid(inst)) mdl_k1_trap_critical_exit(inst);
+    mdl_kernel_host_lock_exit();
 }
 
 static int k2_register_svc(const char *name, uint16_t ver_major, uint16_t ver_minor,
@@ -536,16 +619,14 @@ static int k2_release_svc(mdl_svc_handle_t handle)
 static void rpc_os_lock(void *ctx)
 {
     (void)ctx;
-    mdl_inst_id_t inst = mdl_kernel_current_inst();
-    if (mdl_inst_is_valid(inst)) mdl_k1_trap_critical_enter(inst);
+    mdl_kernel_host_lock_enter();
     if (s_rpc_mtx) xSemaphoreTake(s_rpc_mtx, portMAX_DELAY);
 }
 static void rpc_os_unlock(void *ctx)
 {
     (void)ctx;
     if (s_rpc_mtx) xSemaphoreGive(s_rpc_mtx);
-    mdl_inst_id_t inst = mdl_kernel_current_inst();
-    if (mdl_inst_is_valid(inst)) mdl_k1_trap_critical_exit(inst);
+    mdl_kernel_host_lock_exit();
 }
 static void rpc_os_reset_waiter(uint32_t slot_idx, void *ctx)
 {
@@ -579,8 +660,8 @@ static int k2_dispatch_to_provider(mdl_inst_id_t caller_inst,
         return handler(opcode, req, req_len, resp, resp_cap, out_resp_len, handler_ctx);
     }
 
-    kernel_slot_t *prov = find_inst_obj(provider_inst);
-    if (prov == NULL || prov->core.state != MDL_SLOT_RUNNING || prov->work_q == NULL) {
+    kernel_slot_t *prov = NULL;
+    if (!find_and_acquire_inst_wq(provider_inst, &prov)) {
         return MDL_SVC_ERR_PROVIDER_GONE;
     }
 
@@ -591,6 +672,7 @@ static int k2_dispatch_to_provider(mdl_inst_id_t caller_inst,
                                       req, req_len, resp_cap,
                                       &req_id, &pool_idx);
     if (alloc_rc != MDL_SVC_OK) {
+        mdl_wq_sender_release(&prov->wq_gate);
         return alloc_rc;
     }
 
@@ -600,17 +682,49 @@ static int k2_dispatch_to_provider(mdl_inst_id_t caller_inst,
     wmsg.rpc_req_id = req_id;
     uint32_t wait_ms = (timeout_ms > 0u) ? timeout_ms : 1000u;
 
-    /* Snapshot work_q handle before releasing svc_lock. */
-    QueueHandle_t prov_q = prov->work_q;
+    /* Sender refcount is already pinned on prov->wq_gate before releasing svc_lock,
+     * so prov & prov->work_q CANNOT be deleted until we release our refcount! */
     svc_unlock();
 
     kernel_slot_t *caller = current_slot_obj();
     if (caller != NULL) mdl_k1_guard_park(&caller->guard, now_uptime_ms(), wait_ms);
 
+    /* Short-slice close-aware send loop (max 10 ms per slice): aborts promptly if CLOSING. */
+    int send_res = -1;
+    uint32_t elapsed = 0u;
+    for (;;) {
+        if (mdl_wq_is_closing(&prov->wq_gate)) {
+            send_res = -2;
+            break;
+        }
+        uint32_t rem = (wait_ms > elapsed) ? (wait_ms - elapsed) : 0u;
+        uint32_t slice = (rem < 10u) ? rem : 10u;
+        int s = wq_send_slice_freertos(prov->wq_gate.queue_handle, &wmsg, slice, NULL);
+        if (s > 0) {
+            send_res = 0;
+            break;
+        }
+        if (s < 0) {
+            send_res = -2;
+            break;
+        }
+        if (rem == 0u || elapsed >= wait_ms) {
+            send_res = -1;
+            break;
+        }
+        elapsed += (slice > 0u) ? slice : 1u;
+    }
+
+    /* Release sender refcount BEFORE waiting for RPC reply so provider teardown is never blocked. */
+    mdl_wq_sender_release(&prov->wq_gate);
+
     int rc = MDL_SVC_ERR_TIMEOUT;
-    if (xQueueSend(prov_q, &wmsg, pdMS_TO_TICKS(wait_ms)) == pdTRUE) {
+    if (send_res == 0) {
         (void)xSemaphoreTake(s_rpc_wait_sems[pool_idx], pdMS_TO_TICKS(wait_ms));
         rc = mdl_rpc_pool_caller_finish(&s_rpc_pool, req_id, resp, resp_cap, out_resp_len);
+    } else if (send_res == -2) {
+        mdl_rpc_pool_abort_enqueue(&s_rpc_pool, req_id, false);
+        rc = MDL_SVC_ERR_PROVIDER_GONE;
     } else {
         mdl_rpc_pool_abort_enqueue(&s_rpc_pool, req_id, true);
         rc = MDL_SVC_ERR_BUSY;
@@ -761,36 +875,71 @@ static void record_fault_locked(int slot, const kernel_slot_t *s,
              (reason != NULL && reason[0] != '\0') ? reason : mdl_k1_mcause_name(mcause));
 }
 
-static void stop_worker_task(kernel_slot_t *s, bool force_kill)
+/*
+ * K5.6-A Safe Worker & Work-Queue Shutdown Sequence:
+ *   1. Flip wq_gate -> CLOSING (no new senders can enter).
+ *   2. Wake queued RPC callers so they abort immediately.
+ *   3. Wait until all in-flight senders drain to 0 (bounded by 10 ms send slice).
+ *   4. Stop worker gracefully; if force_kill needed, wait until host_lock_depth == 0
+ *      so we NEVER vTaskDelete() a task while it holds a host mutex!
+ *   5. Destroy work_q ONLY after worker is stopped AND in_flight_senders == 0.
+ * Returns true iff it is safe for the caller to free(s).
+ */
+static bool stop_worker_task(kernel_slot_t *s, bool force_kill)
 {
-    if (s == NULL) return;
+    if (s == NULL) return true;
+
+    mdl_wq_begin_close(&s->wq_gate);
     mdl_k1_trap_unbind_inst(s->inst, (void *)s->worker_task);
     /* Wake queued RPC callers immediately while worker drains or stops. */
     (void)mdl_rpc_pool_cancel_provider(&s_rpc_pool, s->inst, s->guard.faulted, false);
+
+    /* Wait for all in-flight senders holding a reference to work_q to exit cleanly. */
+    bool senders_drained = mdl_wq_wait_senders_drained(&s->wq_gate, 250u);
+
+    bool worker_stopped = true;
     if (s->worker_task != NULL) {
         if (!force_kill && s->work_q != NULL) {
             work_msg_t stop_msg = {.kind = WORK_STOP};
             s->stop_requested = true;
-            xQueueSend(s->work_q, &stop_msg, 0);
-            for (int t = 0; t < 10 && s->worker_task != NULL; t++) {
+            (void)xQueueSend(s->work_q, &stop_msg, 0);
+            for (int t = 0; t < 15 && s->worker_task != NULL; t++) {
                 vTaskDelay(pdMS_TO_TICKS(5));
             }
         }
         if (s->worker_task != NULL) {
-            TaskHandle_t th = s->worker_task;
-            s->worker_task = NULL;
-            s->core.task_handle = NULL;
-            vTaskDelete(th);
+            /* NEVER delete a task while it still holds a host mutex! */
+            if (mdl_wq_wait_host_locks_released(&s->wq_gate, 250u) == MDL_WQ_KILL_OK_SAFE) {
+                TaskHandle_t th = s->worker_task;
+                s->worker_task = NULL;
+                s->core.task_handle = NULL;
+                vTaskDelete(th);
+            } else {
+                /* Extreme defensive path: refuse blind vTaskDelete to prevent permanent
+                 * host deadlock; keep queue/slot pinned and record critical fault. */
+                worker_stopped = false;
+                record_fault_locked(s->inst.slot_id, s, 0xFFFF0003u, 0u, 0u,
+                                    "host_lock_held_at_kill");
+                mdl_kernel_puts("[kernel][CRITICAL] deferred vTaskDelete: worker still holds host lock\r\n");
+            }
         }
     }
-    if (s->work_q != NULL) {
-        vQueueDelete(s->work_q);
+
+    if (worker_stopped && senders_drained) {
+        void *q_raw = NULL;
+        if (mdl_wq_try_destroy(&s->wq_gate, &q_raw) && q_raw != NULL) {
+            vQueueDelete((QueueHandle_t)q_raw);
+        } else if (s->work_q != NULL && s->wq_gate.state == MDL_WQ_STATE_UNINIT) {
+            vQueueDelete(s->work_q);
+        }
         s->work_q = NULL;
+        if (s->done_sem != NULL) {
+            vSemaphoreDelete(s->done_sem);
+            s->done_sem = NULL;
+        }
+        return true;
     }
-    if (s->done_sem != NULL) {
-        vSemaphoreDelete(s->done_sem);
-        s->done_sem = NULL;
-    }
+    return false;
 }
 
 static void reclaim_slot_resources(kernel_slot_t *s, bool keep_fault_state)
@@ -969,9 +1118,16 @@ static bool start_worker_task(kernel_slot_t *s)
     s->work_q = xQueueCreate(KERNEL_WORK_Q_DEPTH, sizeof(work_msg_t));
     s->done_sem = xSemaphoreCreateBinary();
     if (s->work_q == NULL || s->done_sem == NULL) {
-        stop_worker_task(s, true);
+        (void)stop_worker_task(s, true);
         return false;
     }
+    mdl_wq_os_ops_t wq_ops = {
+        .lock     = wq_os_lock,
+        .unlock   = wq_os_unlock,
+        .sleep_ms = wq_os_sleep,
+        .os_ctx   = NULL,
+    };
+    mdl_wq_gate_init(&s->wq_gate, (void *)s->work_q, &wq_ops);
     mdl_k1_guard_reset(&s->guard, MDL_K1_EXEC_TIMEOUT_MS);
     char tname[24];
     snprintf(tname, sizeof(tname), "mdl_s%u_g%u",
@@ -986,7 +1142,7 @@ static bool start_worker_task(kernel_slot_t *s)
         &s->worker_task,
         (portNUM_PROCESSORS > 1) ? 1 : 0);
     if (ok != pdPASS || s->worker_task == NULL) {
-        stop_worker_task(s, true);
+        (void)stop_worker_task(s, true);
         return false;
     }
     s->core.task_handle = (void *)s->worker_task;
@@ -1035,16 +1191,21 @@ static void supervisor_watchdog_task(void *arg)
 bool mdl_kernel_post_event(mdl_inst_id_t inst, const mdl_event_t *evt)
 {
     if (evt == NULL || !mdl_inst_is_valid(inst)) return false;
-    kernel_slot_t *s = find_inst_obj(inst);
-    if (s == NULL || s->core.state != MDL_SLOT_RUNNING || s->work_q == NULL || s->core.evt_entry == NULL) {
+    kernel_slot_t *s = NULL;
+    if (!find_and_acquire_inst_wq(inst, &s)) {
         return false;
     }
-    work_msg_t msg = {.kind = WORK_EVT, .evt = *evt};
-    if (xQueueSend(s->work_q, &msg, 0) != pdTRUE) {
-        s->events_dropped++;
-        return false;
+    bool ok = false;
+    if (s->core.evt_entry != NULL && !mdl_wq_is_closing(&s->wq_gate)) {
+        work_msg_t msg = {.kind = WORK_EVT, .evt = *evt};
+        if (xQueueSend((QueueHandle_t)s->wq_gate.queue_handle, &msg, 0) == pdTRUE) {
+            ok = true;
+        } else {
+            s->events_dropped++;
+        }
     }
-    return true;
+    mdl_wq_sender_release(&s->wq_gate);
+    return ok;
 }
 
 static void parse_dict_params(kernel_slot_t *s, const uint8_t *meta, uint16_t meta_len)
@@ -1437,10 +1598,10 @@ bool mdl_kernel_load_image(const uint8_t *image, size_t len, bool persist,
         } else {
             snprintf(err_buf, err_cap, "module_init() returned %d; load aborted", staging->last_rc);
         }
-        s_staging_slots[target_idx] = NULL;
-        stop_worker_task(staging, true);
+        detach_slot_and_close_gate(target_idx, staging, true);
+        bool can_free = stop_worker_task(staging, true);
         reclaim_slot_resources(staging, false);
-        free(staging);
+        if (can_free) free(staging);
         rt_unlock();
         return false;
     }
@@ -1448,10 +1609,10 @@ bool mdl_kernel_load_image(const uint8_t *image, size_t len, bool persist,
     if (persist) {
         if (!mdl_persist_save(image, (uint32_t)len)) {
             /* ---- TX ROLLBACK on persist failure: old_inst stays 100% live! ---- */
-            s_staging_slots[target_idx] = NULL;
-            stop_worker_task(staging, false);
+            detach_slot_and_close_gate(target_idx, staging, true);
+            bool can_free = stop_worker_task(staging, false);
             reclaim_slot_resources(staging, false);
-            free(staging);
+            if (can_free) free(staging);
             rt_unlock();
             set_err(err_buf, err_cap, "flash persist save failed; rolled back");
             return false;
@@ -1460,9 +1621,14 @@ bool mdl_kernel_load_image(const uint8_t *image, size_t len, bool persist,
     }
 
     /* ---- TX Phase 3: COMMIT (atomic promotion of new_inst & service generation flip) ---- */
+    portENTER_CRITICAL(&s_wq_mux);
     s_slots[target_idx] = staging;
     s_staging_slots[target_idx] = NULL;
     staging->is_staging = false;
+    if (replacing && backup != NULL && backup->wq_gate.state == MDL_WQ_STATE_OPEN) {
+        backup->wq_gate.state = MDL_WQ_STATE_CLOSING;
+    }
+    portEXIT_CRITICAL(&s_wq_mux);
 
     svc_lock();
     mdl_svc_broker_commit_instance(old_inst, staging->inst);
@@ -1470,9 +1636,9 @@ bool mdl_kernel_load_image(const uint8_t *image, size_t len, bool persist,
 
     /* ---- TX Phase 4: RETIRE_OLD (strictly scoped to old_inst; NEVER touches new_inst!) ---- */
     if (replacing && backup != NULL) {
-        stop_worker_task(backup, false);
+        bool can_free = stop_worker_task(backup, false);
         reclaim_slot_resources(backup, false);
-        free(backup);
+        if (can_free) free(backup);
     }
 
     staging->load_us = (uint32_t)(esp_timer_get_time() - t0);
@@ -1487,10 +1653,10 @@ bool mdl_kernel_unload(const char *name, char *err_buf, size_t err_cap)
         for (int i = 0; i < MDL_KERNEL_MAX_SLOTS; i++) {
             if (s_slots[i] != NULL) {
                 kernel_slot_t *s = s_slots[i];
-                s_slots[i] = NULL;
-                stop_worker_task(s, false);
+                detach_slot_and_close_gate(i, s, false);
+                bool can_free = stop_worker_task(s, false);
                 reclaim_slot_resources(s, false);
-                free(s);
+                if (can_free) free(s);
             }
         }
         rt_unlock();
@@ -1500,10 +1666,10 @@ bool mdl_kernel_unload(const char *name, char *err_buf, size_t err_cap)
         if (s_slots[i] != NULL && s_slots[i]->core.state != MDL_SLOT_EMPTY &&
             strncmp(s_slots[i]->core.name, name, MDL_NAME_MAX) == 0) {
             kernel_slot_t *s = s_slots[i];
-            s_slots[i] = NULL;
-            stop_worker_task(s, false);
+            detach_slot_and_close_gate(i, s, false);
+            bool can_free = stop_worker_task(s, false);
             reclaim_slot_resources(s, false);
-            free(s);
+            if (can_free) free(s);
             rt_unlock();
             return true;
         }
@@ -1605,16 +1771,17 @@ int mdl_kernel_run_command(int argc, char **argv, int *out_ret)
     if (argc < 1 || argv == NULL || argv[0] == NULL) return -1;
 
     rt_lock();
-    kernel_slot_t *target = NULL;
+    mdl_inst_id_t target_inst = MDL_INST_INVALID;
     for (int i = 0; i < MDL_KERNEL_MAX_SLOTS; i++) {
         kernel_slot_t *s = s_slots[i];
         if (s != NULL && s->core.state == MDL_SLOT_RUNNING && s->core.cmd_entry != NULL &&
             s->work_q != NULL && strcmp(s->core.cmd_name, argv[0]) == 0) {
-            target = s;
+            target_inst = s->inst;
             break;
         }
     }
-    if (target == NULL) {
+    kernel_slot_t *target = NULL;
+    if (!mdl_inst_is_valid(target_inst) || !find_and_acquire_inst_wq(target_inst, &target)) {
         rt_unlock();
         return -1;
     }
@@ -1626,22 +1793,43 @@ int mdl_kernel_run_command(int argc, char **argv, int *out_ret)
     for (int i = 0; i < msg.argc; i++) {
         snprintf(msg.argv_copy[i], KERNEL_CMD_ARG_LEN, "%s", argv[i] ? argv[i] : "");
     }
-    QueueHandle_t q = target->work_q;
     SemaphoreHandle_t sem = target->done_sem;
-    /* Drain stale completion token and dispatch OUTSIDE s_rt_mtx! */
+    /* Drain stale completion token and dispatch OUTSIDE s_rt_mtx while holding sender refcount! */
     xSemaphoreTake(sem, 0);
     rt_unlock();
 
-    if (xQueueSend(q, &msg, pdMS_TO_TICKS(100)) != pdTRUE) {
-        if (out_ret != NULL) *out_ret = -126;
+    int sent = -1;
+    for (uint32_t waited = 0u; waited < 100u; waited += 10u) {
+        if (mdl_wq_is_closing(&target->wq_gate)) {
+            sent = -2;
+            break;
+        }
+        if (xQueueSend((QueueHandle_t)target->wq_gate.queue_handle, &msg, pdMS_TO_TICKS(10)) == pdTRUE) {
+            sent = 0;
+            break;
+        }
+    }
+    if (sent != 0) {
+        mdl_wq_sender_release(&target->wq_gate);
+        if (out_ret != NULL) *out_ret = (sent == -2) ? -127 : -126;
         return 0;
     }
-    /* Wait bounded by slightly more than watchdog timeout so Supervisor kills hung cmd cleanly. */
-    if (xSemaphoreTake(sem, pdMS_TO_TICKS(MDL_K1_EXEC_TIMEOUT_MS + 500u)) != pdTRUE) {
-        if (out_ret != NULL) *out_ret = -129;
-        return 0;
+
+    /* Wait in bounded slices so closing/unload wakes us promptly instead of hanging on deleted sem. */
+    int rc = -129;
+    uint32_t total_wait = MDL_K1_EXEC_TIMEOUT_MS + 500u;
+    for (uint32_t waited = 0u; waited < total_wait; waited += 20u) {
+        if (xSemaphoreTake(sem, pdMS_TO_TICKS(20)) == pdTRUE) {
+            rc = target->last_rc;
+            break;
+        }
+        if (mdl_wq_is_closing(&target->wq_gate)) {
+            rc = target->guard.faulted ? -128 : -127;
+            break;
+        }
     }
-    if (out_ret != NULL) *out_ret = target->last_rc;
+    mdl_wq_sender_release(&target->wq_gate);
+    if (out_ret != NULL) *out_ret = rc;
     return 0;
 }
 

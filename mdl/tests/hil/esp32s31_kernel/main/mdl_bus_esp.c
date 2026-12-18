@@ -179,10 +179,12 @@ static int bus_pulse_tx_impl(int pin_idx,
         syms[i].level1    = items[i].lvl1;
     }
 
+    mdl_kernel_host_lock_enter();
     if (s_bus_mtx) xSemaphoreTake(s_bus_mtx, portMAX_DELAY);
     pulse_chan_t *c = get_or_create_chan(inst, pin_idx, resolution_hz);
     if (c == NULL) {
         if (s_bus_mtx) xSemaphoreGive(s_bus_mtx);
+        mdl_kernel_host_lock_exit();
         return -3;
     }
 
@@ -200,6 +202,7 @@ static int bus_pulse_tx_impl(int pin_idx,
         esp_rom_delay_us(post_low_us);
     }
     if (s_bus_mtx) xSemaphoreGive(s_bus_mtx);
+    mdl_kernel_host_lock_exit();
 
     /* K5.4: NO task-context call to *_isr() here! Completion was signaled by rmt_hw_tx_done_isr. */
     return (err == ESP_OK) ? 0 : -4;

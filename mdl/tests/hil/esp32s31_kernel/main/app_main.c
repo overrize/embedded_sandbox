@@ -97,9 +97,11 @@ static void hb_reset(void)
 static void uart0_write_raw(const void *data, size_t len)
 {
     if (data == NULL || len == 0) return;
+    mdl_kernel_host_lock_enter();
     if (s_tx_mtx) xSemaphoreTake(s_tx_mtx, portMAX_DELAY);
     uart_write_bytes(UART_NUM_0, (const char *)data, len);
     if (s_tx_mtx) xSemaphoreGive(s_tx_mtx);
+    mdl_kernel_host_lock_exit();
 }
 
 static void console_writer(const char *data, size_t len)
