@@ -681,3 +681,39 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   - **单元测试（`MOCK_PASS`）**：新增 [test_p1_offline_bench.py](../mdl/tools/harness/test_p1_offline_bench.py)（15 项用例覆盖空/单值/乱序线性插值分位数与越界异常、冷热分离、独立目录、产物哈希确定性检测、缺失文件/编译错/链接错/工具链不可用/mock 失败/部分失败剔除统计/非法参数/`--port` 拒判与零开串口校验）；全量 Python 离线回归 **96/96 PASS**。
   - **PC 离线真测（`PC_BENCH_PASS`）**：上述 55/55 真实 `riscv32-esp-elf-gcc` + `packer.py` + `mock_host/run.py` 样本全过并落盘证据 JSON；沙箱下无交叉编译器权限实测失败关闭（`0/55`, `toolchain_unavailable`, 非 0 退出码）。
   - **未验证项**：`HIL_NOT_RUN`（端到端 `< 2s` 含 USB/串口与 ESP32-S31 设备确认耗时未实测；LuatOS、MicroPython、静态 C 实机对照全部 `NOT_MEASURED_YET`）。
+
+---
+
+## 32. P2 PC `mock_host` 热路径剖析与缓存优化（2026-12-18）
+
+- **耗时构成定位（优化前，Win11 + MinGW-W64 GCC 16.1.0，`k01_bench` 5 轮 p50）**：
+  1. **重复失败的 3 文件 `-fsanitize=address,undefined` 探测**：`405.7 ms`（每次调用先完整编译链接 `module.c + mock_api.c + main.c` 后才在链接期因 MinGW 无 `libasan/libubsan` 失败并丢弃重试）；
+  2. **重复编译固定宿主源码（`mock_api.c` + `main.c`）**：`181.0 ms`（3 文件无 sanitizer 编译链接 `369.9 ms` vs 单文件 `module.c` + 预编宿主 `.o` `188.9 ms`）；
+  3. **每次 `Harness.check()` 启动 Python 子进程执行 `mock_host/run.py`**：`33.2 ms`；
+  4. **Windows 临时汇编文件落盘 I/O**：加 `-pipe` 可将单文件+预编 `.o` 编译链接从 `188.9 ms` 进一步降至 `158.6 ms`（`-30.3 ms`）；
+  5. **真实运行 `mock_host.exe`**：`7.7 ms`。
+- **优化实现与安全不变量**：
+  - [mdl/tools/mock_host/run.py](../mdl/tools/mock_host/run.py)：
+    - 新增进程内 API `run_mock_host()`，原 CLI `python mdl/tools/mock_host/run.py <module.c> [--cc ...] [--keep-exe]` 及退出码/输出格式完全保留（另增 `--no-cache` 与 `MDL_MOCK_HOST_NO_CACHE=1` 旁路开关）。
+    - **工具链能力探测缓存**：仅对 1 行 C 探针做一次 `-fsanitize=address,undefined`（含运行校验）与 `-pipe` 探测；缓存键绑定编译器 `realpath`、`size`、`mtime_ns`、相关环境变量（`CPATH`/`C_INCLUDE_PATH`/`LIBRARY_PATH`/`COMPILER_PATH`/`GCC_EXEC_PREFIX`）及 `base_cflags`，内存+磁盘（`build/cache/tc_<key>.json`，原子 `os.replace`）双层复用。
+    - **固定宿主对象缓存（仅 `mock_api.o`、`main.o`）**：首次缺失时用 GCC `-MMD -MF` 采集完整源码与头文件依赖并计算每项精确 SHA256，内容寻址落盘至 `build/cache/obj_<full_key>/`；每次命中均校验所有依赖文件 SHA256 及 `.o` 文件 SHA256，任意头文件/源码/参数/环境变量/编译器变更或文件损坏均自动失效重建。
+    - **零作弊与并发隔离**：`module.c` 每次均从源码真实编译链接至每次独立的 `TemporaryDirectory` 可执行文件并真实运行（不再竞争固定路径 `build/mock_host.exe`），完整保留编译报错、运行时崩溃与常驻模块超时传播。
+  - [mdl/tools/harness/core.py](../mdl/tools/harness/core.py)：在进程内加载 `mdl/tools/mock_host/run.py` 直接调用 `run_mock_host()`（同既有 `packer.py` 复用模式），消除每次 `check()` 的 Python 子进程启动开销。
+- **P1 同 5 样例同口径优化前后对比（`--target esp32s31 --warm-runs 10`，优化前预先清空 `build/cache`，55/55 PASS，5/5 `.mdl` SHA256 与 P1 逐字节一致）**：
+  - 基线（P1）：[p1_esp32s31_offline_bench.json](evidence/p1_esp32s31_offline_bench.json)（SHA256 `7145d642b011f84d939ed93f8e5954c905c838cdcc3df5dc78cc0aedc849e3f5`）
+  - 优化后（P2）：[p2_esp32s31_offline_bench.json](evidence/p2_esp32s31_offline_bench.json)（SHA256 `3a9a5dc64205c8ff40e90b5a812650bb3f8b70f698137f30063217c7195855af`）
+
+  | 模块 | 冷 `mock_host` 前→后 (ms) | 热 `mock_host` p50 前→后 (ms / 降幅) | 热 `mock_host` p95 前→后 (ms / 降幅) | 热 `total` p50 前→后 (ms / 降幅) | 热 `total` p95 前→后 (ms / 降幅) |
+  | --- | --- | --- | --- | --- | --- |
+  | `hello` | `748.567` → `570.507` | `707.343` → `180.014` (`-74.6%`, `3.93×`) | `729.091` → `186.950` (`-74.4%`) | `949.502` → `410.613` (`-56.8%`) | `961.293` → `421.876` (`-56.1%`) |
+  | `k01_bench` | `741.291` → `188.941` | `740.544` → `183.007` (`-75.3%`, `4.05×`) | `756.091` → `193.178` (`-74.5%`) | `1032.256` → `470.913` (`-54.4%`) | `1060.544` → `489.295` (`-53.9%`) |
+  | `ws2812_drv` | `796.910` → `188.140` | `738.550` → `183.757` (`-75.1%`, `4.02×`) | `781.324` → `200.986` (`-74.3%`) | `986.289` → `439.959` (`-55.4%`) | `1029.414` → `454.675` (`-55.8%`) |
+  | `gt1151_touch` | `740.999` → `184.970` | `760.851` → `189.474` (`-75.1%`, `4.02×`) | `829.690` → `210.514` (`-74.6%`) | `1023.568` → `437.418` (`-57.3%`) | `1102.015` → `482.378` (`-56.2%`) |
+  | `heap` | `762.997` → `188.800` | `761.029` → `182.370` (`-76.0%`, `4.17×`) | `787.335` → `226.525` (`-71.2%`) | `1023.828` → `444.231` (`-56.6%`) | `1080.031` → `493.433` (`-54.3%`) |
+  | **50 轮聚合** | — | **`741.014` → `183.430` (`-75.2%`, `4.04×`)** | **`798.827` → `203.408` (`-74.5%`, `3.93×`)** | **`1014.026` → `440.901` (`-56.5%`, `2.30×`)** | **`1072.126` → `489.295` (`-54.4%`, `2.19×`)** |
+
+  - 注：全套 55 轮基准运行总墙钟从 `56 s` 降至 `26 s`；首个 `hello` 冷缓存样本（空缓存执行 1 行探针 + 编宿主 `.o` + 编跑 `hello`）亦从 `748.567 ms` 降至 `570.507 ms`。
+- **验证分级与未验证项**：
+  - **离线回归（`MOCK_PASS`）**：新增 [test_p2_mock_hotpath.py](../mdl/tools/harness/test_p2_mock_hotpath.py)（6 组测试覆盖模块变更真实重编执行、缺文件/语法错/运行时 `abort`/常驻超时/`Harness.check` 失败传播、传递头文件/宿主源码/编译参数/环境变量/编译器 stat/损坏 `.o`/`--no-cache` 缓存失效、6 线程并发无污染与原 CLI 兼容）；全量 Harness Python 回归 **102/102 PASS**。
+  - **真实 PC 对比（`PC_BENCH_PASS`）**：上述 55/55 样本全过，5/5 `.mdl` SHA256 与 P1 完全一致。
+  - **未验证项**：`HIL_NOT_RUN`（端到端 `< 2s` 仍缺 USB/串口与设备确认实机耗时）；Linux/Clang 支持 ASan 的工具链路径仅走通用探针逻辑、未在非 Windows 宿主机实测。

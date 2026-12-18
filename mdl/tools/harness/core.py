@@ -58,6 +58,17 @@ assert _packer_spec is not None and _packer_spec.loader is not None
 mdl_packer = importlib.util.module_from_spec(_packer_spec)
 _packer_spec.loader.exec_module(mdl_packer)
 
+# Reuse mdl/tools/mock_host/run.py in-process (avoids repeated Python subprocess startup)
+_mock_host_path = TOOLS_DIR / "mock_host" / "run.py"
+mdl_mock_host: Any = None
+if _mock_host_path.is_file():
+    _mock_spec = importlib.util.spec_from_file_location("mdl_mock_host_runner", _mock_host_path)
+    if _mock_spec is not None and _mock_spec.loader is not None:
+        _mock_mod = importlib.util.module_from_spec(_mock_spec)
+        sys.modules[_mock_spec.name] = _mock_mod
+        _mock_spec.loader.exec_module(_mock_mod)
+        mdl_mock_host = _mock_mod
+
 
 def _ms(elapsed_s: float) -> float:
     return round(elapsed_s * 1000.0, 3)
@@ -665,28 +676,29 @@ class MdlHarness:
 
             if run_mock:
                 t_m0 = time.perf_counter()
-                mock_script = TOOLS_DIR / "mock_host" / "run.py"
-                if mock_script.is_file():
+                if mdl_mock_host is not None:
                     try:
-                        mproc = subprocess.run(
-                            [sys.executable, str(mock_script), str(src_file)],
-                            capture_output=True,
-                            text=True,
-                            encoding="utf-8",
-                            errors="replace",
-                            timeout=5,
+                        mres = mdl_mock_host.run_mock_host(src_file)
+                    except SystemExit as exc:
+                        return _err_resp(
+                            "check",
+                            code="mock_host_failed",
+                            message=str(exc) or "mock_host failed",
+                            next_action="Fix the native logic/ASan error reported by mock_host before cross-compiling.",
+                            exit_code=EXIT_BUILD_ERROR,
+                            timing_ms={**timing, "mock_host": _ms(time.perf_counter() - t_m0), "total": _ms(time.perf_counter() - t0)},
                         )
-                        if mproc.returncode != 0:
-                            return _err_resp(
-                                "check",
-                                code="mock_host_failed",
-                                message=(mproc.stdout + mproc.stderr).strip() or "mock_host failed",
-                                next_action="Fix the native logic/ASan error reported by mock_host before cross-compiling.",
-                                exit_code=EXIT_BUILD_ERROR,
-                                timing_ms={**timing, "mock_host": _ms(time.perf_counter() - t_m0), "total": _ms(time.perf_counter() - t0)},
-                            )
-                    except subprocess.TimeoutExpired:
-                        diagnostics.append("mock_host timed out after 5s (resident module; skipped)")
+                    if mres.returncode != 0:
+                        return _err_resp(
+                            "check",
+                            code="mock_host_failed",
+                            message=(mres.stdout + mres.stderr).strip() or "mock_host failed",
+                            next_action="Fix the native logic/ASan error reported by mock_host before cross-compiling.",
+                            exit_code=EXIT_BUILD_ERROR,
+                            timing_ms={**timing, "mock_host": _ms(time.perf_counter() - t_m0), "total": _ms(time.perf_counter() - t0)},
+                        )
+                    if mres.timed_out:
+                        diagnostics.append("mock_host timed out (resident module; skipped)")
                 timing["mock_host"] = _ms(time.perf_counter() - t_m0)
 
             gcc = probe["compiler_path"]

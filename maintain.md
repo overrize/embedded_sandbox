@@ -642,6 +642,12 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-18 antigravity（P2 PC `mock_host` 热路径剖析与缓存优化）
+
+- **定位并消除 `mock_host` ~740 ms 热点开销**：实测原耗时主要来自每次重复失败的 3 文件 `-fsanitize=address,undefined` 探测（`405.7 ms`）、重复编译固定宿主 `mock_api.c`/`main.c`（`181.0 ms`）、每次 `Harness.check()` 启动 Python 子进程（`33.2 ms`）及临时汇编落盘 I/O（`-pipe` 节省 `30.3 ms`）。
+- **并发安全缓存与进程内复用**：升级 `mdl/tools/mock_host/run.py`（工具链能力单行探针缓存 + 基于 GCC `-MMD -MF` 依赖 SHA256 与 `.o` SHA256 校验的固定宿主对象内容寻址缓存 + 原子 `os.replace` + 每次独立临时可执行文件，保持 `module.c` 每次真实重编执行、错误传播与原 CLI 接口），并在 `mdl/tools/harness/core.py` 改为进程内调用 `run_mock_host()`。
+- **P1 同 5 样例同口径对比与回归**：清缓存后重跑 `bench-offline --target esp32s31 --warm-runs 10` 落盘 `docs/evidence/p2_esp32s31_offline_bench.json`（55/55 PASS，5/5 `.mdl` SHA256 与 P1 逐字节一致），50 轮热态聚合 `mock_host` p50 从 `741.014 ms` 降至 `183.430 ms`（`-75.2%` / `4.04×`）、p95 从 `798.827 ms` 降至 `203.408 ms`（`-74.5%`），`total` p50 从 `1014.026 ms` 降至 `440.901 ms`（`-56.5%`）、p95 从 `1072.126 ms` 降至 `489.295 ms`（`-54.4%`）；新增 `mdl/tools/harness/test_p2_mock_hotpath.py`（错误传播、多维失效与 6 线程并发隔离），全量 Python 回归 **102/102 PASS**，详见 `docs/mdl_audit.md` §32。
+
 ### 2026-12-18 antigravity（P1 ESP32-S31 离线性能基准工具与真实 PC 计时）
 
 - **复用现有 Harness/Packer/Mock 构建离线 PC 性能基准工具**：新增 `mdl/tools/harness/offline_bench.py` 并在 `mdl/tools/harness/cli.py` 接入 `bench-offline` 子命令（严格离线，拒收 `--port`、不打开串口），复用 `MdlHarness.check()`、`_percentile()`、`probe_toolchain()`、`packer.py` 与 `mock_host/run.py`；同步将 `mdl/tools/harness/core.py` 计时升级为亚毫秒级 `time.perf_counter()` 并单列 `toolchain_probe`，修复 `mdl/tools/mock_host/run.py` 缺失 `-I mdl/spec` 导致 `k01_bench` 无法执行 mock 的问题。
