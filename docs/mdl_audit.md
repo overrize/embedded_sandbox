@@ -512,3 +512,23 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
 - **验证分级**：
   - **主机模拟（`MOCK_PASS`）**：[test_k5_6_safe_boot_tools.py](../mdl/tools/harness/test_k5_6_safe_boot_tools.py) **5/5 PASS** + [test_k5_7d_flash_guards.py](../mdl/tools/harness/test_k5_7d_flash_guards.py) **7/7 PASS**（含空 `PSModulePath` 与 mock `serial.Serial` `DTR/RTS` 顺序断言）。
   - **真机验证**：`HIL_NOT_RUN`（禁止触碰 `COM7`）。
+
+---
+
+## 25. K5.7-E 首次真机上板前最终全量验收与统一预检报告（2026-12-18）
+
+- **统一预检证据文件**：[docs/evidence/preflight_report.json](evidence/preflight_report.json)（同步更新 [docs/evidence/k5_6_safe_boot_audit.json](evidence/k5_6_safe_boot_audit.json)）。
+- **两项独立就绪门控状态**：
+  - `READY_FOR_BACKUP`: **`true`**（全量模拟、双模式固件编译、3 份分区表一致性、纯 .NET SHA256 与 3 份脚本无参 Dry-Run 全部通过，且无任何未关闭阻断项）。
+  - `READY_FOR_FLASH`: **`false`**（预检产物已全部就绪，但严格受“须先在用户授权下执行 COM7 实机只读备份生成 `backup_sha256_manifest.json`，再另行获得刷写授权”两项实机前提约束）。
+- **严格分层验证结论**：
+  - **`MOCK_PASS`（主机模拟 & 协议帧测试）**：
+    - 全量 **12/12 组 C 主机测试**（`-std=c11 -Wall -Wextra -Werror`）：K1、K2、K3、K4、K5.1、K5.2、K5.3、K5.4、K5.6-A、K5.6-B、K5.6-C、K5.7-C **ALL PASS**。
+    - 全量 **70/70 项 Python 单元测试**：`test_harness` (18) + `test_p0_reliability` (20) + `test_k5_6_safe_boot_tools` (5) + `test_k5_6e_hil_scripts` (4) + `test_k5_7a_mdlc_wire` (9) + `test_k5_7b_hil_anti_false_pass` (6) + `test_k5_7d_flash_guards` (7) + [test_k5_7e_hil_bytestream_sim.py](../mdl/tools/harness/test_k5_7e_hil_bytestream_sim.py) (1，真实 `ByteStreamKernelSession` 19B 分片+混合异步日志+`mdl_proto` 二进制帧跑通 L0→L1→L2→L3) **ALL PASS**。
+    - 全部 3 份 PowerShell 脚本无参 Dry-Run（`backup_flash.ps1`、`flash_kernel_factory.ps1`、`restore_reference_factory.ps1`）`exit_code=0`、`[DRY-RUN PASS]`。
+  - **`BUILD_PASS`（ESP-IDF v6.1 双模式干净构建，嵌入版本 `bf24693`）**：
+    - 标准版 `esp32s31_kernel.bin`：`285,696 B`（`279.00 KiB <= 350 KiB`），BIN SHA256 `deb94bc4ca399cc563471c47ff3520372fba319cd1d0c8ea09dad09c1ccc758b`，ELF prefix16 `41d9443d58e8b37a`，14 项禁止静态模式 0 命中。
+    - SAFE_BOOT 版 `build_safe_boot/esp32s31_kernel.bin`：`282,000 B`（`275.39 KiB <= 350 KiB`），BIN SHA256 `b093f4080402e326dbf17c5f652c22ee2175f107d74eef62600d44fd66006540`，ELF prefix16 `6475da8f71134fd4`，`mdl_persist_esp.c.obj` 编译期 0 处 Flash 写/擦符号引用，14 项禁止静态模式 0 命中。
+    - 原参考固件 `esp32s31_mdl.bin`：`814,848 B`（`795.75 KiB`），BIN SHA256 `8debf0d157749ea41df1b95325cf750e6f00c5d106cdee924c49b97e0b74ad92`，ELF prefix16 `fd12acd7f3c1e5d4`。
+    - 3 份分区表二进制（`reference` / `kernel_normal` / `kernel_safe_boot`）逐字节一致，SHA256 均为 `55aa485f09df5a8a2ff26ff318f32246dfd993ae3cd2d7f004344b37d0517d39`。
+  - **`HIL_NOT_RUN`（真机状态）**：未执行任何 `COM7` 串口打开、备份、复位、刷写或故障注入操作，板上原应用与 `mdl_store` 100% 保持未触碰。

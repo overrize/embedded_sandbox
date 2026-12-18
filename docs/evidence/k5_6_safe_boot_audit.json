@@ -1,24 +1,124 @@
 {
-  "stage": "K5.6-D",
+  "schema_version": "k5.7-e-preflight-v1",
+  "stage": "K5.7-E",
+  "generated_utc": "2026-12-18T07:14:05Z",
+  "git": {
+    "firmware_build_commit": "bf24693",
+    "firmware_build_commit_full": "bf24693282f4edda8e7979c3e78fc91bc5e98426",
+    "substage_commits": {
+      "K5.7-A": "0f69a96",
+      "K5.7-B": "402dabc",
+      "K5.7-C": "b2ead9d",
+      "K5.7-D": "bf24693"
+    }
+  },
+  "verification_status": {
+    "host_simulation": "MOCK_PASS",
+    "firmware_build": "BUILD_PASS",
+    "hardware_in_the_loop": "HIL_NOT_RUN"
+  },
+  "readiness_gates": {
+    "READY_FOR_BACKUP": true,
+    "READY_FOR_FLASH": false,
+    "READY_FOR_FLASH_NOTE": "All preflight artifacts, SAFE_BOOT firmware, SHA256 gates, and Dry-Run checks PASS; READY_FOR_FLASH remains false ONLY until live read-only COM7 backup produces a verified backup_sha256_manifest.json AND explicit user flash authorization is granted.",
+    "blocking_prerequisites_for_flash": [
+      "Run docs/safe_boot/backup_flash.ps1 -ConfirmBackup on COM7 (with user authorization) to produce verified backup_sha256_manifest.json",
+      "Obtain explicit user authorization to execute docs/safe_boot/flash_kernel_factory.ps1 -ConfirmFlash -BackupManifestPath <manifest.json>"
+    ]
+  },
+  "test_summary": {
+    "c_host_suites": {
+      "verdict": "MOCK_PASS",
+      "passed": 12,
+      "total": 12,
+      "compiler_flags": "-std=c11 -Wall -Wextra -Werror",
+      "suites": [
+        "test_k1_lifecycle",
+        "test_k2_service",
+        "test_k3_irq_router",
+        "test_k4_dynamic_drivers",
+        "test_k5_1_tx_hotswap",
+        "test_k5_2_rpc_pool",
+        "test_k5_3_trap_classify",
+        "test_k5_4_irq_lifecycle",
+        "test_k5_6a_wq_concurrency",
+        "test_k5_6b_bus_tx_rollback",
+        "test_k5_6c_irq_bus_reliability",
+        "test_k5_7c_deferred_reclaim"
+      ]
+    },
+    "python_unit_tests": {
+      "verdict": "MOCK_PASS",
+      "passed": 70,
+      "total": 70,
+      "breakdown": {
+        "test_harness": 18,
+        "test_p0_reliability": 20,
+        "test_k5_6_safe_boot_tools": 5,
+        "test_k5_6e_hil_scripts": 4,
+        "test_k5_7a_mdlc_wire": 9,
+        "test_k5_7b_hil_anti_false_pass": 6,
+        "test_k5_7d_flash_guards": 7,
+        "test_k5_7e_hil_bytestream_sim": 1
+      }
+    },
+    "hil_bytestream_simulation": {
+      "verdict": "MOCK_PASS",
+      "stages_verified_over_real_wire_frames": [
+        "L0",
+        "L1",
+        "L2",
+        "L3"
+      ],
+      "wire_protocol": "mdl/tools/mdl_proto.py (MAGIC=MDLC, RESP_OK=0x81, RESP_ERROR=0x82, RESP_STATUS=0x83)"
+    },
+    "com7_live_hil": {
+      "verdict": "HIL_NOT_RUN",
+      "com7_touched": false,
+      "com7_reset": false,
+      "com7_flashed": false
+    }
+  },
   "firmware_binaries": {
-    "reference_esp32s31_mdl": {
+    "reference_mdl": {
       "path": "mdl\\tests\\hil\\esp32s31_mdl\\build\\esp32s31_mdl.bin",
+      "elf_path": "mdl\\tests\\hil\\esp32s31_mdl\\build\\esp32s31_mdl.elf",
       "size_bytes": 814848,
       "size_kib": 795.75,
-      "sha256": "8debf0d157749ea41df1b95325cf750e6f00c5d106cdee924c49b97e0b74ad92"
+      "sha256": "8debf0d157749ea41df1b95325cf750e6f00c5d106cdee924c49b97e0b74ad92",
+      "elf_sha256": "fd12acd7f3c1e5d4a37ade826f3deb99780cc1b95384f8910d2ac7e366c4aefe",
+      "app_elf_sha256_prefix16": "fd12acd7f3c1e5d4"
+    },
+    "reference_esp32s31_mdl": {
+      "path": "mdl\\tests\\hil\\esp32s31_mdl\\build\\esp32s31_mdl.bin",
+      "elf_path": "mdl\\tests\\hil\\esp32s31_mdl\\build\\esp32s31_mdl.elf",
+      "size_bytes": 814848,
+      "size_kib": 795.75,
+      "sha256": "8debf0d157749ea41df1b95325cf750e6f00c5d106cdee924c49b97e0b74ad92",
+      "elf_sha256": "fd12acd7f3c1e5d4a37ade826f3deb99780cc1b95384f8910d2ac7e366c4aefe",
+      "app_elf_sha256_prefix16": "fd12acd7f3c1e5d4"
     },
     "kernel_normal": {
       "path": "mdl\\tests\\hil\\esp32s31_kernel\\build\\esp32s31_kernel.bin",
-      "size_bytes": 283664,
-      "size_kib": 277.02,
-      "sha256": "3ca4e89dacffce7aea417259270f737bfb01d6c8b4269a1d913add4047a7e0af"
+      "elf_path": "mdl\\tests\\hil\\esp32s31_kernel\\build\\esp32s31_kernel.elf",
+      "size_bytes": 285696,
+      "size_kib": 279.0,
+      "sha256": "deb94bc4ca399cc563471c47ff3520372fba319cd1d0c8ea09dad09c1ccc758b",
+      "elf_sha256": "41d9443d58e8b37ab8cef5b492cf416c5353474c5a893d03509d23015cdddf43",
+      "app_elf_sha256_prefix16": "41d9443d58e8b37a"
     },
     "kernel_safe_boot": {
       "path": "mdl\\tests\\hil\\esp32s31_kernel\\build_safe_boot\\esp32s31_kernel.bin",
-      "size_bytes": 280016,
-      "size_kib": 273.45,
-      "sha256": "79f54f6cf4e0e06eba310393d90165d1af09cdc7890dff648e5262f756cc4d19"
-    }
+      "elf_path": "mdl\\tests\\hil\\esp32s31_kernel\\build_safe_boot\\esp32s31_kernel.elf",
+      "size_bytes": 282000,
+      "size_kib": 275.39,
+      "sha256": "b093f4080402e326dbf17c5f652c22ee2175f107d74eef62600d44fd66006540",
+      "elf_sha256": "6475da8f71134fd4a0662f8d7c4f631196ebd9ad37f2bf7d8fed1ffcc34630a0",
+      "app_elf_sha256_prefix16": "6475da8f71134fd4"
+    },
+    "flash_size_budget_kib": 350.0,
+    "kernel_normal_within_budget": true,
+    "kernel_safe_boot_within_budget": true
   },
   "partition_table_comparison": {
     "reference": {
@@ -49,13 +149,14 @@
     },
     "safe_boot_elf_forbidden_hits": [],
     "normal_elf_forbidden_hits": [],
+    "safe_boot_persist_obj_flash_write_erase_refs": [],
     "safe_boot_persist_obj_has_flash_write_or_erase": false
   },
   "flash_and_erase_address_ranges": {
     "flash_kernel_safe_boot": {
       "write_start": "0x00010000",
-      "write_end": "0x000545D0",
-      "write_bytes": 280016,
+      "write_end": "0x00054D90",
+      "write_bytes": 282000,
       "erase_start": "0x00010000",
       "erase_end": "0x00055000",
       "erase_bytes": 282624,
@@ -65,8 +166,8 @@
     },
     "flash_kernel_normal": {
       "write_start": "0x00010000",
-      "write_end": "0x00055410",
-      "write_bytes": 283664,
+      "write_end": "0x00055C00",
+      "write_bytes": 285696,
       "erase_start": "0x00010000",
       "erase_end": "0x00056000",
       "erase_bytes": 286720,
@@ -84,6 +185,23 @@
       "erase_sectors_4k": 199,
       "gap_before_mdl_store_bytes": 757760,
       "overlaps_mdl_store": false
+    }
+  },
+  "script_dry_runs": {
+    "backup_flash": {
+      "exit_code": 0,
+      "passed": true,
+      "stderr": ""
+    },
+    "flash_kernel_factory": {
+      "exit_code": 0,
+      "passed": true,
+      "stderr": ""
+    },
+    "restore_reference_factory": {
+      "exit_code": 0,
+      "passed": true,
+      "stderr": ""
     }
   },
   "com7_flashed": false
