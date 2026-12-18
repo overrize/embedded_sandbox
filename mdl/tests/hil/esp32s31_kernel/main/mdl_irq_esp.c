@@ -27,9 +27,9 @@ static int s_route_gpio_num[MDL_IRQ_MAX_ROUTES];
 
 /* ---- Top Half ISRs (Host-owned, IRAM-safe, ZERO untrusted module code!) ---- */
 
-static void IRAM_ATTR wake_bh_from_isr(int route_id, int owner_slot, void *ctx)
+static void IRAM_ATTR wake_bh_from_isr(int route_id, mdl_inst_id_t owner_inst, void *ctx)
 {
-    (void)owner_slot; (void)ctx;
+    (void)owner_inst; (void)ctx;
     if (s_bh_task != NULL && route_id >= 0 && route_id < 32) {
         BaseType_t hpw = pdFALSE;
         xTaskNotifyFromISR(s_bh_task, (1u << (unsigned)route_id), eSetBits, &hpw);
@@ -181,10 +181,10 @@ static void irq_bh_dispatcher_task(void *arg)
         }
         for (int r = 0; r < MDL_IRQ_MAX_ROUTES; r++) {
             if ((bits & (1u << (unsigned)r)) == 0u) continue;
-            int owner_slot = -1;
+            mdl_inst_id_t owner_inst = MDL_INST_INVALID;
             mdl_event_t ev;
-            while (mdl_irq_router_pop_event(r, &owner_slot, &ev)) {
-                (void)mdl_kernel_post_event(owner_slot, &ev);
+            while (mdl_irq_router_pop_event(r, &owner_inst, &ev)) {
+                (void)mdl_kernel_post_event(owner_inst, &ev);
             }
         }
     }
@@ -195,32 +195,32 @@ static void irq_bh_dispatcher_task(void *arg)
 static mdl_irq_handle_t api_attach_gpio(int pin_idx, uint8_t edge,
                                         mdl_irq_backpressure_t policy, uint16_t queue_depth)
 {
-    int slot = mdl_kernel_current_slot();
-    if (slot < 0 || !mdl_kernel_slot_has_resource(slot, MDL_RES_KIND_GPIO, (uint8_t)pin_idx)) {
+    mdl_inst_id_t inst = mdl_kernel_current_inst();
+    if (!mdl_inst_is_valid(inst) || !mdl_kernel_inst_has_resource(inst, MDL_RES_KIND_GPIO, (uint8_t)pin_idx)) {
         return MDL_IRQ_INVALID_HANDLE;
     }
-    return mdl_irq_router_attach_gpio(slot, pin_idx, edge, policy, queue_depth);
+    return mdl_irq_router_attach_gpio(inst, pin_idx, edge, policy, queue_depth);
 }
 
 static mdl_irq_handle_t api_attach_timer(uint32_t period_us,
                                          mdl_irq_backpressure_t policy, uint16_t queue_depth)
 {
-    int slot = mdl_kernel_current_slot();
-    if (slot < 0) return MDL_IRQ_INVALID_HANDLE;
-    return mdl_irq_router_attach_timer(slot, period_us, policy, queue_depth);
+    mdl_inst_id_t inst = mdl_kernel_current_inst();
+    if (!mdl_inst_is_valid(inst)) return MDL_IRQ_INVALID_HANDLE;
+    return mdl_irq_router_attach_timer(inst, period_us, policy, queue_depth);
 }
 
 static mdl_irq_handle_t api_attach_dma(uint8_t dma_channel,
                                        mdl_irq_backpressure_t policy, uint16_t queue_depth)
 {
-    int slot = mdl_kernel_current_slot();
-    if (slot < 0) return MDL_IRQ_INVALID_HANDLE;
-    return mdl_irq_router_attach_dma(slot, dma_channel, policy, queue_depth);
+    mdl_inst_id_t inst = mdl_kernel_current_inst();
+    if (!mdl_inst_is_valid(inst)) return MDL_IRQ_INVALID_HANDLE;
+    return mdl_irq_router_attach_dma(inst, dma_channel, policy, queue_depth);
 }
 
 static int api_detach(mdl_irq_handle_t handle)
 {
-    return mdl_irq_router_detach(mdl_kernel_current_slot(), handle);
+    return mdl_irq_router_detach(mdl_kernel_current_inst(), handle);
 }
 
 static int api_get_stats(mdl_irq_handle_t handle, mdl_irq_stats_t *out_stats)
@@ -252,7 +252,7 @@ void mdl_irq_esp_init(void)
         .ctx                  = NULL,
     };
     mdl_irq_router_init(&ops);
-    mdl_kernel_register_reclaim_hook(mdl_irq_router_on_slot_reclaim);
+    mdl_kernel_register_reclaim_hook(mdl_irq_router_on_inst_reclaim);
 
     if (s_bh_task == NULL) {
         xTaskCreatePinnedToCore(irq_bh_dispatcher_task, "mdl_irq_bh", 3072, NULL,
@@ -274,10 +274,10 @@ void mdl_irq_esp_print(void)
         const char *sname = (list[i].source == MDL_IRQ_SRC_GPIO) ? "GPIO" :
                             (list[i].source == MDL_IRQ_SRC_TIMER) ? "TIMER" : "DMA";
         snprintf(line, sizeof(line),
-                 "irq[%d] %-5s param=%" PRIu32 " slot=%d fired=%" PRIu32 " deliv=%" PRIu32
+                 "irq[%d] %-5s param=%" PRIu32 " slot=%d gen=%" PRIu32 " fired=%" PRIu32 " deliv=%" PRIu32
                  " merged=%" PRIu32 " drop=%" PRIu32 "\r\n",
-                 list[i].route_id, sname, list[i].param, list[i].owner_slot,
-                 list[i].stats.fired, list[i].stats.delivered,
+                 list[i].route_id, sname, list[i].param, (int)list[i].owner_inst.slot_id,
+                 list[i].owner_inst.generation, list[i].stats.fired, list[i].stats.delivered,
                  list[i].stats.merged, list[i].stats.dropped);
         mdl_kernel_puts(line);
     }

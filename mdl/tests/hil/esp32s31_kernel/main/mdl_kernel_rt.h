@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "mdl_format.h"
+#include "mdl_instance.h"
 
 #define MDL_KERNEL_MAX_SLOTS      32
 #define MDL_KERNEL_MAX_DICT_BYTES 256
@@ -21,6 +22,7 @@ typedef struct {
 typedef struct {
     bool     valid;
     int      slot;
+    uint32_t generation;
     char     mod_name[16];
     uint32_t mcause;
     uint32_t mepc;
@@ -48,21 +50,21 @@ typedef struct {
     uint32_t flash_persist_free;
 } mdl_mem_snapshot_t;
 
-typedef void (*mdl_slot_reclaim_hook_t)(int slot);
+typedef void (*mdl_inst_reclaim_hook_t)(mdl_inst_id_t inst);
 
 void mdl_kernel_init(void);
 void mdl_kernel_set_console_writer(void (*writer)(const char *data, size_t len));
 void mdl_kernel_puts(const char *s);
-void mdl_kernel_register_reclaim_hook(mdl_slot_reclaim_hook_t hook);
+void mdl_kernel_register_reclaim_hook(mdl_inst_reclaim_hook_t hook);
 
-/* Query current caller slot from inside a module worker task (-1 if host). */
-int  mdl_kernel_current_slot(void);
-bool mdl_kernel_slot_has_resource(int slot, uint8_t kind, uint8_t id);
-bool mdl_kernel_slot_is_running(int slot);
-const char *mdl_kernel_slot_name(int slot);
+/* Query current caller instance identity from inside a module worker task. */
+mdl_inst_id_t mdl_kernel_current_inst(void);
+bool mdl_kernel_current_is_staging(void);
+bool mdl_kernel_inst_has_resource(mdl_inst_id_t inst, uint8_t kind, uint8_t id);
+bool mdl_kernel_inst_is_running(mdl_inst_id_t inst);
 
-/* Post an event to a module's independent worker task (non-blocking, safe from K3/K2). */
-bool mdl_kernel_post_event(int slot, const mdl_event_t *evt);
+/* Post an event to an exact module instance's independent worker task. */
+bool mdl_kernel_post_event(mdl_inst_id_t inst, const mdl_event_t *evt);
 
 bool mdl_kernel_load_image(const uint8_t *image, size_t len, bool persist,
                            char *err_buf, size_t err_cap);

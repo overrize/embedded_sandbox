@@ -4,20 +4,24 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "mdl_instance.h"
+
 /* Callback invoked in task context AFTER __wrap_xt_unhandled_exception
  * redirects a faulting module worker task away from the faulting instruction
- * via mret. Must never return (typically suspends/deletes self after notifying
- * the Supervisor). */
+ * via mret. Must never return. */
 typedef void (*mdl_k1_fault_trampoline_fn_t)(int slot,
+                                             uint32_t generation,
                                              uint32_t mcause,
                                              uint32_t mepc,
                                              uint32_t mtval);
 
 void mdl_k1_trap_init(mdl_k1_fault_trampoline_fn_t trampoline_fn);
 
-/* Register/unregister the FreeRTOS TaskHandle_t belonging to a module slot.
- * Called when a module's dedicated worker task starts / exits. */
-void mdl_k1_trap_bind_slot_task(int slot, void *task_handle, uintptr_t text_lo, uintptr_t text_hi);
-void mdl_k1_trap_unbind_slot_task(int slot);
+/* Instance-scoped trap binding (slot_id + generation + task_handle).
+ * Unbinding checks exact generation so a retiring old instance NEVER removes
+ * the trap binding of a newly committed instance in the same slot! */
+bool mdl_k1_trap_bind_inst(mdl_inst_id_t inst, void *task_handle,
+                           uintptr_t text_lo, uintptr_t text_hi);
+void mdl_k1_trap_unbind_inst(mdl_inst_id_t inst);
 
 #endif /* MDL_K1_TRAP_H */

@@ -77,7 +77,8 @@ typedef struct {
 } work_msg_t;
 
 typedef struct {
-    int                  slot_idx;
+    mdl_inst_id_t        inst;       /* Global unique instance identity: slot_id + generation */
+    bool                 is_staging; /* True during PREPARE/INITIALIZE before COMMIT */
     module_t             core;
     void                *exec_block;
     size_t               exec_block_size;
@@ -119,15 +120,24 @@ static const kernel_gpio_wl_t s_gpio_wl[] = {
 #define KERNEL_GPIO_WL_COUNT ((int)(sizeof(s_gpio_wl) / sizeof(s_gpio_wl[0])))
 
 static kernel_slot_t *s_slots[MDL_KERNEL_MAX_SLOTS];
+static kernel_slot_t *s_staging_slots[MDL_KERNEL_MAX_SLOTS];
+static uint32_t s_next_inst_gen = 0u;
 static SemaphoreHandle_t s_rt_mtx = NULL;
 static SemaphoreHandle_t s_svc_mtx = NULL;
 static void (*s_console_writer)(const char *data, size_t len) = NULL;
 static i2c_master_bus_handle_t s_i2c0_bus = NULL;
 static mdl_mem_snapshot_t s_boot_mem = {0};
 static mdl_fault_record_t s_last_fault = {0};
-static mdl_slot_reclaim_hook_t s_reclaim_hooks[KERNEL_MAX_RECLAIM_HOOKS];
+static mdl_inst_reclaim_hook_t s_reclaim_hooks[KERNEL_MAX_RECLAIM_HOOKS];
 static int s_reclaim_hook_count = 0;
 static TaskHandle_t s_supervisor_task = NULL;
+
+static uint32_t alloc_inst_generation(void)
+{
+    s_next_inst_gen++;
+    if (s_next_inst_gen == 0u) s_next_inst_gen = 1u;
+    return s_next_inst_gen;
+}
 
 static inline void rt_lock(void)   { if (s_rt_mtx) xSemaphoreTake(s_rt_mtx, portMAX_DELAY); }
 static inline void rt_unlock(void) { if (s_rt_mtx) xSemaphoreGive(s_rt_mtx); }
@@ -161,48 +171,55 @@ void mdl_kernel_puts(const char *s)
     }
 }
 
-void mdl_kernel_register_reclaim_hook(mdl_slot_reclaim_hook_t hook)
+void mdl_kernel_register_reclaim_hook(mdl_inst_reclaim_hook_t hook)
 {
     if (hook == NULL || s_reclaim_hook_count >= KERNEL_MAX_RECLAIM_HOOKS) return;
     s_reclaim_hooks[s_reclaim_hook_count++] = hook;
 }
 
-/* Thread-local slot lookup (zero global race across concurrent module worker tasks) */
-int mdl_kernel_current_slot(void)
+static kernel_slot_t *find_inst_obj(mdl_inst_id_t inst)
 {
-    void *tls = pvTaskGetThreadLocalStoragePointer(NULL, 0);
-    uintptr_t v = (uintptr_t)tls;
-    if (v == 0u || v > (uintptr_t)MDL_KERNEL_MAX_SLOTS) return -1;
-    return (int)(v - 1u);
+    if (!mdl_inst_is_valid(inst) || inst.slot_id >= MDL_KERNEL_MAX_SLOTS) return NULL;
+    kernel_slot_t *a = s_slots[inst.slot_id];
+    if (a != NULL && mdl_inst_eq(a->inst, inst)) return a;
+    kernel_slot_t *b = s_staging_slots[inst.slot_id];
+    if (b != NULL && mdl_inst_eq(b->inst, inst)) return b;
+    return NULL;
 }
 
+/* Thread-local instance lookup: points directly to the owning kernel_slot_t* */
 static kernel_slot_t *current_slot_obj(void)
 {
-    int idx = mdl_kernel_current_slot();
-    if (idx < 0 || idx >= MDL_KERNEL_MAX_SLOTS) return NULL;
-    return s_slots[idx];
+    return (kernel_slot_t *)pvTaskGetThreadLocalStoragePointer(NULL, 0);
 }
 
-bool mdl_kernel_slot_has_resource(int slot, uint8_t kind, uint8_t id)
+mdl_inst_id_t mdl_kernel_current_inst(void)
 {
-    if (slot < 0 || slot >= MDL_KERNEL_MAX_SLOTS || s_slots[slot] == NULL) return false;
-    const module_t *m = &s_slots[slot]->core;
+    kernel_slot_t *s = current_slot_obj();
+    return (s != NULL) ? s->inst : MDL_INST_INVALID;
+}
+
+bool mdl_kernel_current_is_staging(void)
+{
+    kernel_slot_t *s = current_slot_obj();
+    return (s != NULL) ? s->is_staging : false;
+}
+
+bool mdl_kernel_inst_has_resource(mdl_inst_id_t inst, uint8_t kind, uint8_t id)
+{
+    kernel_slot_t *s = find_inst_obj(inst);
+    if (s == NULL) return false;
+    const module_t *m = &s->core;
     for (uint8_t i = 0; i < m->res_count; i++) {
         if (m->res[i].kind == kind && m->res[i].id == id) return true;
     }
     return false;
 }
 
-bool mdl_kernel_slot_is_running(int slot)
+bool mdl_kernel_inst_is_running(mdl_inst_id_t inst)
 {
-    if (slot < 0 || slot >= MDL_KERNEL_MAX_SLOTS || s_slots[slot] == NULL) return false;
-    return s_slots[slot]->core.state == MDL_SLOT_RUNNING;
-}
-
-const char *mdl_kernel_slot_name(int slot)
-{
-    if (slot < 0 || slot >= MDL_KERNEL_MAX_SLOTS || s_slots[slot] == NULL) return "";
-    return s_slots[slot]->core.name;
+    kernel_slot_t *s = find_inst_obj(inst);
+    return (s != NULL && s->core.state == MDL_SLOT_RUNNING);
 }
 
 /* ---- Device-agnostic host_api_t v10 primitives (concurrency-safe via TLS) ---- */
@@ -219,9 +236,9 @@ static void host_log_impl(const char *msg)
 
 static int host_gpio_set_impl(int pin, int level)
 {
-    int slot = mdl_kernel_current_slot();
+    mdl_inst_id_t inst = mdl_kernel_current_inst();
     if (pin < 0 || pin >= KERNEL_GPIO_WL_COUNT || s_gpio_wl[pin].hard_owned) return -1;
-    if (!mdl_kernel_slot_has_resource(slot, MDL_RES_KIND_GPIO, (uint8_t)pin)) return -1;
+    if (!mdl_kernel_inst_has_resource(inst, MDL_RES_KIND_GPIO, (uint8_t)pin)) return -1;
     gpio_num_t g = (gpio_num_t)s_gpio_wl[pin].gpio_num;
     gpio_set_direction(g, GPIO_MODE_OUTPUT);
     gpio_set_level(g, level ? 1 : 0);
@@ -230,9 +247,9 @@ static int host_gpio_set_impl(int pin, int level)
 
 static int host_gpio_get_impl(int pin)
 {
-    int slot = mdl_kernel_current_slot();
+    mdl_inst_id_t inst = mdl_kernel_current_inst();
     if (pin < 0 || pin >= KERNEL_GPIO_WL_COUNT || s_gpio_wl[pin].hard_owned) return -1;
-    if (!mdl_kernel_slot_has_resource(slot, MDL_RES_KIND_GPIO, (uint8_t)pin)) return -1;
+    if (!mdl_kernel_inst_has_resource(inst, MDL_RES_KIND_GPIO, (uint8_t)pin)) return -1;
     gpio_num_t g = (gpio_num_t)s_gpio_wl[pin].gpio_num;
     gpio_set_direction(g, GPIO_MODE_INPUT);
     return gpio_get_level(g);
@@ -319,9 +336,9 @@ static bool ensure_i2c0(void)
 
 static int host_i2c_write_impl(int bus, int addr7, const void *data, uint32_t len)
 {
-    int slot = mdl_kernel_current_slot();
+    mdl_inst_id_t inst = mdl_kernel_current_inst();
     if (bus != 0 || addr7 < 0x08 || addr7 > 0x77 || data == NULL || len == 0 || len > 256) return -1;
-    if (!mdl_kernel_slot_has_resource(slot, MDL_RES_KIND_I2C, (uint8_t)bus) || !ensure_i2c0()) return -1;
+    if (!mdl_kernel_inst_has_resource(inst, MDL_RES_KIND_I2C, (uint8_t)bus) || !ensure_i2c0()) return -1;
     i2c_device_config_t dcfg = {.dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = (uint16_t)addr7, .scl_speed_hz = 400000};
     i2c_master_dev_handle_t dev = NULL;
     if (i2c_master_bus_add_device(s_i2c0_bus, &dcfg, &dev) != ESP_OK) return -3;
@@ -332,9 +349,9 @@ static int host_i2c_write_impl(int bus, int addr7, const void *data, uint32_t le
 
 static int host_i2c_read_impl(int bus, int addr7, void *data, uint32_t len)
 {
-    int slot = mdl_kernel_current_slot();
+    mdl_inst_id_t inst = mdl_kernel_current_inst();
     if (bus != 0 || addr7 < 0x08 || addr7 > 0x77 || data == NULL || len == 0 || len > 256) return -1;
-    if (!mdl_kernel_slot_has_resource(slot, MDL_RES_KIND_I2C, (uint8_t)bus) || !ensure_i2c0()) return -1;
+    if (!mdl_kernel_inst_has_resource(inst, MDL_RES_KIND_I2C, (uint8_t)bus) || !ensure_i2c0()) return -1;
     i2c_device_config_t dcfg = {.dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = (uint16_t)addr7, .scl_speed_hz = 400000};
     i2c_master_dev_handle_t dev = NULL;
     if (i2c_master_bus_add_device(s_i2c0_bus, &dcfg, &dev) != ESP_OK) return -3;
@@ -345,9 +362,9 @@ static int host_i2c_read_impl(int bus, int addr7, void *data, uint32_t len)
 
 static int host_i2c_write_read_impl(int bus, int addr7, const void *tx, uint32_t txlen, void *rx, uint32_t rxlen)
 {
-    int slot = mdl_kernel_current_slot();
+    mdl_inst_id_t inst = mdl_kernel_current_inst();
     if (bus != 0 || addr7 < 0x08 || addr7 > 0x77 || tx == NULL || rx == NULL || txlen == 0 || rxlen == 0 || txlen > 256 || rxlen > 256) return -1;
-    if (!mdl_kernel_slot_has_resource(slot, MDL_RES_KIND_I2C, (uint8_t)bus) || !ensure_i2c0()) return -1;
+    if (!mdl_kernel_inst_has_resource(inst, MDL_RES_KIND_I2C, (uint8_t)bus) || !ensure_i2c0()) return -1;
     i2c_device_config_t dcfg = {.dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = (uint16_t)addr7, .scl_speed_hz = 400000};
     i2c_master_dev_handle_t dev = NULL;
     if (i2c_master_bus_add_device(s_i2c0_bus, &dcfg, &dev) != ESP_OK) return -3;
@@ -372,18 +389,19 @@ static inline void svc_unlock(void) { if (s_svc_mtx) xSemaphoreGive(s_svc_mtx); 
 static int k2_register_svc(const char *name, uint16_t ver_major, uint16_t ver_minor,
                            mdl_svc_handler_t handler, void *ctx)
 {
-    int slot = mdl_kernel_current_slot();
+    mdl_inst_id_t inst = mdl_kernel_current_inst();
+    bool is_staging = mdl_kernel_current_is_staging();
     svc_lock();
-    int rc = mdl_svc_broker_register(slot, name, ver_major, ver_minor, handler, ctx);
+    int rc = mdl_svc_broker_register(inst, is_staging, name, ver_major, ver_minor, handler, ctx);
     svc_unlock();
     return rc;
 }
 
 static int k2_unregister_svc(const char *name)
 {
-    int slot = mdl_kernel_current_slot();
+    mdl_inst_id_t inst = mdl_kernel_current_inst();
     svc_lock();
-    int rc = mdl_svc_broker_unregister(slot, name);
+    int rc = mdl_svc_broker_unregister(inst, name);
     svc_unlock();
     return rc;
 }
@@ -399,23 +417,24 @@ static int k2_query_svc(const char *name, mdl_svc_info_t *out_info)
 static int k2_acquire_svc(const char *name, uint16_t req_major, uint16_t min_minor,
                           mdl_svc_handle_t *out_handle)
 {
-    int slot = mdl_kernel_current_slot();
+    mdl_inst_id_t inst = mdl_kernel_current_inst();
     svc_lock();
-    int rc = mdl_svc_broker_acquire(slot, name, req_major, min_minor, out_handle);
+    int rc = mdl_svc_broker_acquire(inst, name, req_major, min_minor, out_handle);
     svc_unlock();
     return rc;
 }
 
 static int k2_release_svc(mdl_svc_handle_t handle)
 {
-    int slot = mdl_kernel_current_slot();
+    mdl_inst_id_t inst = mdl_kernel_current_inst();
     svc_lock();
-    int rc = mdl_svc_broker_release(slot, handle);
+    int rc = mdl_svc_broker_release(inst, handle);
     svc_unlock();
     return rc;
 }
 
-static int k2_dispatch_to_provider(int provider_slot,
+static int k2_dispatch_to_provider(mdl_inst_id_t caller_inst,
+                                   mdl_inst_id_t provider_inst,
                                    mdl_svc_handler_t handler, void *handler_ctx,
                                    uint32_t opcode,
                                    const uint8_t *req, uint16_t req_len,
@@ -424,16 +443,14 @@ static int k2_dispatch_to_provider(int provider_slot,
                                    uint32_t timeout_ms, void *user_ctx)
 {
     (void)user_ctx;
-    if (provider_slot < 0 || provider_slot >= MDL_KERNEL_MAX_SLOTS) {
+    if (!mdl_inst_is_valid(provider_inst)) {
         return MDL_SVC_ERR_PROVIDER_GONE;
     }
-    int caller_slot = mdl_kernel_current_slot();
-    if (caller_slot == provider_slot) {
-        /* Same-slot self call runs inline to avoid self-queue deadlock. */
+    if (mdl_inst_eq(caller_inst, provider_inst)) {
         return handler(opcode, req, req_len, resp, resp_cap, out_resp_len, handler_ctx);
     }
 
-    kernel_slot_t *prov = s_slots[provider_slot];
+    kernel_slot_t *prov = find_inst_obj(provider_inst);
     if (prov == NULL || prov->core.state != MDL_SLOT_RUNNING || prov->work_q == NULL) {
         return MDL_SVC_ERR_PROVIDER_GONE;
     }
@@ -456,7 +473,6 @@ static int k2_dispatch_to_provider(int provider_slot,
     work_msg_t wmsg = {.kind = WORK_SVC_CALL, .svc_pkt = &pkt};
     uint32_t wait_ms = (timeout_ms > 0u) ? timeout_ms : 1000u;
 
-    /* Release broker lock while waiting on provider worker task so other modules never stall! */
     svc_unlock();
     kernel_slot_t *caller = current_slot_obj();
     if (caller != NULL) mdl_k1_guard_park(&caller->guard, now_uptime_ms(), wait_ms);
@@ -484,9 +500,9 @@ static int k2_call_svc(mdl_svc_handle_t handle, uint32_t opcode,
                        void *resp, uint16_t resp_cap, uint16_t *out_resp_len,
                        uint32_t timeout_ms)
 {
-    int slot = mdl_kernel_current_slot();
+    mdl_inst_id_t inst = mdl_kernel_current_inst();
     svc_lock();
-    int rc = mdl_svc_broker_call(slot, handle, opcode, req, req_len,
+    int rc = mdl_svc_broker_call(inst, handle, opcode, req, req_len,
                                  resp, resp_cap, out_resp_len, timeout_ms);
     svc_unlock();
     return rc;
@@ -494,45 +510,45 @@ static int k2_call_svc(mdl_svc_handle_t handle, uint32_t opcode,
 
 static int k2_declare_dep(const char *service_name, uint16_t req_major, uint16_t min_minor)
 {
-    int slot = mdl_kernel_current_slot();
+    mdl_inst_id_t inst = mdl_kernel_current_inst();
     svc_lock();
-    int rc = mdl_svc_broker_declare_dep(slot, service_name, req_major, min_minor);
+    int rc = mdl_svc_broker_declare_dep(inst, service_name, req_major, min_minor);
     svc_unlock();
     return rc;
 }
 
 static int k2_subscribe(const char *topic)
 {
-    int slot = mdl_kernel_current_slot();
+    mdl_inst_id_t inst = mdl_kernel_current_inst();
     svc_lock();
-    int rc = mdl_svc_broker_subscribe(slot, topic);
+    int rc = mdl_svc_broker_subscribe(inst, topic);
     svc_unlock();
     return rc;
 }
 
 static int k2_unsubscribe(const char *topic)
 {
-    int slot = mdl_kernel_current_slot();
+    mdl_inst_id_t inst = mdl_kernel_current_inst();
     svc_lock();
-    int rc = mdl_svc_broker_unsubscribe(slot, topic);
+    int rc = mdl_svc_broker_unsubscribe(inst, topic);
     svc_unlock();
     return rc;
 }
 
 static int k2_publish(const char *topic, uint32_t code, const void *data, uint16_t data_len)
 {
-    int slot = mdl_kernel_current_slot();
+    mdl_inst_id_t inst = mdl_kernel_current_inst();
     svc_lock();
-    int rc = mdl_svc_broker_publish(slot, topic, code, data, data_len);
+    int rc = mdl_svc_broker_publish(inst, topic, code, data, data_len);
     svc_unlock();
     return rc;
 }
 
 static int k2_poll_event(mdl_svc_event_t *out_evt)
 {
-    int slot = mdl_kernel_current_slot();
+    mdl_inst_id_t inst = mdl_kernel_current_inst();
     svc_lock();
-    int rc = mdl_svc_broker_poll_event(slot, out_evt);
+    int rc = mdl_svc_broker_poll_event(inst, out_evt);
     svc_unlock();
     return rc;
 }
@@ -601,6 +617,7 @@ static void record_fault_locked(int slot, const kernel_slot_t *s,
     s_last_fault.valid = true;
     s_last_fault.slot = slot;
     if (s != NULL) {
+        s_last_fault.generation = s->inst.generation;
         memcpy(s_last_fault.mod_name, s->core.name, sizeof(s_last_fault.mod_name) - 1u);
         if ((uintptr_t)mepc >= s->core.text_lo && (uintptr_t)mepc < s->core.text_hi) {
             s_last_fault.text_offset = (uint32_t)((uintptr_t)mepc - s->core.text_lo);
@@ -621,13 +638,12 @@ static void record_fault_locked(int slot, const kernel_slot_t *s,
 static void stop_worker_task(kernel_slot_t *s, bool force_kill)
 {
     if (s == NULL) return;
-    mdl_k1_trap_unbind_slot_task(s->slot_idx);
+    mdl_k1_trap_unbind_inst(s->inst);
     if (s->worker_task != NULL) {
         if (!force_kill && s->work_q != NULL) {
             work_msg_t stop_msg = {.kind = WORK_STOP};
             s->stop_requested = true;
             xQueueSend(s->work_q, &stop_msg, 0);
-            /* Give cooperative worker up to 50 ms to exit cleanly before force-delete. */
             for (int t = 0; t < 10 && s->worker_task != NULL; t++) {
                 vTaskDelay(pdMS_TO_TICKS(5));
             }
@@ -652,19 +668,21 @@ static void stop_worker_task(kernel_slot_t *s, bool force_kill)
 static void reclaim_slot_resources(kernel_slot_t *s, bool keep_fault_state)
 {
     if (s == NULL) return;
-    int slot_idx = s->slot_idx;
+    mdl_inst_id_t inst = s->inst;
 
     for (int i = 0; i < s_reclaim_hook_count; i++) {
         if (s_reclaim_hooks[i] != NULL) {
-            s_reclaim_hooks[i](slot_idx);
+            s_reclaim_hooks[i](inst);
         }
     }
 
     svc_lock();
-    if (keep_fault_state || s->guard.faulted) {
-        mdl_svc_broker_on_slot_crash(slot_idx);
+    if (s->is_staging) {
+        mdl_svc_broker_rollback_instance(inst);
+    } else if (keep_fault_state || s->guard.faulted) {
+        mdl_svc_broker_on_inst_crash(inst);
     } else {
-        mdl_svc_broker_on_slot_unload(slot_idx);
+        mdl_svc_broker_on_inst_unload(inst);
     }
     svc_unlock();
 
@@ -674,10 +692,24 @@ static void reclaim_slot_resources(kernel_slot_t *s, bool keep_fault_state)
             s->allocs[i] = NULL;
         }
     }
+    /* Only reset a GPIO if NO newer committed instance in this slot now owns it! */
+    kernel_slot_t *successor = (inst.slot_id >= 0 && inst.slot_id < MDL_KERNEL_MAX_SLOTS)
+                                   ? s_slots[inst.slot_id]
+                                   : NULL;
     for (uint8_t i = 0; i < s->core.res_count; i++) {
         if (s->core.res[i].kind == MDL_RES_KIND_GPIO) {
             int idx = (int)s->core.res[i].id;
-            if (idx >= 0 && idx < KERNEL_GPIO_WL_COUNT && !s_gpio_wl[idx].hard_owned) {
+            bool held_by_successor = false;
+            if (successor != NULL && successor != s && successor->core.state == MDL_SLOT_RUNNING) {
+                for (uint8_t j = 0; j < successor->core.res_count; j++) {
+                    if (successor->core.res[j].kind == MDL_RES_KIND_GPIO &&
+                        successor->core.res[j].id == (uint8_t)idx) {
+                        held_by_successor = true;
+                        break;
+                    }
+                }
+            }
+            if (!held_by_successor && idx >= 0 && idx < KERNEL_GPIO_WL_COUNT && !s_gpio_wl[idx].hard_owned) {
                 gpio_reset_pin((gpio_num_t)s_gpio_wl[idx].gpio_num);
             }
         }
@@ -712,10 +744,12 @@ static void reclaim_slot_resources(kernel_slot_t *s, bool keep_fault_state)
 
 /* ---- K1 Per-Module Worker Task & Fault Trampoline ---- */
 
-static void k1_fault_trampoline(int slot, uint32_t mcause, uint32_t mepc, uint32_t mtval)
+static void k1_fault_trampoline(int slot, uint32_t generation,
+                                uint32_t mcause, uint32_t mepc, uint32_t mtval)
 {
-    if (slot >= 0 && slot < MDL_KERNEL_MAX_SLOTS && s_slots[slot] != NULL) {
-        kernel_slot_t *s = s_slots[slot];
+    mdl_inst_id_t inst = {.slot_id = (int16_t)slot, .generation = generation};
+    kernel_slot_t *s = find_inst_obj(inst);
+    if (s != NULL) {
         mdl_k1_guard_mark_fault(&s->guard, mcause, mepc, mtval,
                                 s->core.text_lo, s->core.text_hi, NULL);
         s->last_rc = -128;
@@ -723,7 +757,6 @@ static void k1_fault_trampoline(int slot, uint32_t mcause, uint32_t mepc, uint32
             xSemaphoreGive(s->done_sem);
         }
     }
-    /* Park until Supervisor deletes task and reclaims resources safely outside faulted stack. */
     for (;;) {
         vTaskSuspend(NULL);
     }
@@ -732,9 +765,9 @@ static void k1_fault_trampoline(int slot, uint32_t mcause, uint32_t mepc, uint32
 static void module_worker_task(void *arg)
 {
     kernel_slot_t *s = (kernel_slot_t *)arg;
-    vTaskSetThreadLocalStoragePointer(NULL, 0, (void *)(uintptr_t)(s->slot_idx + 1));
-    mdl_k1_trap_bind_slot_task(s->slot_idx, xTaskGetCurrentTaskHandle(),
-                               s->core.text_lo, s->core.text_hi);
+    vTaskSetThreadLocalStoragePointer(NULL, 0, (void *)s);
+    mdl_k1_trap_bind_inst(s->inst, xTaskGetCurrentTaskHandle(),
+                          s->core.text_lo, s->core.text_hi);
 
     work_msg_t msg;
     for (;;) {
@@ -774,7 +807,7 @@ static void module_worker_task(void *arg)
         }
     }
 
-    mdl_k1_trap_unbind_slot_task(s->slot_idx);
+    mdl_k1_trap_unbind_inst(s->inst);
     s->worker_task = NULL;
     s->core.task_handle = NULL;
     vTaskDelete(NULL);
@@ -789,8 +822,10 @@ static bool start_worker_task(kernel_slot_t *s)
         return false;
     }
     mdl_k1_guard_reset(&s->guard, MDL_K1_EXEC_TIMEOUT_MS);
-    char tname[16];
-    snprintf(tname, sizeof(tname), "mdl_s%d", s->slot_idx);
+    char tname[24];
+    snprintf(tname, sizeof(tname), "mdl_s%u_g%u",
+             (unsigned)((uint16_t)s->inst.slot_id & 0xFFu),
+             (unsigned)(s->inst.generation & 0xFFu));
     BaseType_t ok = xTaskCreatePinnedToCore(
         module_worker_task,
         tname,
@@ -846,10 +881,10 @@ static void supervisor_watchdog_task(void *arg)
     }
 }
 
-bool mdl_kernel_post_event(int slot, const mdl_event_t *evt)
+bool mdl_kernel_post_event(mdl_inst_id_t inst, const mdl_event_t *evt)
 {
-    if (evt == NULL || slot < 0 || slot >= MDL_KERNEL_MAX_SLOTS) return false;
-    kernel_slot_t *s = s_slots[slot];
+    if (evt == NULL || !mdl_inst_is_valid(inst)) return false;
+    kernel_slot_t *s = find_inst_obj(inst);
     if (s == NULL || s->core.state != MDL_SLOT_RUNNING || s->work_q == NULL || s->core.evt_entry == NULL) {
         return false;
     }
@@ -976,6 +1011,8 @@ void mdl_kernel_init(void)
         s_svc_mtx = xSemaphoreCreateMutex();
     }
     memset(s_slots, 0, sizeof(s_slots));
+    memset(s_staging_slots, 0, sizeof(s_staging_slots));
+    s_next_inst_gen = 0u;
     memset(&s_last_fault, 0, sizeof(s_last_fault));
     mdl_svc_broker_ops_t svc_ops = {
         .dispatch_fn   = k2_dispatch_to_provider,
@@ -1123,16 +1160,19 @@ bool mdl_kernel_load_image(const uint8_t *image, size_t len, bool persist,
         set_err(err_buf, err_cap, "OOM allocating descriptor");
         return false;
     }
-    staging->slot_idx = target_idx;
-    staging->exec_block = new_block;
+    /* ---- TX Phase 1: PREPARE (old instance stays 100% live in s_slots[target_idx]) ---- */
+    staging->inst.slot_id    = (int16_t)target_idx;
+    staging->inst.generation = alloc_inst_generation();
+    staging->is_staging      = true;
+    staging->exec_block      = new_block;
     staging->exec_block_size = alloc_sz;
-    staging->image_crc32 = hdr->crc32;
-    staging->core.state = MDL_SLOT_LOADED;
-    staging->core.text_lo = (uintptr_t)new_block;
-    staging->core.text_hi = staging->core.text_lo + hdr->text_size;
-    staging->core.data_lo = staging->core.text_hi;
-    staging->core.data_hi = staging->core.data_lo + data_region_needed;
-    staging->core.entry = (void *)(staging->core.text_lo + hdr->init_off);
+    staging->image_crc32     = hdr->crc32;
+    staging->core.state      = MDL_SLOT_LOADED;
+    staging->core.text_lo    = (uintptr_t)new_block;
+    staging->core.text_hi    = staging->core.text_lo + hdr->text_size;
+    staging->core.data_lo    = staging->core.text_hi;
+    staging->core.data_hi    = staging->core.data_lo + data_region_needed;
+    staging->core.entry      = (void *)(staging->core.text_lo + hdr->init_off);
     if (hdr->cmd_off != 0u && hdr->cmd_off < hdr->text_size) {
         staging->core.cmd_entry = (void *)(staging->core.text_lo + hdr->cmd_off);
         memcpy(staging->core.cmd_name, hdr->cmd_name, MDL_CMD_NAME_MAX);
@@ -1175,7 +1215,14 @@ bool mdl_kernel_load_image(const uint8_t *image, size_t len, bool persist,
         }
     }
 
-    /* Spawn independent per-module worker task and run module_init() OUTSIDE s_rt_mtx! */
+    if (s_staging_slots[target_idx] != NULL) {
+        reclaim_slot_resources(staging, false);
+        free(staging);
+        rt_unlock();
+        set_err(err_buf, err_cap, "slot hot-swap already in progress");
+        return false;
+    }
+
     if (!start_worker_task(staging)) {
         reclaim_slot_resources(staging, false);
         free(staging);
@@ -1184,8 +1231,10 @@ bool mdl_kernel_load_image(const uint8_t *image, size_t len, bool persist,
         return false;
     }
 
+    /* ---- TX Phase 2: INITIALIZE (keep old instance LIVE in s_slots[target_idx]!) ---- */
     kernel_slot_t *backup = replacing ? s_slots[target_idx] : NULL;
-    s_slots[target_idx] = staging;
+    mdl_inst_id_t old_inst = (backup != NULL) ? backup->inst : MDL_INST_INVALID;
+    s_staging_slots[target_idx] = staging;
     staging->core.state = MDL_SLOT_RUNNING;
     staging->core.last_active_tick = now_uptime_ms();
 
@@ -1199,6 +1248,7 @@ bool mdl_kernel_load_image(const uint8_t *image, size_t len, bool persist,
     rt_lock();
     bool init_failed = (got_done != pdTRUE) || staging->guard.faulted || (staging->last_rc < 0);
     if (init_failed) {
+        /* ---- TX ROLLBACK: tear down ONLY staging (new_inst); old_inst untouched! ---- */
         if (got_done != pdTRUE) {
             record_fault_locked(target_idx, staging, 0xFFFF0002u, 0u, 0u, "init_timeout");
             snprintf(err_buf, err_cap, "module_init() timed out after %ums; rolled back",
@@ -1215,28 +1265,21 @@ bool mdl_kernel_load_image(const uint8_t *image, size_t len, bool persist,
         } else {
             snprintf(err_buf, err_cap, "module_init() returned %d; load aborted", staging->last_rc);
         }
+        s_staging_slots[target_idx] = NULL;
         stop_worker_task(staging, true);
         reclaim_slot_resources(staging, false);
         free(staging);
-        s_slots[target_idx] = backup;
-        if (backup != NULL && backup->worker_task != NULL) {
-            mdl_k1_trap_bind_slot_task(target_idx, backup->worker_task,
-                                       backup->core.text_lo, backup->core.text_hi);
-        }
         rt_unlock();
         return false;
     }
 
     if (persist) {
         if (!mdl_persist_save(image, (uint32_t)len)) {
+            /* ---- TX ROLLBACK on persist failure: old_inst stays 100% live! ---- */
+            s_staging_slots[target_idx] = NULL;
             stop_worker_task(staging, false);
             reclaim_slot_resources(staging, false);
             free(staging);
-            s_slots[target_idx] = backup;
-            if (backup != NULL && backup->worker_task != NULL) {
-                mdl_k1_trap_bind_slot_task(target_idx, backup->worker_task,
-                                           backup->core.text_lo, backup->core.text_hi);
-            }
             rt_unlock();
             set_err(err_buf, err_cap, "flash persist save failed; rolled back");
             return false;
@@ -1244,6 +1287,16 @@ bool mdl_kernel_load_image(const uint8_t *image, size_t len, bool persist,
         staging->persisted = true;
     }
 
+    /* ---- TX Phase 3: COMMIT (atomic promotion of new_inst & service generation flip) ---- */
+    s_slots[target_idx] = staging;
+    s_staging_slots[target_idx] = NULL;
+    staging->is_staging = false;
+
+    svc_lock();
+    mdl_svc_broker_commit_instance(old_inst, staging->inst);
+    svc_unlock();
+
+    /* ---- TX Phase 4: RETIRE_OLD (strictly scoped to old_inst; NEVER touches new_inst!) ---- */
     if (replacing && backup != NULL) {
         stop_worker_task(backup, false);
         reclaim_slot_resources(backup, false);

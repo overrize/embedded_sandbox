@@ -249,3 +249,23 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
 - **风险与缓解**：
   1. K1 真机故障注入测试（`k1_fault_null`, `k1_fault_illegal`, `k1_hang_init`, `k1_hang_cmd`）首次在真机运行 `__wrap_xt_unhandled_exception`，若遇到未预见的 ESP-IDF 异常栈帧差异，最坏情况触发单次芯片复位（不会损毁 `mdl_store`）；
   2. 刷写期间建议只加载 RAM-only 测试模块（`persist=False`），确保 `mdl_store` 始终保持只读完好，验收完毕后随时可一键回刷 `esp32s31_mdl.bin`。
+
+---
+
+## 11. K5.1 模块实例身份（slot_id + generation）与事务式热替换（2026-12-18）
+
+- **问题复现与根因**：
+  - 独立复核复现了 K4 热替换后的服务消失缺陷：旧实现中服务/IRQ/总线/Trap 仅以裸 `slot_idx` 标识所有者；V2 在同槽初始化注册 `led.rgb` 后，真实加载器对旧实例调用 `mdl_svc_broker_on_slot_unload(0)` 会把刚注册的 V2 服务一并删除，导致再查 `led.rgb` 返回 `-2 NOT_FOUND`。
+- **修复实现**：
+  - **统一实例身份**：新增 [mdl_instance.h](../mdl/tests/hil/esp32s31_kernel/main/mdl_instance.h)，定义 `mdl_inst_id_t { int16_t slot_id; uint32_t generation; }`（`generation` 单调递增，永不复用），覆盖全部核心子系统：Task（TLS 直接指向 `kernel_slot_t*`）、Trap binding（[mdl_k1_trap.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_k1_trap.c) 扩表至 64 项按 `(slot_id, generation)` 精确绑定/解绑）、Service provider / handle / dependency / event subscription（[mdl_service.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_service.c)）、IRQ route / Timer / DMA（[mdl_irq_router.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_irq_router.c) / [mdl_irq_esp.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_irq_esp.c)）、Bus resource & GPIO handoff（[mdl_bus_esp.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_bus_esp.c) / [mdl_kernel_rt.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_kernel_rt.c)）、Allocations 与 Pending RPC（K5.2 进一步补全池化）。
+  - **5 阶段事务式热替换**：`PREPARE -> INITIALIZE (s_staging_slots + SVC_STATE_STAGING) -> COMMIT (原子切换服务所有者并递增 service generation) -> RETIRE_OLD (仅回收 old_inst) / ROLLBACK (仅回滚 new_inst)`。初始化、任务创建、资源申请或持久化任一阶段失败时，旧实例服务和业务能力完好无损。
+  - 新增真实初始化失败测试驱动 [ws2812_fail_v3/module.c](../mdl/tests/modules/ws2812_fail_v3/module.c)（注册暂态 `led.rgb` v1.2 后返回 `-42`）。
+- **验证分级（严格区分）**：
+  - **源码检查**：确认全链路（`mdl_kernel_rt.c`, `mdl_service.c`, `mdl_irq_router.c`, `mdl_irq_esp.c`, `mdl_bus_esp.c`, `mdl_k1_trap.c`）均已改用 `mdl_inst_id_t`，无任何按裸 `slot_idx` 误删同槽新实例的路径。
+  - **主机模拟（`MOCK_PASS`）**：
+    - [test_k5_1_tx_hotswap.c](../mdl/tests/hil/esp32s31_kernel/host_tests/test_k5_1_tx_hotswap.c) **ALL PASS**：完整覆盖 `驱动 V1 安装 → 消费者调用 V1 → 驱动 V2 在 staging 初始化（期间 V1 仍可用）→ COMMIT + 真实回收 old_inst(V1) → 旧句柄返回 STALE → 消费者重获句柄调用 V2 成功 → 故意安装初始化失败的 V3（ROLLBACK）→ V2 仍可用 → 模拟持久化失败（ROLLBACK）→ V2 仍可用 → 卸载全部测试实例 → 服务/句柄/依赖/订阅/IRQ 全部归零基线`。
+    - 既有回归套件 `test_k1_lifecycle` (4/4)、`test_k2_service` (7/7)、`test_k3_irq_router` (4/4)、`test_k4_dynamic_drivers` (已补入真实 `mdl_svc_broker_on_inst_unload(ws_v1)` 验证) **ALL PASS**。
+  - **实际固件编译（`BUILD_PASS`）**：
+    - `esp32s31_kernel.bin` 编译通过：`275,936 B (269.47 KiB <= 350 KiB)`。
+    - `ws2812_fail_v3.mdl` RV32 交叉编译与打包通过：`456 B`, `CRC32=0x61D35E81`。
+  - **真机验证（`BLOCKED`）**：尚未授权刷写 `COM7`，将在 K5.5 完成后统一申请授权上板实测。

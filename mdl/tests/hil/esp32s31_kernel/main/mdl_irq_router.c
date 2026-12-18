@@ -22,7 +22,7 @@ static portMUX_TYPE s_irq_mux = portMUX_INITIALIZER_UNLOCKED;
 
 typedef struct {
     bool                   active;
-    int                    owner_slot;
+    mdl_inst_id_t          owner_inst;
     mdl_irq_source_t       source;
     uint32_t               param;
     uint8_t                edge;
@@ -35,7 +35,7 @@ typedef struct {
     mdl_irq_stats_t        stats;
 } irq_route_t;
 
-static irq_route_t     s_routes[MDL_IRQ_MAX_ROUTES];
+static irq_route_t      s_routes[MDL_IRQ_MAX_ROUTES];
 static mdl_irq_hw_ops_t s_hw;
 
 void mdl_irq_router_init(const mdl_irq_hw_ops_t *hw_ops)
@@ -64,7 +64,7 @@ static int alloc_route_slot(void)
 
 static bool route_conflict(mdl_irq_source_t src, uint32_t param)
 {
-    if (src == MDL_IRQ_SRC_TIMER) return false; /* Multiple independent HW timers allowed */
+    if (src == MDL_IRQ_SRC_TIMER) return false;
     for (int i = 0; i < MDL_IRQ_MAX_ROUTES; i++) {
         if (s_routes[i].active && s_routes[i].source == src && s_routes[i].param == param) {
             return true;
@@ -73,10 +73,10 @@ static bool route_conflict(mdl_irq_source_t src, uint32_t param)
     return false;
 }
 
-mdl_irq_handle_t mdl_irq_router_attach_gpio(int owner_slot, int pin_idx, uint8_t edge,
+mdl_irq_handle_t mdl_irq_router_attach_gpio(mdl_inst_id_t owner_inst, int pin_idx, uint8_t edge,
                                             mdl_irq_backpressure_t policy, uint16_t q_depth)
 {
-    if (owner_slot < 0 || pin_idx < 0 || edge == 0u) return MDL_IRQ_INVALID_HANDLE;
+    if (!mdl_inst_is_valid(owner_inst) || pin_idx < 0 || edge == 0u) return MDL_IRQ_INVALID_HANDLE;
 
     IRQ_LOCK();
     if (route_conflict(MDL_IRQ_SRC_GPIO, (uint32_t)pin_idx)) {
@@ -90,7 +90,7 @@ mdl_irq_handle_t mdl_irq_router_attach_gpio(int owner_slot, int pin_idx, uint8_t
     }
     memset(&s_routes[idx], 0, sizeof(s_routes[idx]));
     s_routes[idx].active     = true;
-    s_routes[idx].owner_slot = owner_slot;
+    s_routes[idx].owner_inst = owner_inst;
     s_routes[idx].source     = MDL_IRQ_SRC_GPIO;
     s_routes[idx].param      = (uint32_t)pin_idx;
     s_routes[idx].edge       = edge;
@@ -107,10 +107,10 @@ mdl_irq_handle_t mdl_irq_router_attach_gpio(int owner_slot, int pin_idx, uint8_t
     return (mdl_irq_handle_t)idx;
 }
 
-mdl_irq_handle_t mdl_irq_router_attach_timer(int owner_slot, uint32_t period_us,
+mdl_irq_handle_t mdl_irq_router_attach_timer(mdl_inst_id_t owner_inst, uint32_t period_us,
                                              mdl_irq_backpressure_t policy, uint16_t q_depth)
 {
-    if (owner_slot < 0 || period_us < 1000u) return MDL_IRQ_INVALID_HANDLE;
+    if (!mdl_inst_is_valid(owner_inst) || period_us < 1000u) return MDL_IRQ_INVALID_HANDLE;
 
     IRQ_LOCK();
     int idx = alloc_route_slot();
@@ -120,7 +120,7 @@ mdl_irq_handle_t mdl_irq_router_attach_timer(int owner_slot, uint32_t period_us,
     }
     memset(&s_routes[idx], 0, sizeof(s_routes[idx]));
     s_routes[idx].active     = true;
-    s_routes[idx].owner_slot = owner_slot;
+    s_routes[idx].owner_inst = owner_inst;
     s_routes[idx].source     = MDL_IRQ_SRC_TIMER;
     s_routes[idx].param      = period_us;
     s_routes[idx].policy     = policy;
@@ -136,10 +136,10 @@ mdl_irq_handle_t mdl_irq_router_attach_timer(int owner_slot, uint32_t period_us,
     return (mdl_irq_handle_t)idx;
 }
 
-mdl_irq_handle_t mdl_irq_router_attach_dma(int owner_slot, uint8_t dma_ch,
+mdl_irq_handle_t mdl_irq_router_attach_dma(mdl_inst_id_t owner_inst, uint8_t dma_ch,
                                            mdl_irq_backpressure_t policy, uint16_t q_depth)
 {
-    if (owner_slot < 0 || dma_ch >= 4u) return MDL_IRQ_INVALID_HANDLE;
+    if (!mdl_inst_is_valid(owner_inst) || dma_ch >= 4u) return MDL_IRQ_INVALID_HANDLE;
 
     IRQ_LOCK();
     if (route_conflict(MDL_IRQ_SRC_DMA, (uint32_t)dma_ch)) {
@@ -153,7 +153,7 @@ mdl_irq_handle_t mdl_irq_router_attach_dma(int owner_slot, uint8_t dma_ch,
     }
     memset(&s_routes[idx], 0, sizeof(s_routes[idx]));
     s_routes[idx].active     = true;
-    s_routes[idx].owner_slot = owner_slot;
+    s_routes[idx].owner_inst = owner_inst;
     s_routes[idx].source     = MDL_IRQ_SRC_DMA;
     s_routes[idx].param      = (uint32_t)dma_ch;
     s_routes[idx].policy     = policy;
@@ -180,15 +180,15 @@ static void disarm_route_hw(int idx, mdl_irq_source_t src, uint32_t param)
     }
 }
 
-int mdl_irq_router_detach(int owner_slot, mdl_irq_handle_t handle)
+int mdl_irq_router_detach(mdl_inst_id_t owner_inst, mdl_irq_handle_t handle)
 {
-    if (handle < 0 || handle >= MDL_IRQ_MAX_ROUTES) return -1;
+    if (!mdl_inst_is_valid(owner_inst) || handle < 0 || handle >= MDL_IRQ_MAX_ROUTES) return -1;
     IRQ_LOCK();
     if (!s_routes[handle].active) {
         IRQ_UNLOCK();
         return -2;
     }
-    if (s_routes[handle].owner_slot != owner_slot) {
+    if (!mdl_inst_eq(s_routes[handle].owner_inst, owner_inst)) {
         IRQ_UNLOCK();
         return -3;
     }
@@ -222,7 +222,7 @@ bool IRQ_IRAM mdl_irq_router_top_half_isr(int route_id, uint32_t ts_us, uint32_t
     if (route_id < 0 || route_id >= MDL_IRQ_MAX_ROUTES) return false;
 
     bool should_wake = false;
-    int owner_slot = -1;
+    mdl_inst_id_t owner_inst = MDL_INST_INVALID;
 
     IRQ_LOCK_ISR();
     irq_route_t *r = &s_routes[route_id];
@@ -233,15 +233,13 @@ bool IRQ_IRAM mdl_irq_router_top_half_isr(int route_id, uint32_t ts_us, uint32_t
 
     r->stats.fired++;
     r->stats.last_ts_us = ts_us;
-    owner_slot = r->owner_slot;
+    owner_inst = r->owner_inst;
 
     uint8_t evt_src = MDL_EVT_SRC_GPIO_IRQ;
     if (r->source == MDL_IRQ_SRC_TIMER) evt_src = MDL_EVT_SRC_TIMER_IRQ;
     else if (r->source == MDL_IRQ_SRC_DMA) evt_src = MDL_EVT_SRC_DMA_DONE;
 
     if (r->policy == MDL_IRQ_BP_COALESCE && r->count > 0u) {
-        /* Merge into latest queued item so Bottom Half always sees freshest timestamp/val
-         * AND accurate coalesced count. */
         uint16_t last = (uint16_t)((r->tail + r->cap - 1u) % r->cap);
         if (r->ring[last].coalesced < 0xFFFFu) r->ring[last].coalesced++;
         r->ring[last].cycles = ts_us;
@@ -273,12 +271,12 @@ bool IRQ_IRAM mdl_irq_router_top_half_isr(int route_id, uint32_t ts_us, uint32_t
     IRQ_UNLOCK_ISR();
 
     if (should_wake && s_hw.wake_bottom_half_isr != NULL) {
-        s_hw.wake_bottom_half_isr(route_id, owner_slot, s_hw.ctx);
+        s_hw.wake_bottom_half_isr(route_id, owner_inst, s_hw.ctx);
     }
     return true;
 }
 
-bool mdl_irq_router_pop_event(int route_id, int *out_owner_slot, mdl_event_t *out_evt)
+bool mdl_irq_router_pop_event(int route_id, mdl_inst_id_t *out_owner_inst, mdl_event_t *out_evt)
 {
     if (route_id < 0 || route_id >= MDL_IRQ_MAX_ROUTES || out_evt == NULL) return false;
     IRQ_LOCK();
@@ -291,16 +289,17 @@ bool mdl_irq_router_pop_event(int route_id, int *out_owner_slot, mdl_event_t *ou
     r->head = (uint16_t)((r->head + 1u) % r->cap);
     r->count--;
     r->stats.delivered++;
-    if (out_owner_slot != NULL) *out_owner_slot = r->owner_slot;
+    if (out_owner_inst != NULL) *out_owner_inst = r->owner_inst;
     IRQ_UNLOCK();
     return true;
 }
 
-void mdl_irq_router_on_slot_reclaim(int slot)
+void mdl_irq_router_on_inst_reclaim(mdl_inst_id_t inst)
 {
+    if (!mdl_inst_is_valid(inst)) return;
     for (int i = 0; i < MDL_IRQ_MAX_ROUTES; i++) {
         IRQ_LOCK();
-        bool match = (s_routes[i].active && s_routes[i].owner_slot == slot);
+        bool match = (s_routes[i].active && mdl_inst_eq(s_routes[i].owner_inst, inst));
         mdl_irq_source_t src = s_routes[i].source;
         uint32_t param = s_routes[i].param;
         if (match) s_routes[i].active = false;
@@ -324,7 +323,7 @@ int mdl_irq_router_list(mdl_irq_route_info_t *out_arr, int max_out)
         if (s_routes[i].active) {
             out_arr[n].active     = true;
             out_arr[n].route_id   = i;
-            out_arr[n].owner_slot = s_routes[i].owner_slot;
+            out_arr[n].owner_inst = s_routes[i].owner_inst;
             out_arr[n].source     = s_routes[i].source;
             out_arr[n].param      = s_routes[i].param;
             out_arr[n].policy     = s_routes[i].policy;

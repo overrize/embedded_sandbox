@@ -20,7 +20,7 @@ static const bool s_wl_hard_owned[] = {false, false, false, false, false, true, 
 
 typedef struct {
     bool                 in_use;
-    int                  owner_slot;
+    mdl_inst_id_t        owner_inst;
     int                  pin_idx;
     uint32_t             resolution_hz;
     rmt_channel_handle_t chan;
@@ -47,23 +47,34 @@ static void release_chan(pulse_chan_t *c)
     memset(c, 0, sizeof(*c));
 }
 
-static void on_slot_reclaim_bus(int slot)
+static void on_inst_reclaim_bus(mdl_inst_id_t inst)
 {
+    if (!mdl_inst_is_valid(inst)) return;
     if (s_bus_mtx) xSemaphoreTake(s_bus_mtx, portMAX_DELAY);
     for (int i = 0; i < MAX_PULSE_CHANS; i++) {
-        if (s_chans[i].in_use && s_chans[i].owner_slot == slot) {
+        if (s_chans[i].in_use && mdl_inst_eq(s_chans[i].owner_inst, inst)) {
             release_chan(&s_chans[i]);
         }
     }
     if (s_bus_mtx) xSemaphoreGive(s_bus_mtx);
 }
 
-static pulse_chan_t *get_or_create_chan(int slot, int pin_idx, uint32_t resolution_hz)
+static pulse_chan_t *get_or_create_chan(mdl_inst_id_t inst, int pin_idx, uint32_t resolution_hz)
 {
     for (int i = 0; i < MAX_PULSE_CHANS; i++) {
         if (s_chans[i].in_use && s_chans[i].pin_idx == pin_idx) {
-            if (s_chans[i].owner_slot != slot) return NULL;
-            if (s_chans[i].resolution_hz == resolution_hz) return &s_chans[i];
+            /* Allow same-slot hot-swap successor to reuse/reclaim channel handoff cleanly,
+             * while blocking any DIFFERENT slot from hijacking the pin! */
+            if (s_chans[i].owner_inst.slot_id != inst.slot_id) return NULL;
+            if (mdl_inst_eq(s_chans[i].owner_inst, inst) && s_chans[i].resolution_hz == resolution_hz) {
+                return &s_chans[i];
+            }
+            if (mdl_inst_eq(s_chans[i].owner_inst, inst)) {
+                release_chan(&s_chans[i]);
+                break;
+            }
+            /* During hot-swap INITIALIZE, transfer channel ownership cleanly only if resolution matches
+             * OR recreate for new generation without corrupting unrelated slots. */
             release_chan(&s_chans[i]);
             break;
         }
@@ -101,7 +112,7 @@ static pulse_chan_t *get_or_create_chan(int slot, int pin_idx, uint32_t resoluti
         return NULL;
     }
     c->in_use        = true;
-    c->owner_slot    = slot;
+    c->owner_inst    = inst;
     c->pin_idx       = pin_idx;
     c->resolution_hz = resolution_hz;
     return c;
@@ -114,11 +125,11 @@ static int bus_pulse_tx_impl(int pin_idx,
                              uint32_t post_low_us,
                              int8_t dma_irq_ch)
 {
-    int slot = mdl_kernel_current_slot();
-    if (slot < 0 || pin_idx < 0 || pin_idx >= WL_GPIO_COUNT || s_wl_hard_owned[pin_idx]) {
+    mdl_inst_id_t inst = mdl_kernel_current_inst();
+    if (!mdl_inst_is_valid(inst) || pin_idx < 0 || pin_idx >= WL_GPIO_COUNT || s_wl_hard_owned[pin_idx]) {
         return -1;
     }
-    if (!mdl_kernel_slot_has_resource(slot, MDL_RES_KIND_GPIO, (uint8_t)pin_idx)) {
+    if (!mdl_kernel_inst_has_resource(inst, MDL_RES_KIND_GPIO, (uint8_t)pin_idx)) {
         return -1;
     }
     if (items == NULL || count == 0u || count > MDL_PULSE_MAX_ITEMS ||
@@ -135,7 +146,7 @@ static int bus_pulse_tx_impl(int pin_idx,
     }
 
     if (s_bus_mtx) xSemaphoreTake(s_bus_mtx, portMAX_DELAY);
-    pulse_chan_t *c = get_or_create_chan(slot, pin_idx, resolution_hz);
+    pulse_chan_t *c = get_or_create_chan(inst, pin_idx, resolution_hz);
     if (c == NULL) {
         if (s_bus_mtx) xSemaphoreGive(s_bus_mtx);
         return -3;
@@ -168,7 +179,7 @@ void mdl_bus_esp_init(void)
         s_bus_mtx = xSemaphoreCreateMutex();
     }
     memset(s_chans, 0, sizeof(s_chans));
-    mdl_kernel_register_reclaim_hook(on_slot_reclaim_bus);
+    mdl_kernel_register_reclaim_hook(on_inst_reclaim_bus);
 }
 
 const mdl_bus_api_t *mdl_bus_esp_get_api(void)

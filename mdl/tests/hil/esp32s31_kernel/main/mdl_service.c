@@ -4,6 +4,7 @@
 
 typedef enum {
     SVC_STATE_EMPTY = 0,
+    SVC_STATE_STAGING,  /* Registered during INITIALIZE; invisible until COMMIT */
     SVC_STATE_ACTIVE,
     SVC_STATE_UNLOADED,
     SVC_STATE_CRASHED,
@@ -14,33 +15,33 @@ typedef struct {
     char              name[MDL_SVC_NAME_MAX];
     uint16_t          ver_major;
     uint16_t          ver_minor;
-    uint16_t          generation;
-    int16_t           provider_slot;
-    mdl_svc_handler_t handler; /* Strictly private to kernel broker; never exposed! */
+    uint16_t          generation;    /* Service version generation (for stale handle detection) */
+    mdl_inst_id_t     provider_inst; /* Exact owning module instance (slot_id + generation) */
+    mdl_svc_handler_t handler;       /* Strictly private to kernel broker; never exposed! */
     void             *handler_ctx;
 } svc_entry_t;
 
 typedef struct {
-    bool     in_use;
-    int16_t  owner_slot;
-    uint16_t svc_idx;
-    uint16_t bound_generation;
-    uint16_t req_major;
-    uint16_t min_minor;
+    bool          in_use;
+    mdl_inst_id_t owner_inst;
+    uint16_t      svc_idx;
+    uint16_t      bound_generation;
+    uint16_t      req_major;
+    uint16_t      min_minor;
 } handle_entry_t;
 
 typedef struct {
-    bool    in_use;
-    int16_t consumer_slot;
-    int16_t provider_slot;
-    char    service_name[MDL_SVC_NAME_MAX];
-    uint16_t req_major;
-    uint16_t min_minor;
+    bool          in_use;
+    mdl_inst_id_t consumer_inst;
+    mdl_inst_id_t provider_inst;
+    char          service_name[MDL_SVC_NAME_MAX];
+    uint16_t      req_major;
+    uint16_t      min_minor;
 } dep_entry_t;
 
 typedef struct {
     bool            in_use;
-    int16_t         slot;
+    mdl_inst_id_t   owner_inst;
     char            topic[MDL_SVC_NAME_MAX];
     mdl_svc_event_t q[MDL_SVC_SUB_Q_DEPTH];
     uint8_t         head;
@@ -56,7 +57,6 @@ static sub_entry_t          s_subs[MDL_SVC_MAX_SUBS];
 static mdl_svc_broker_ops_t s_ops;
 static uint16_t             s_next_gen = 1u;
 
-/* Handle encoding: [31:16] generation, [15:0] (handle_idx + 1) */
 static mdl_svc_handle_t encode_handle(uint16_t hidx, uint16_t gen)
 {
     return (((uint32_t)gen) << 16) | ((uint32_t)(hidx + 1u));
@@ -85,11 +85,56 @@ static bool valid_name(const char *s)
     return (n > 0u && n < MDL_SVC_NAME_MAX);
 }
 
-static int find_svc_by_name(const char *name)
+static bool valid_inst(mdl_inst_id_t id)
+{
+    return (id.slot_id >= 0 && id.slot_id < MDL_SVC_MAX_SLOTS && id.generation != 0u);
+}
+
+/* Find the currently ACTIVE entry for `name` (never returns STAGING). */
+static int find_active_svc(const char *name)
 {
     for (int i = 0; i < MDL_SVC_MAX_SERVICES; i++) {
-        if (s_svcs[i].state != SVC_STATE_EMPTY &&
+        if (s_svcs[i].state == SVC_STATE_ACTIVE &&
             strncmp(s_svcs[i].name, name, MDL_SVC_NAME_MAX) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* Find a STAGING entry for (`name`, `inst`). */
+static int find_staging_svc(const char *name, mdl_inst_id_t inst)
+{
+    for (int i = 0; i < MDL_SVC_MAX_SERVICES; i++) {
+        if (s_svcs[i].state == SVC_STATE_STAGING &&
+            mdl_inst_eq(s_svcs[i].provider_inst, inst) &&
+            strncmp(s_svcs[i].name, name, MDL_SVC_NAME_MAX) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* Find any tombstone (UNLOADED/CRASHED) with same name to reuse if needed. */
+static int find_tombstone_svc(const char *name)
+{
+    for (int i = 0; i < MDL_SVC_MAX_SERVICES; i++) {
+        if ((s_svcs[i].state == SVC_STATE_UNLOADED || s_svcs[i].state == SVC_STATE_CRASHED) &&
+            strncmp(s_svcs[i].name, name, MDL_SVC_NAME_MAX) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int alloc_svc_slot(void)
+{
+    for (int i = 0; i < MDL_SVC_MAX_SERVICES; i++) {
+        if (s_svcs[i].state == SVC_STATE_EMPTY) return i;
+    }
+    /* Recycle an inactive tombstone if table is full (preserve ACTIVE & STAGING). */
+    for (int i = 0; i < MDL_SVC_MAX_SERVICES; i++) {
+        if (s_svcs[i].state == SVC_STATE_UNLOADED || s_svcs[i].state == SVC_STATE_CRASHED) {
             return i;
         }
     }
@@ -109,107 +154,200 @@ void mdl_svc_broker_init(const mdl_svc_broker_ops_t *ops)
     }
 }
 
-int mdl_svc_broker_register(int caller_slot, const char *name,
+int mdl_svc_broker_register(mdl_inst_id_t caller_inst, bool is_staging,
+                            const char *name,
                             uint16_t ver_major, uint16_t ver_minor,
                             mdl_svc_handler_t handler, void *ctx)
 {
-    if (caller_slot < 0 || caller_slot >= MDL_SVC_MAX_SLOTS ||
-        !valid_name(name) || handler == NULL) {
+    if (!valid_inst(caller_inst) || !valid_name(name) || handler == NULL) {
         return MDL_SVC_ERR_INVALID_ARG;
     }
 
-    int idx = find_svc_by_name(name);
-    if (idx >= 0) {
-        svc_entry_t *e = &s_svcs[idx];
-        /* Allow atomic upgrade/replacement if same provider or previous provider is gone. */
-        if (e->state == SVC_STATE_ACTIVE && e->provider_slot != caller_slot) {
+    int active_idx = find_active_svc(name);
+
+    if (is_staging) {
+        /*
+         * INITIALIZE phase (transactional hot-swap):
+         *   - If another DIFFERENT slot already owns ACTIVE `name`, reject conflict!
+         *   - If the SAME slot's older instance owns ACTIVE `name`, leave that ACTIVE
+         *     entry 100% untouched and create a separate STAGING candidate entry for
+         *     `caller_inst` so rollback preserves the old service intact!
+         */
+        if (active_idx >= 0 && s_svcs[active_idx].provider_inst.slot_id != caller_inst.slot_id) {
             return MDL_SVC_ERR_ALREADY_EXISTS;
         }
-        e->state         = SVC_STATE_ACTIVE;
+        int stg = find_staging_svc(name, caller_inst);
+        if (stg < 0) stg = alloc_svc_slot();
+        if (stg < 0) return MDL_SVC_ERR_TABLE_FULL;
+
+        svc_entry_t *e = &s_svcs[stg];
+        memset(e, 0, sizeof(*e));
+        e->state         = SVC_STATE_STAGING;
+        strncpy(e->name, name, MDL_SVC_NAME_MAX - 1u);
         e->ver_major     = ver_major;
         e->ver_minor     = ver_minor;
-        e->generation    = bump_gen(); /* Immediately invalidates all pre-upgrade handles! */
-        e->provider_slot = (int16_t)caller_slot;
+        e->generation    = bump_gen();
+        e->provider_inst = caller_inst;
         e->handler       = handler;
         e->handler_ctx   = ctx;
         return MDL_SVC_OK;
     }
 
-    int free_idx = -1;
-    for (int i = 0; i < MDL_SVC_MAX_SERVICES; i++) {
-        if (s_svcs[i].state == SVC_STATE_EMPTY) {
-            free_idx = i;
-            break;
+    /* Non-staging registration (normal running instance registering/upgrading its own service). */
+    if (active_idx >= 0) {
+        svc_entry_t *e = &s_svcs[active_idx];
+        if (!mdl_inst_eq(e->provider_inst, caller_inst)) {
+            return MDL_SVC_ERR_ALREADY_EXISTS;
         }
+        e->ver_major     = ver_major;
+        e->ver_minor     = ver_minor;
+        e->generation    = bump_gen(); /* Invalidate old handles on in-place upgrade */
+        e->handler       = handler;
+        e->handler_ctx   = ctx;
+        return MDL_SVC_OK;
     }
-    if (free_idx < 0) {
-        /* Recycle an inactive tombstone slot if table is full. */
-        for (int i = 0; i < MDL_SVC_MAX_SERVICES; i++) {
-            if (s_svcs[i].state != SVC_STATE_ACTIVE) {
-                free_idx = i;
-                break;
-            }
-        }
-    }
-    if (free_idx < 0) return MDL_SVC_ERR_TABLE_FULL;
 
-    svc_entry_t *e = &s_svcs[free_idx];
+    int idx = find_tombstone_svc(name);
+    if (idx < 0) idx = alloc_svc_slot();
+    if (idx < 0) return MDL_SVC_ERR_TABLE_FULL;
+
+    svc_entry_t *e = &s_svcs[idx];
     memset(e, 0, sizeof(*e));
     e->state         = SVC_STATE_ACTIVE;
     strncpy(e->name, name, MDL_SVC_NAME_MAX - 1u);
     e->ver_major     = ver_major;
     e->ver_minor     = ver_minor;
     e->generation    = bump_gen();
-    e->provider_slot = (int16_t)caller_slot;
+    e->provider_inst = caller_inst;
     e->handler       = handler;
     e->handler_ctx   = ctx;
     return MDL_SVC_OK;
 }
 
-int mdl_svc_broker_unregister(int caller_slot, const char *name)
+void mdl_svc_broker_commit_instance(mdl_inst_id_t old_inst, mdl_inst_id_t new_inst)
 {
-    if (!valid_name(name)) return MDL_SVC_ERR_INVALID_ARG;
-    int idx = find_svc_by_name(name);
-    if (idx < 0 || s_svcs[idx].state != SVC_STATE_ACTIVE) return MDL_SVC_ERR_NOT_FOUND;
-    if (s_svcs[idx].provider_slot != caller_slot) return MDL_SVC_ERR_PERMISSION;
+    /*
+     * Atomic COMMIT transition:
+     *   1. For every STAGING service owned by `new_inst`:
+     *      - If an ACTIVE entry with the same name is owned by `old_inst` (same slot),
+     *        update that entry IN-PLACE to `new_inst` and bump `generation` (so any
+     *        existing handle pointing to that svc_idx sees STALE_HANDLE, NOT PROVIDER_GONE!),
+     *        and clear the temporary STAGING slot.
+     *      - Otherwise promote the STAGING slot directly to ACTIVE.
+     *   2. Any service still ACTIVE on `old_inst` that `new_inst` did NOT re-register
+     *      is marked UNLOADED with bumped generation.
+     */
+    for (int i = 0; i < MDL_SVC_MAX_SERVICES; i++) {
+        if (s_svcs[i].state != SVC_STATE_STAGING ||
+            !mdl_inst_eq(s_svcs[i].provider_inst, new_inst)) {
+            continue;
+        }
+        int active_idx = find_active_svc(s_svcs[i].name);
+        if (active_idx >= 0 && mdl_inst_is_valid(old_inst) &&
+            mdl_inst_eq(s_svcs[active_idx].provider_inst, old_inst)) {
+            svc_entry_t *dst = &s_svcs[active_idx];
+            dst->ver_major     = s_svcs[i].ver_major;
+            dst->ver_minor     = s_svcs[i].ver_minor;
+            dst->generation    = bump_gen(); /* Strictly invalidates all handles bound to old_inst! */
+            dst->provider_inst = new_inst;
+            dst->handler       = s_svcs[i].handler;
+            dst->handler_ctx   = s_svcs[i].handler_ctx;
+            dst->state         = SVC_STATE_ACTIVE;
+            memset(&s_svcs[i], 0, sizeof(s_svcs[i]));
+        } else {
+            /* Clear any stale tombstone with the same name before activating. */
+            int tomb = find_tombstone_svc(s_svcs[i].name);
+            if (tomb >= 0 && tomb != i) {
+                memset(&s_svcs[tomb], 0, sizeof(s_svcs[tomb]));
+            }
+            s_svcs[i].state      = SVC_STATE_ACTIVE;
+            s_svcs[i].generation = bump_gen();
+        }
+    }
 
-    s_svcs[idx].state = SVC_STATE_UNLOADED;
-    s_svcs[idx].handler = NULL;
+    if (mdl_inst_is_valid(old_inst)) {
+        for (int i = 0; i < MDL_SVC_MAX_SERVICES; i++) {
+            if (s_svcs[i].state == SVC_STATE_ACTIVE &&
+                mdl_inst_eq(s_svcs[i].provider_inst, old_inst)) {
+                s_svcs[i].state       = SVC_STATE_UNLOADED;
+                s_svcs[i].handler     = NULL;
+                s_svcs[i].handler_ctx = NULL;
+                s_svcs[i].generation  = bump_gen();
+            }
+        }
+    }
+}
+
+void mdl_svc_broker_rollback_instance(mdl_inst_id_t new_inst)
+{
+    /* Discard ONLY `new_inst`'s staging services, handles, deps, and subs; old_inst untouched! */
+    for (int i = 0; i < MDL_SVC_MAX_SERVICES; i++) {
+        if ((s_svcs[i].state == SVC_STATE_STAGING || s_svcs[i].state == SVC_STATE_ACTIVE) &&
+            mdl_inst_eq(s_svcs[i].provider_inst, new_inst)) {
+            memset(&s_svcs[i], 0, sizeof(s_svcs[i]));
+        }
+    }
+    for (int i = 0; i < MDL_SVC_MAX_HANDLES; i++) {
+        if (s_handles[i].in_use && mdl_inst_eq(s_handles[i].owner_inst, new_inst)) {
+            memset(&s_handles[i], 0, sizeof(s_handles[i]));
+        }
+    }
+    for (int i = 0; i < MDL_SVC_MAX_DEPS; i++) {
+        if (s_deps[i].in_use &&
+            (mdl_inst_eq(s_deps[i].consumer_inst, new_inst) ||
+             mdl_inst_eq(s_deps[i].provider_inst, new_inst))) {
+            memset(&s_deps[i], 0, sizeof(s_deps[i]));
+        }
+    }
+    for (int i = 0; i < MDL_SVC_MAX_SUBS; i++) {
+        if (s_subs[i].in_use && mdl_inst_eq(s_subs[i].owner_inst, new_inst)) {
+            memset(&s_subs[i], 0, sizeof(s_subs[i]));
+        }
+    }
+}
+
+int mdl_svc_broker_unregister(mdl_inst_id_t caller_inst, const char *name)
+{
+    if (!valid_inst(caller_inst) || !valid_name(name)) return MDL_SVC_ERR_INVALID_ARG;
+    int idx = find_active_svc(name);
+    if (idx < 0) return MDL_SVC_ERR_NOT_FOUND;
+    if (!mdl_inst_eq(s_svcs[idx].provider_inst, caller_inst)) return MDL_SVC_ERR_PERMISSION;
+
+    s_svcs[idx].state       = SVC_STATE_UNLOADED;
+    s_svcs[idx].handler     = NULL;
     s_svcs[idx].handler_ctx = NULL;
-    s_svcs[idx].generation = bump_gen();
+    s_svcs[idx].generation  = bump_gen();
     return MDL_SVC_OK;
 }
 
 int mdl_svc_broker_query(const char *name, mdl_svc_info_t *out_info)
 {
     if (!valid_name(name) || out_info == NULL) return MDL_SVC_ERR_INVALID_ARG;
-    int idx = find_svc_by_name(name);
-    if (idx < 0 || s_svcs[idx].state != SVC_STATE_ACTIVE) return MDL_SVC_ERR_NOT_FOUND;
+    int idx = find_active_svc(name);
+    if (idx < 0) return MDL_SVC_ERR_NOT_FOUND;
 
     memset(out_info, 0, sizeof(*out_info));
     strncpy(out_info->name, s_svcs[idx].name, MDL_SVC_NAME_MAX - 1u);
     out_info->ver_major     = s_svcs[idx].ver_major;
     out_info->ver_minor     = s_svcs[idx].ver_minor;
     out_info->generation    = s_svcs[idx].generation;
-    out_info->provider_slot = s_svcs[idx].provider_slot;
+    out_info->provider_slot = s_svcs[idx].provider_inst.slot_id;
     out_info->active        = true;
     return MDL_SVC_OK;
 }
 
-int mdl_svc_broker_acquire(int caller_slot, const char *name,
+int mdl_svc_broker_acquire(mdl_inst_id_t caller_inst, const char *name,
                            uint16_t req_major, uint16_t min_minor,
                            mdl_svc_handle_t *out_handle)
 {
-    if (caller_slot < 0 || caller_slot >= MDL_SVC_MAX_SLOTS ||
-        !valid_name(name) || out_handle == NULL) {
+    if (!valid_inst(caller_inst) || !valid_name(name) || out_handle == NULL) {
         return MDL_SVC_ERR_INVALID_ARG;
     }
     *out_handle = MDL_SVC_INVALID_HANDLE;
 
-    int idx = find_svc_by_name(name);
-    if (idx < 0 || s_svcs[idx].state != SVC_STATE_ACTIVE) {
-        return MDL_SVC_ERR_NOT_FOUND;
-    }
+    int idx = find_active_svc(name);
+    if (idx < 0) return MDL_SVC_ERR_NOT_FOUND;
+
     svc_entry_t *e = &s_svcs[idx];
     if (e->ver_major != req_major || e->ver_minor < min_minor) {
         return MDL_SVC_ERR_VERSION_MISMATCH;
@@ -225,7 +363,7 @@ int mdl_svc_broker_acquire(int caller_slot, const char *name,
     if (hidx < 0) return MDL_SVC_ERR_TABLE_FULL;
 
     s_handles[hidx].in_use           = true;
-    s_handles[hidx].owner_slot       = (int16_t)caller_slot;
+    s_handles[hidx].owner_inst       = caller_inst;
     s_handles[hidx].svc_idx          = (uint16_t)idx;
     s_handles[hidx].bound_generation = e->generation;
     s_handles[hidx].req_major        = req_major;
@@ -234,26 +372,29 @@ int mdl_svc_broker_acquire(int caller_slot, const char *name,
     return MDL_SVC_OK;
 }
 
-int mdl_svc_broker_release(int caller_slot, mdl_svc_handle_t handle)
+int mdl_svc_broker_release(mdl_inst_id_t caller_inst, mdl_svc_handle_t handle)
 {
     uint16_t hidx = 0, hgen = 0;
-    if (!decode_handle(handle, &hidx, &hgen)) return MDL_SVC_ERR_INVALID_ARG;
+    if (!valid_inst(caller_inst) || !decode_handle(handle, &hidx, &hgen)) {
+        return MDL_SVC_ERR_INVALID_ARG;
+    }
     if (!s_handles[hidx].in_use || s_handles[hidx].bound_generation != hgen) {
         return MDL_SVC_ERR_STALE_HANDLE;
     }
-    if (s_handles[hidx].owner_slot != caller_slot) {
+    if (!mdl_inst_eq(s_handles[hidx].owner_inst, caller_inst)) {
         return MDL_SVC_ERR_PERMISSION;
     }
     memset(&s_handles[hidx], 0, sizeof(s_handles[hidx]));
     return MDL_SVC_OK;
 }
 
-int mdl_svc_broker_call(int caller_slot, mdl_svc_handle_t handle, uint32_t opcode,
+int mdl_svc_broker_call(mdl_inst_id_t caller_inst, mdl_svc_handle_t handle, uint32_t opcode,
                         const void *req, uint16_t req_len,
                         void *resp, uint16_t resp_cap, uint16_t *out_resp_len,
                         uint32_t timeout_ms)
 {
     if (out_resp_len != NULL) *out_resp_len = 0u;
+    if (!valid_inst(caller_inst)) return MDL_SVC_ERR_INVALID_ARG;
     if (req_len > MDL_SVC_MAX_PAYLOAD || resp_cap > MDL_SVC_MAX_PAYLOAD) {
         return MDL_SVC_ERR_PAYLOAD_TOO_BIG;
     }
@@ -268,7 +409,7 @@ int mdl_svc_broker_call(int caller_slot, mdl_svc_handle_t handle, uint32_t opcod
     if (!he->in_use || he->bound_generation != hgen) {
         return MDL_SVC_ERR_STALE_HANDLE;
     }
-    if (he->owner_slot != caller_slot) {
+    if (!mdl_inst_eq(he->owner_inst, caller_inst)) {
         return MDL_SVC_ERR_PERMISSION;
     }
     if (he->svc_idx >= MDL_SVC_MAX_SERVICES) {
@@ -282,11 +423,10 @@ int mdl_svc_broker_call(int caller_slot, mdl_svc_handle_t handle, uint32_t opcod
     if (se->state == SVC_STATE_UNLOADED || se->state == SVC_STATE_EMPTY) {
         return MDL_SVC_ERR_PROVIDER_GONE;
     }
-    if (se->generation != he->bound_generation || se->handler == NULL) {
+    if (se->state != SVC_STATE_ACTIVE || se->generation != he->bound_generation || se->handler == NULL) {
         return MDL_SVC_ERR_STALE_HANDLE;
     }
 
-    /* Value-copy isolation buffers: provider NEVER sees caller memory pointers! */
     uint8_t req_copy[MDL_SVC_MAX_PAYLOAD];
     uint8_t resp_copy[MDL_SVC_MAX_PAYLOAD];
     if (req_len > 0u) memcpy(req_copy, req, req_len);
@@ -295,7 +435,7 @@ int mdl_svc_broker_call(int caller_slot, mdl_svc_handle_t handle, uint32_t opcod
 
     int rc;
     if (s_ops.dispatch_fn != NULL) {
-        rc = s_ops.dispatch_fn(se->provider_slot, se->handler, se->handler_ctx,
+        rc = s_ops.dispatch_fn(caller_inst, se->provider_inst, se->handler, se->handler_ctx,
                                opcode, req_copy, req_len,
                                resp_copy, resp_cap, &actual_resp_len,
                                timeout_ms, s_ops.user_ctx);
@@ -312,15 +452,14 @@ int mdl_svc_broker_call(int caller_slot, mdl_svc_handle_t handle, uint32_t opcod
     return rc;
 }
 
-/* DFS cycle detection: returns true if `from_slot` can reach `target_slot` via s_deps[]. */
 static bool dep_can_reach(int from_slot, int target_slot, bool visited[MDL_SVC_MAX_SLOTS])
 {
     if (from_slot == target_slot) return true;
     if (from_slot < 0 || from_slot >= MDL_SVC_MAX_SLOTS || visited[from_slot]) return false;
     visited[from_slot] = true;
     for (int i = 0; i < MDL_SVC_MAX_DEPS; i++) {
-        if (s_deps[i].in_use && s_deps[i].consumer_slot == from_slot) {
-            if (dep_can_reach(s_deps[i].provider_slot, target_slot, visited)) {
+        if (s_deps[i].in_use && s_deps[i].consumer_inst.slot_id == from_slot) {
+            if (dep_can_reach(s_deps[i].provider_inst.slot_id, target_slot, visited)) {
                 return true;
             }
         }
@@ -328,43 +467,40 @@ static bool dep_can_reach(int from_slot, int target_slot, bool visited[MDL_SVC_M
     return false;
 }
 
-int mdl_svc_broker_declare_dep(int caller_slot, const char *service_name,
+int mdl_svc_broker_declare_dep(mdl_inst_id_t caller_inst, const char *service_name,
                                uint16_t req_major, uint16_t min_minor)
 {
-    if (caller_slot < 0 || caller_slot >= MDL_SVC_MAX_SLOTS || !valid_name(service_name)) {
+    if (!valid_inst(caller_inst) || !valid_name(service_name)) {
         return MDL_SVC_ERR_INVALID_ARG;
     }
-    int sidx = find_svc_by_name(service_name);
-    if (sidx < 0 || s_svcs[sidx].state != SVC_STATE_ACTIVE) {
-        return MDL_SVC_ERR_DEP_MISSING;
-    }
+    int sidx = find_active_svc(service_name);
+    if (sidx < 0) return MDL_SVC_ERR_DEP_MISSING;
+
     svc_entry_t *se = &s_svcs[sidx];
     if (se->ver_major != req_major || se->ver_minor < min_minor) {
         return MDL_SVC_ERR_VERSION_MISMATCH;
     }
-    int provider_slot = se->provider_slot;
-    /* Adding edge caller_slot -> provider_slot creates a cycle iff provider_slot can reach caller_slot! */
+
     bool visited[MDL_SVC_MAX_SLOTS];
     memset(visited, 0, sizeof(visited));
-    if (dep_can_reach(provider_slot, caller_slot, visited)) {
+    if (dep_can_reach(se->provider_inst.slot_id, caller_inst.slot_id, visited)) {
         return MDL_SVC_ERR_CYCLE;
     }
 
-    /* Idempotent if exact edge already declared. */
     for (int i = 0; i < MDL_SVC_MAX_DEPS; i++) {
-        if (s_deps[i].in_use && s_deps[i].consumer_slot == caller_slot &&
+        if (s_deps[i].in_use && mdl_inst_eq(s_deps[i].consumer_inst, caller_inst) &&
             strncmp(s_deps[i].service_name, service_name, MDL_SVC_NAME_MAX) == 0) {
-            s_deps[i].provider_slot = (int16_t)provider_slot;
-            s_deps[i].req_major = req_major;
-            s_deps[i].min_minor = min_minor;
+            s_deps[i].provider_inst = se->provider_inst;
+            s_deps[i].req_major     = req_major;
+            s_deps[i].min_minor     = min_minor;
             return MDL_SVC_OK;
         }
     }
     for (int i = 0; i < MDL_SVC_MAX_DEPS; i++) {
         if (!s_deps[i].in_use) {
             s_deps[i].in_use        = true;
-            s_deps[i].consumer_slot = (int16_t)caller_slot;
-            s_deps[i].provider_slot = (int16_t)provider_slot;
+            s_deps[i].consumer_inst = caller_inst;
+            s_deps[i].provider_inst = se->provider_inst;
             strncpy(s_deps[i].service_name, service_name, MDL_SVC_NAME_MAX - 1u);
             s_deps[i].req_major     = req_major;
             s_deps[i].min_minor     = min_minor;
@@ -374,13 +510,11 @@ int mdl_svc_broker_declare_dep(int caller_slot, const char *service_name,
     return MDL_SVC_ERR_TABLE_FULL;
 }
 
-int mdl_svc_broker_subscribe(int caller_slot, const char *topic)
+int mdl_svc_broker_subscribe(mdl_inst_id_t caller_inst, const char *topic)
 {
-    if (caller_slot < 0 || caller_slot >= MDL_SVC_MAX_SLOTS || !valid_name(topic)) {
-        return MDL_SVC_ERR_INVALID_ARG;
-    }
+    if (!valid_inst(caller_inst) || !valid_name(topic)) return MDL_SVC_ERR_INVALID_ARG;
     for (int i = 0; i < MDL_SVC_MAX_SUBS; i++) {
-        if (s_subs[i].in_use && s_subs[i].slot == caller_slot &&
+        if (s_subs[i].in_use && mdl_inst_eq(s_subs[i].owner_inst, caller_inst) &&
             strncmp(s_subs[i].topic, topic, MDL_SVC_NAME_MAX) == 0) {
             return MDL_SVC_OK;
         }
@@ -388,8 +522,8 @@ int mdl_svc_broker_subscribe(int caller_slot, const char *topic)
     for (int i = 0; i < MDL_SVC_MAX_SUBS; i++) {
         if (!s_subs[i].in_use) {
             memset(&s_subs[i], 0, sizeof(s_subs[i]));
-            s_subs[i].in_use = true;
-            s_subs[i].slot   = (int16_t)caller_slot;
+            s_subs[i].in_use     = true;
+            s_subs[i].owner_inst = caller_inst;
             strncpy(s_subs[i].topic, topic, MDL_SVC_NAME_MAX - 1u);
             return MDL_SVC_OK;
         }
@@ -397,11 +531,11 @@ int mdl_svc_broker_subscribe(int caller_slot, const char *topic)
     return MDL_SVC_ERR_TABLE_FULL;
 }
 
-int mdl_svc_broker_unsubscribe(int caller_slot, const char *topic)
+int mdl_svc_broker_unsubscribe(mdl_inst_id_t caller_inst, const char *topic)
 {
-    if (!valid_name(topic)) return MDL_SVC_ERR_INVALID_ARG;
+    if (!valid_inst(caller_inst) || !valid_name(topic)) return MDL_SVC_ERR_INVALID_ARG;
     for (int i = 0; i < MDL_SVC_MAX_SUBS; i++) {
-        if (s_subs[i].in_use && s_subs[i].slot == caller_slot &&
+        if (s_subs[i].in_use && mdl_inst_eq(s_subs[i].owner_inst, caller_inst) &&
             strncmp(s_subs[i].topic, topic, MDL_SVC_NAME_MAX) == 0) {
             memset(&s_subs[i], 0, sizeof(s_subs[i]));
             return MDL_SVC_OK;
@@ -410,10 +544,10 @@ int mdl_svc_broker_unsubscribe(int caller_slot, const char *topic)
     return MDL_SVC_ERR_NOT_FOUND;
 }
 
-int mdl_svc_broker_publish(int caller_slot, const char *topic, uint32_t code,
+int mdl_svc_broker_publish(mdl_inst_id_t caller_inst, const char *topic, uint32_t code,
                            const void *data, uint16_t data_len)
 {
-    (void)caller_slot;
+    (void)caller_inst;
     if (!valid_name(topic)) return MDL_SVC_ERR_INVALID_ARG;
     if (data_len > MDL_SVC_MAX_PAYLOAD) return MDL_SVC_ERR_PAYLOAD_TOO_BIG;
     if (data_len > 0u && data == NULL) return MDL_SVC_ERR_INVALID_ARG;
@@ -433,7 +567,6 @@ int mdl_svc_broker_publish(int caller_slot, const char *topic, uint32_t code,
         }
         sub_entry_t *sub = &s_subs[i];
         if (sub->count >= MDL_SVC_SUB_Q_DEPTH) {
-            /* Backpressure: drop oldest to preserve freshest event. */
             sub->head = (uint8_t)((sub->head + 1u) % MDL_SVC_SUB_Q_DEPTH);
             sub->count--;
             sub->dropped++;
@@ -443,19 +576,17 @@ int mdl_svc_broker_publish(int caller_slot, const char *topic, uint32_t code,
         sub->count++;
         delivered++;
         if (s_ops.notify_evt_fn != NULL) {
-            s_ops.notify_evt_fn(sub->slot, &evt, s_ops.user_ctx);
+            s_ops.notify_evt_fn(sub->owner_inst, &evt, s_ops.user_ctx);
         }
     }
     return delivered;
 }
 
-int mdl_svc_broker_poll_event(int caller_slot, mdl_svc_event_t *out_evt)
+int mdl_svc_broker_poll_event(mdl_inst_id_t caller_inst, mdl_svc_event_t *out_evt)
 {
-    if (caller_slot < 0 || caller_slot >= MDL_SVC_MAX_SLOTS || out_evt == NULL) {
-        return MDL_SVC_ERR_INVALID_ARG;
-    }
+    if (!valid_inst(caller_inst) || out_evt == NULL) return MDL_SVC_ERR_INVALID_ARG;
     for (int i = 0; i < MDL_SVC_MAX_SUBS; i++) {
-        if (s_subs[i].in_use && s_subs[i].slot == caller_slot && s_subs[i].count > 0u) {
+        if (s_subs[i].in_use && mdl_inst_eq(s_subs[i].owner_inst, caller_inst) && s_subs[i].count > 0u) {
             sub_entry_t *sub = &s_subs[i];
             *out_evt = sub->q[sub->head];
             sub->head = (uint8_t)((sub->head + 1u) % MDL_SVC_SUB_Q_DEPTH);
@@ -466,46 +597,54 @@ int mdl_svc_broker_poll_event(int caller_slot, mdl_svc_event_t *out_evt)
     return MDL_SVC_ERR_NOT_FOUND;
 }
 
-static void cleanup_slot_internal(int slot, svc_state_t end_state)
+static void cleanup_instance_internal(mdl_inst_id_t inst, svc_state_t end_state)
 {
-    /* 1. Mark all services provided by this slot as unloaded/crashed & bump generation. */
+    if (!valid_inst(inst)) return;
+
+    /* 1. Retire ONLY services strictly owned by `inst` (exact slot_id + generation!). */
     for (int i = 0; i < MDL_SVC_MAX_SERVICES; i++) {
-        if (s_svcs[i].state == SVC_STATE_ACTIVE && s_svcs[i].provider_slot == slot) {
-            s_svcs[i].state = end_state;
-            s_svcs[i].handler = NULL;
-            s_svcs[i].handler_ctx = NULL;
-            s_svcs[i].generation = bump_gen();
+        if ((s_svcs[i].state == SVC_STATE_ACTIVE || s_svcs[i].state == SVC_STATE_STAGING) &&
+            mdl_inst_eq(s_svcs[i].provider_inst, inst)) {
+            if (s_svcs[i].state == SVC_STATE_STAGING) {
+                memset(&s_svcs[i], 0, sizeof(s_svcs[i]));
+            } else {
+                s_svcs[i].state       = end_state;
+                s_svcs[i].handler     = NULL;
+                s_svcs[i].handler_ctx = NULL;
+                s_svcs[i].generation  = bump_gen();
+            }
         }
     }
-    /* 2. Release all handles owned by this slot. */
+    /* 2. Release ONLY handles owned by `inst`. */
     for (int i = 0; i < MDL_SVC_MAX_HANDLES; i++) {
-        if (s_handles[i].in_use && s_handles[i].owner_slot == slot) {
+        if (s_handles[i].in_use && mdl_inst_eq(s_handles[i].owner_inst, inst)) {
             memset(&s_handles[i], 0, sizeof(s_handles[i]));
         }
     }
-    /* 3. Remove dependency edges owned by or pointing to this slot. */
+    /* 3. Remove ONLY dependency edges belonging to `inst`. */
     for (int i = 0; i < MDL_SVC_MAX_DEPS; i++) {
         if (s_deps[i].in_use &&
-            (s_deps[i].consumer_slot == slot || s_deps[i].provider_slot == slot)) {
+            (mdl_inst_eq(s_deps[i].consumer_inst, inst) ||
+             mdl_inst_eq(s_deps[i].provider_inst, inst))) {
             memset(&s_deps[i], 0, sizeof(s_deps[i]));
         }
     }
-    /* 4. Remove all topic subscriptions of this slot. */
+    /* 4. Remove ONLY topic subscriptions owned by `inst`. */
     for (int i = 0; i < MDL_SVC_MAX_SUBS; i++) {
-        if (s_subs[i].in_use && s_subs[i].slot == slot) {
+        if (s_subs[i].in_use && mdl_inst_eq(s_subs[i].owner_inst, inst)) {
             memset(&s_subs[i], 0, sizeof(s_subs[i]));
         }
     }
 }
 
-void mdl_svc_broker_on_slot_unload(int slot)
+void mdl_svc_broker_on_inst_unload(mdl_inst_id_t inst)
 {
-    cleanup_slot_internal(slot, SVC_STATE_UNLOADED);
+    cleanup_instance_internal(inst, SVC_STATE_UNLOADED);
 }
 
-void mdl_svc_broker_on_slot_crash(int slot)
+void mdl_svc_broker_on_inst_crash(mdl_inst_id_t inst)
 {
-    cleanup_slot_internal(slot, SVC_STATE_CRASHED);
+    cleanup_instance_internal(inst, SVC_STATE_CRASHED);
 }
 
 int mdl_svc_broker_list(mdl_svc_info_t *out_arr, int max_out)
@@ -519,10 +658,29 @@ int mdl_svc_broker_list(mdl_svc_info_t *out_arr, int max_out)
             out_arr[n].ver_major     = s_svcs[i].ver_major;
             out_arr[n].ver_minor     = s_svcs[i].ver_minor;
             out_arr[n].generation    = s_svcs[i].generation;
-            out_arr[n].provider_slot = s_svcs[i].provider_slot;
+            out_arr[n].provider_slot = s_svcs[i].provider_inst.slot_id;
             out_arr[n].active        = true;
             n++;
         }
     }
     return n;
+}
+
+void mdl_svc_broker_get_counts(mdl_svc_resource_counts_t *out)
+{
+    if (out == NULL) return;
+    memset(out, 0, sizeof(*out));
+    for (int i = 0; i < MDL_SVC_MAX_SERVICES; i++) {
+        if (s_svcs[i].state == SVC_STATE_ACTIVE)  out->active_services++;
+        if (s_svcs[i].state == SVC_STATE_STAGING) out->staging_services++;
+    }
+    for (int i = 0; i < MDL_SVC_MAX_HANDLES; i++) {
+        if (s_handles[i].in_use) out->active_handles++;
+    }
+    for (int i = 0; i < MDL_SVC_MAX_DEPS; i++) {
+        if (s_deps[i].in_use) out->active_deps++;
+    }
+    for (int i = 0; i < MDL_SVC_MAX_SUBS; i++) {
+        if (s_subs[i].in_use) out->active_subs++;
+    }
 }
