@@ -17,6 +17,7 @@
 #include "mdl_kernel_rt.h"
 #include "mdl_persist_esp.h"
 #include "protocol.h"
+#include "sdkconfig.h"
 
 #define MDL_CMD_PARAM_GET  6u
 #define MDL_CMD_PARAM_SET  7u
@@ -368,7 +369,11 @@ void app_main(void)
     mdl_kernel_init();
     start_1khz_heartbeat();
 
-    mdl_kernel_puts("\r\n[esp32s31_kernel] ready (minimal-k0, ABI v10, RV32, 921600bps)\r\n");
+#ifdef CONFIG_MDL_SAFE_BOOT
+    mdl_kernel_puts("\r\n[esp32s31_kernel] ready (SAFE_BOOT: auto_restore=OFF, persist_write=RO, RAM-only, ABI v10, RV32, 921600bps)\r\n");
+#else
+    mdl_kernel_puts("\r\n[esp32s31_kernel] ready (k5-microkernel, ABI v10, RV32, 921600bps)\r\n");
+#endif
     mdl_kernel_print_mem();
     mdl_kernel_restore_persisted();
     mdl_kernel_puts("> ");

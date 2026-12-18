@@ -1,0 +1,6 @@
+# K5.5 First-Bringup Safe Boot Build Overlay
+# Usage:
+#   idf.py --preview -B build_safe_boot -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.safe_boot" build
+CONFIG_MDL_SAFE_BOOT=y
+CONFIG_MDL_AUTO_RESTORE=n
+CONFIG_MDL_PERSIST_WRITE=n

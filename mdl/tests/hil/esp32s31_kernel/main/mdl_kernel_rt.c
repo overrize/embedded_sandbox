@@ -29,6 +29,25 @@
 #include "mdl_rpc_pool.h"
 #include "mdl_service.h"
 #include "registry.h"
+#include "sdkconfig.h"
+
+#ifdef CONFIG_MDL_SAFE_BOOT
+#define MDL_IS_SAFE_BOOT 1
+#else
+#define MDL_IS_SAFE_BOOT 0
+#endif
+
+#if defined(CONFIG_MDL_AUTO_RESTORE) && !MDL_IS_SAFE_BOOT
+#define MDL_ALLOW_AUTO_RESTORE 1
+#else
+#define MDL_ALLOW_AUTO_RESTORE 0
+#endif
+
+#if defined(CONFIG_MDL_PERSIST_WRITE) && !MDL_IS_SAFE_BOOT
+#define MDL_ALLOW_PERSIST_WRITE 1
+#else
+#define MDL_ALLOW_PERSIST_WRITE 0
+#endif
 
 #define KERNEL_MAX_ALLOCS_PER_SLOT 16
 #define KERNEL_WORKER_STACK_BYTES  4096u
@@ -1187,6 +1206,11 @@ bool mdl_kernel_load_image(const uint8_t *image, size_t len, bool persist,
 {
     int64_t t0 = esp_timer_get_time();
 
+    if (persist && !MDL_ALLOW_PERSIST_WRITE) {
+        set_err(err_buf, err_cap, "persist write disabled in safe-boot mode (mdl_store is read-only)");
+        return false;
+    }
+
     if (image == NULL || len < sizeof(mdl_header_t)) {
         set_err(err_buf, err_cap, "image smaller than header");
         return false;
@@ -1491,6 +1515,10 @@ bool mdl_kernel_unload(const char *name, char *err_buf, size_t err_cap)
 
 bool mdl_kernel_forget(const char *name)
 {
+#if !MDL_ALLOW_PERSIST_WRITE
+    (void)name;
+    return false;
+#else
     rt_lock();
     bool ok = false;
     if (name == NULL || name[0] == '\0') {
@@ -1513,11 +1541,30 @@ bool mdl_kernel_forget(const char *name)
     }
     rt_unlock();
     return ok;
+#endif
 }
 
 void mdl_kernel_restore_persisted(void)
 {
     uint32_t cnt = mdl_persist_count();
+#if !MDL_ALLOW_AUTO_RESTORE
+    char msg[160];
+    snprintf(msg, sizeof(msg),
+             "[safe_boot] auto-restore disabled; %" PRIu32
+             " persisted module(s) in mdl_store preserved read-only (not executed)\r\n",
+             cnt);
+    mdl_kernel_puts(msg);
+    for (uint32_t i = 0; i < cnt; i++) {
+        mdl_persist_entry_info_t pinfo;
+        if (mdl_persist_read_info(i, &pinfo)) {
+            snprintf(msg, sizeof(msg),
+                     "  [mdl_store RO] #%u name=%s bytes=%" PRIu32 " crc32=0x%08" PRIX32 "\r\n",
+                     (unsigned)i, pinfo.name, pinfo.stored_bytes, pinfo.crc32);
+            mdl_kernel_puts(msg);
+        }
+    }
+    return;
+#else
     if (cnt == 0u) return;
 
     uint8_t *buf = (uint8_t *)heap_caps_malloc(MDL_PERSIST_BANK_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -1550,6 +1597,7 @@ void mdl_kernel_restore_persisted(void)
         }
     }
     free(buf);
+#endif
 }
 
 int mdl_kernel_run_command(int argc, char **argv, int *out_ret)
@@ -1702,12 +1750,18 @@ void mdl_kernel_print_json(const mdl_hb_snapshot_t *hb)
 
     snprintf(buf, sizeof(buf),
              "{\"abi\":%u,\"arch\":%u,\"board\":%u,\"build\":\"esp32s31-kernel-v1\","
-             "\"kernel_profile\":\"k4-microkernel\","
+             "\"kernel_profile\":\"%s\","
+             "\"safe_boot\":%s,\"auto_restore\":%s,\"persist_write\":%s,"
              "\"isolation_model\":\"trusted-native-plugin: per-task+hw-stack-guard+4way-trap-classify+watchdog (NO PMP write-isolation)\","
              "\"named_unload\":true,\"app_elf_sha256\":\"%s\",\"uptime_ms\":%" PRIu32 ","
              "\"max_slots\":%d,\"stored\":%" PRIu32 ",",
              (unsigned)HOST_API_ABI_VERSION, (unsigned)MDL_ARCH_RV32,
-             (unsigned)MDL_DICT_BOARD_ESP32S31, sha_hex, now_uptime_ms(),
+             (unsigned)MDL_DICT_BOARD_ESP32S31,
+             MDL_IS_SAFE_BOOT ? "k5-safe-boot" : "k5-microkernel",
+             MDL_IS_SAFE_BOOT ? "true" : "false",
+             MDL_ALLOW_AUTO_RESTORE ? "true" : "false",
+             MDL_ALLOW_PERSIST_WRITE ? "true" : "false",
+             sha_hex, now_uptime_ms(),
              MDL_KERNEL_MAX_SLOTS, mdl_persist_count());
     mdl_kernel_puts(buf);
 

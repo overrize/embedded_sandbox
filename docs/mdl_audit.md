@@ -335,3 +335,36 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   - **实际固件编译（`BUILD_PASS`）**：
     - `esp32s31_kernel.bin` 编译链接通过：`280,304 B (273.73 KiB <= 350 KiB)`。
   - **真机验证（`BLOCKED`）**：硬件 GPIO / GPTimer / RMT `on_trans_done` ISR 实测待 K5.5 完成后申请 `COM7` 刷写授权。
+
+---
+
+## 15. K5.5 首次上板安全模式与待审刷写/备份/恢复包（2026-12-18）
+
+- **独立安全启动配置**：
+  - 新增 [Kconfig.projbuild](../mdl/tests/hil/esp32s31_kernel/main/Kconfig.projbuild) 与安全启动叠加配置 [sdkconfig.safe_boot](../mdl/tests/hil/esp32s31_kernel/sdkconfig.safe_boot)（`CONFIG_MDL_SAFE_BOOT=y`, `CONFIG_MDL_AUTO_RESTORE=n`, `CONFIG_MDL_PERSIST_WRITE=n`）。
+  - **双层只读防护**：
+    1. 应用层（`mdl_kernel_rt.c`）：禁用开机自动执行 `mdl_store` 旧模块（仅只读枚举并打印），拒绝所有 `CMD_LOAD_PERSIST` / `forget` / `unload --forget` 写请求，保留 UART0 最小管理通道与 RAM-only 动态加载，并在 `json` 输出 `safe_boot` / `auto_restore` / `persist_write` 标志；
+    2. 驱动层（`mdl_persist_esp.c`）：`MDL_PERSIST_READ_ONLY=1` 时在编译期剔除全部 `esp_partition_write` / `esp_partition_erase_range` 代码路径（实测 `build_safe_boot/.../mdl_persist_esp.c.obj` **0 处**引用 Flash 写/擦除符号），永不自动擦除 NVS 或 `mdl_store`。
+- **7 项交付物与二进制核查**（完整机读证据：[k5_5_safe_boot_audit.json](evidence/k5_5_safe_boot_audit.json)）：
+  1. **新旧固件完整 SHA256**：
+     - 旧参考固件 `esp32s31_mdl.bin`：`814,848 B (795.75 KiB)`，`8debf0d157749ea41df1b95325cf750e6f00c5d106cdee924c49b97e0b74ad92`
+     - 新极简内核（标准模式 `build/esp32s31_kernel.bin`）：`280,384 B (273.81 KiB)`，`3a19c05b6c7dbd61af5ccd1566480995c355ac15c301b43ee16bc502e129e0eb`
+     - 新极简内核（安全启动模式 `build_safe_boot/esp32s31_kernel.bin`）：`276,736 B (270.25 KiB)`，`1bfcdd02d1382cfcbbbb0577d997ab6466a80ba0e279a8d583f06aa6a98d7692`
+  2. **分区表二进制对比**：`esp32s31_mdl`、`esp32s31_kernel`（标准）、`esp32s31_kernel`（安全启动）三者 `partition-table.bin`（`3,072 B`）**逐字节 100% 相同**，SHA256 均为 `55aa485f09df5a8a2ff26ff318f32246dfd993ae3cd2d7f004344b37d0517d39`。
+  3. **Flash 备份与校验脚本（只读）**：[backup_flash.ps1](safe_boot/backup_flash.ps1)（Dry-Run 验证通过）。
+  4. **限定 `factory` 刷写脚本**：[flash_kernel_factory.ps1](safe_boot/flash_kernel_factory.ps1)（默认 Dry-Run，需显式 `-ConfirmFlash`，硬锁 `0x10000` 并校验擦除终点 `< 0x190000` + `verify-flash`）。
+  5. **原固件恢复脚本**：[restore_reference_factory.ps1](safe_boot/restore_reference_factory.ps1)（默认 Dry-Run，需显式 `-ConfirmRestore`，仅恢复 `0x10000` + `verify-flash`）。
+  6. **实际刷写与 4 KiB 扇区擦除地址范围**：
+     - 刷写安全启动内核：写 `0x00010000..0x00053900`（`276,736 B`），擦 `0x00010000..0x00054000`（`68 × 4 KiB`），距 `mdl_store (0x00190000)` 隔离间隙 **`1,294,336 B (1.23 MiB)`**；
+     - 恢复参考固件：写 `0x00010000..0x000D6F00`（`814,848 B`），擦 `0x00010000..0x000D7000`（`199 × 4 KiB`），距 `mdl_store (0x00190000)` 隔离间隙 **`757,760 B (740 KiB)`**；
+     - 受保护不动区域：`bootloader (0x2000..0x8000)`、`partition-table (0x8000..0x9000)`、`nvs (0x9000..0xF000)`、`phy_init (0xF000..0x10000)`、`mdl_store (0x190000..0x1D0000)`。
+  7. **真机测试风险分级（L0–L3）**：
+     - `L0`（零写入）：`backup_flash.ps1` + 串口 `json/mem/slots/services/irqs/hb` + 确认 `mdl_store` 只读列出；
+     - `L1`（低风险 RAM-only）：`ws2812_drv.mdl` / `ws2812_rgb_order_drv.mdl` 热替换 / `ws2812_fail_v3.mdl` 回滚 / `gt1151_touch.mdl` + `app_touch_led_demo.mdl` / K5.2 RPC 压测；
+     - `L2`（中风险硬件中断与看门狗）：GPTimer/GPIO/RMT `on_trans_done` 真硬件 ISR 实测 + `k1_hang_init/cmd` 看门狗强杀；
+     - `L3`（高风险首次真机异常注入）：`k1_fault_null` / `k1_fault_illegal` 与 4 分类异常升级验证（必须在 L0 备份完成后执行，最坏情况单次复位且 `mdl_store` 编译期只读）。
+- **验证分级（严格区分）**：
+  - **源码检查**：确认安全启动构建在 `mdl_persist_esp.c.obj` 层面完全消除 Flash 写/擦除调用；3 份 PowerShell 脚本 Dry-Run 审查通过，未执行任何 `COM7` 刷写。
+  - **主机模拟（`MOCK_PASS`）**：全量 8 套 C 主机测试（K1/K2/K3/K4/K5.1/K5.2/K5.3/K5.4）+ 38/38 项 Python Harness 单测全部通过。
+  - **实际固件编译（`BUILD_PASS`）**：标准模式（`273.81 KiB`）与安全启动模式（`270.25 KiB`）双配置编译通过，14 项禁止模式 ELF 扫描 0 命中。
+  - **真机验证（`BLOCKED`）**：尚未执行任何 `COM7` 刷写（`com7_flashed=false`），已完备提交授权申请条件，等待用户审批后按 `backup -> flash safe_boot -> L0/L1/L2/L3 -> restore` 执行。

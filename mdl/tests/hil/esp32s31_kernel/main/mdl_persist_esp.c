@@ -6,6 +6,13 @@
 #include "esp_heap_caps.h"
 #include "esp_partition.h"
 #include "mdl_format.h"
+#include "sdkconfig.h"
+
+#if defined(CONFIG_MDL_SAFE_BOOT) || !defined(CONFIG_MDL_PERSIST_WRITE)
+#define MDL_PERSIST_READ_ONLY 1
+#else
+#define MDL_PERSIST_READ_ONLY 0
+#endif
 
 #define BANK_MAGIC 0x3142444Du /* 'MDB1' */
 #define FLASH_SECTOR_SIZE 4096u
@@ -265,6 +272,10 @@ bool mdl_persist_can_fit(const char *name, uint32_t len)
 
 bool mdl_persist_save(const uint8_t *image, uint32_t len)
 {
+#if MDL_PERSIST_READ_ONLY
+    (void)image; (void)len;
+    return false;
+#else
     if (s_part == NULL || s_part->size < MDL_PERSIST_BANK_SIZE * 2u ||
         image == NULL || len < sizeof(mdl_header_t)) {
         return false;
@@ -368,10 +379,15 @@ bool mdl_persist_save(const uint8_t *image, uint32_t len)
     s_active_count = new_count;
     s_active_used = data_pos;
     return true;
+#endif
 }
 
 bool mdl_persist_remove(const char *name)
 {
+#if MDL_PERSIST_READ_ONLY
+    (void)name;
+    return false;
+#else
     if (s_part == NULL || s_part->size < MDL_PERSIST_BANK_SIZE * 2u ||
         name == NULL || name[0] == '\0') {
         return false;
@@ -468,10 +484,14 @@ bool mdl_persist_remove(const char *name)
     s_active_count = new_count;
     s_active_used = (new_count == 0u) ? 0u : data_pos;
     return true;
+#endif
 }
 
 bool mdl_persist_forget(void)
 {
+#if MDL_PERSIST_READ_ONLY
+    return false;
+#else
     if (s_part == NULL) {
         return false;
     }
@@ -486,6 +506,7 @@ bool mdl_persist_forget(void)
     s_active_count = 0;
     s_active_used = 0;
     return ok0 && ok1;
+#endif
 }
 
 void mdl_persist_stats(uint32_t *total_bytes, uint32_t *used_bytes)
@@ -503,6 +524,9 @@ void mdl_persist_bank_info(int *active_bank, uint32_t *active_seq, uint32_t *cou
 
 bool mdl_persist_corrupt_active_bank(void)
 {
+#if MDL_PERSIST_READ_ONLY
+    return false;
+#else
     if (s_part == NULL || s_active_bank < 0) {
         return false;
     }
@@ -511,4 +535,5 @@ bool mdl_persist_corrupt_active_bank(void)
     uint32_t zero = 0u;
     uint32_t off = bank_offset(s_active_bank) + (uint32_t)offsetof(bank_hdr_t, crc32);
     return (esp_partition_write(s_part, off, &zero, sizeof(zero)) == ESP_OK);
+#endif
 }

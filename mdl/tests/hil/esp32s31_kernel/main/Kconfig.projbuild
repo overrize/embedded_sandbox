@@ -1,0 +1,30 @@
+menu "MDL Microkernel Configuration"
+
+    config MDL_SAFE_BOOT
+        bool "Enable First-Bringup Safe Boot Mode (RAM-only, mdl_store read-only)"
+        default n
+        help
+            Enables safe-boot bringup guards:
+              - Disables auto-execution of persisted modules in mdl_store.
+              - Forces mdl_store strictly read-only (compile-time & runtime guards).
+              - Never auto-erases NVS or mdl_store.
+              - Preserves minimal UART0 console and RAM-only MDLC loading.
+
+    config MDL_AUTO_RESTORE
+        bool "Auto-restore and execute persisted modules from mdl_store on boot"
+        default y if !MDL_SAFE_BOOT
+        default n if MDL_SAFE_BOOT
+        help
+            When disabled (or when MDL_SAFE_BOOT is enabled), boot only inspects
+            mdl_store read-only and never executes previously persisted modules.
+
+    config MDL_PERSIST_WRITE
+        bool "Allow Flash writes/erases to mdl_store persistence partition"
+        default y if !MDL_SAFE_BOOT
+        default n if MDL_SAFE_BOOT
+        help
+            When disabled (or when MDL_SAFE_BOOT is enabled), all Flash write and
+            erase paths in mdl_persist_esp.c are compiled out and rejected with an
+            explicit read-only error while RAM-only module loading stays available.
+
+endmenu

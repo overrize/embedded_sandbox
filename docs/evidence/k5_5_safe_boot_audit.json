@@ -1,0 +1,155 @@
+{
+  "firmware_binaries": {
+    "reference_esp32s31_mdl": {
+      "path": "mdl\\tests\\hil\\esp32s31_mdl\\build\\esp32s31_mdl.bin",
+      "size_bytes": 814848,
+      "size_kib": 795.75,
+      "sha256": "8debf0d157749ea41df1b95325cf750e6f00c5d106cdee924c49b97e0b74ad92"
+    },
+    "kernel_normal": {
+      "path": "mdl\\tests\\hil\\esp32s31_kernel\\build\\esp32s31_kernel.bin",
+      "size_bytes": 280384,
+      "size_kib": 273.81,
+      "sha256": "3a19c05b6c7dbd61af5ccd1566480995c355ac15c301b43ee16bc502e129e0eb"
+    },
+    "kernel_safe_boot": {
+      "path": "mdl\\tests\\hil\\esp32s31_kernel\\build_safe_boot\\esp32s31_kernel.bin",
+      "size_bytes": 276736,
+      "size_kib": 270.25,
+      "sha256": "1bfcdd02d1382cfcbbbb0577d997ab6466a80ba0e279a8d583f06aa6a98d7692"
+    }
+  },
+  "partition_table_comparison": {
+    "reference": {
+      "path": "mdl\\tests\\hil\\esp32s31_mdl\\build\\partition_table\\partition-table.bin",
+      "size_bytes": 3072,
+      "size_kib": 3.0,
+      "sha256": "55aa485f09df5a8a2ff26ff318f32246dfd993ae3cd2d7f004344b37d0517d39"
+    },
+    "kernel_normal": {
+      "path": "mdl\\tests\\hil\\esp32s31_kernel\\build\\partition_table\\partition-table.bin",
+      "size_bytes": 3072,
+      "size_kib": 3.0,
+      "sha256": "55aa485f09df5a8a2ff26ff318f32246dfd993ae3cd2d7f004344b37d0517d39"
+    },
+    "kernel_safe_boot": {
+      "path": "mdl\\tests\\hil\\esp32s31_kernel\\build_safe_boot\\partition_table\\partition-table.bin",
+      "size_bytes": 3072,
+      "size_kib": 3.0,
+      "sha256": "55aa485f09df5a8a2ff26ff318f32246dfd993ae3cd2d7f004344b37d0517d39"
+    },
+    "byte_for_byte_identical": true
+  },
+  "safe_boot_verification": {
+    "sdkconfig_flags": {
+      "CONFIG_MDL_SAFE_BOOT=y": true,
+      "CONFIG_MDL_AUTO_RESTORE_disabled": true,
+      "CONFIG_MDL_PERSIST_WRITE_disabled": true
+    },
+    "safe_boot_elf_forbidden_hits": [],
+    "normal_elf_forbidden_hits": [],
+    "safe_boot_persist_obj_has_flash_write_or_erase": false,
+    "normal_persist_obj_has_flash_write_and_erase": true
+  },
+  "flash_and_erase_address_ranges": {
+    "factory_partition": {
+      "start": "0x00010000",
+      "end": "0x00190000",
+      "size_bytes": 1572864
+    },
+    "mdl_store_partition_protected": {
+      "start": "0x00190000",
+      "end": "0x001D0000",
+      "size_bytes": 262144
+    },
+    "nvs_partition_protected": {
+      "start": "0x00009000",
+      "end": "0x0000F000",
+      "size_bytes": 24576
+    },
+    "flash_kernel_safe_boot": {
+      "write_start": "0x00010000",
+      "write_end": "0x00053900",
+      "write_bytes": 276736,
+      "erase_start": "0x00010000",
+      "erase_end": "0x00054000",
+      "erase_bytes": 278528,
+      "erase_sectors_4k": 68,
+      "gap_before_mdl_store_bytes": 1294336,
+      "overlaps_mdl_store": false
+    },
+    "flash_kernel_normal": {
+      "write_start": "0x00010000",
+      "write_end": "0x00054740",
+      "write_bytes": 280384,
+      "erase_start": "0x00010000",
+      "erase_end": "0x00055000",
+      "erase_bytes": 282624,
+      "erase_sectors_4k": 69,
+      "gap_before_mdl_store_bytes": 1290240,
+      "overlaps_mdl_store": false
+    },
+    "restore_reference_mdl": {
+      "write_start": "0x00010000",
+      "write_end": "0x000D6F00",
+      "write_bytes": 814848,
+      "erase_start": "0x00010000",
+      "erase_end": "0x000D7000",
+      "erase_bytes": 815104,
+      "erase_sectors_4k": 199,
+      "gap_before_mdl_store_bytes": 757760,
+      "overlaps_mdl_store": false
+    }
+  },
+  "scripts": {
+    "backup": "docs/safe_boot/backup_flash.ps1",
+    "flash_factory": "docs/safe_boot/flash_kernel_factory.ps1",
+    "restore_reference": "docs/safe_boot/restore_reference_factory.ps1"
+  },
+  "test_risk_classification": [
+    {
+      "level": "L0",
+      "category": "Read-only backup & probe",
+      "tests": [
+        "backup_flash.ps1",
+        "json / mem / slots / services / irqs / hb",
+        "verify mdl_store RO listing"
+      ],
+      "risk": "Zero Flash modification, zero module execution"
+    },
+    {
+      "level": "L1",
+      "category": "RAM-only benign module & dynamic driver bringup",
+      "tests": [
+        "ws2812_drv.mdl (RAM)",
+        "ws2812_rgb_order_drv.mdl hot-swap (RAM)",
+        "ws2812_fail_v3.mdl rollback (RAM)",
+        "gt1151_touch.mdl + app_touch_led_demo.mdl (RAM)",
+        "K5.2 RPC soak (RAM)"
+      ],
+      "risk": "RAM-only; mdl_store compile-time read-only; reboot clears all RAM slots"
+    },
+    {
+      "level": "L2",
+      "category": "Hardware IRQ / RMT TX-done ISR / Watchdog live tests",
+      "tests": [
+        "GPTimer IRQ real fire",
+        "GPIO edge IRQ",
+        "RMT on_trans_done HW ISR (hw_isr_fired > 0)",
+        "k1_hang_init / k1_hang_cmd watchdog kill"
+      ],
+      "risk": "May trigger single watchdog kill or reboot if unexpected IDF ISR edge case occurs; mdl_store untouched & read-only"
+    },
+    {
+      "level": "L3",
+      "category": "Synchronous CPU fault injection (first HIL run of __wrap_xt_unhandled_exception)",
+      "tests": [
+        "k1_fault_null.mdl",
+        "k1_fault_illegal.mdl",
+        "4-way trap escalation verification"
+      ],
+      "risk": "Highest bringup risk: unexpected RV32 frame layout could cause single board panic/reboot; requires L0 backup completed first; mdl_store remains compile-time read-only"
+    }
+  ],
+  "com7_flashed": false
+}
