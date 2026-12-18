@@ -522,6 +522,21 @@ void mdl_persist_bank_info(int *active_bank, uint32_t *active_seq, uint32_t *cou
     if (count) *count = s_active_count;
 }
 
+bool mdl_persist_has_name(const char *name)
+{
+    if (name == NULL || name[0] == '\0') {
+        return false;
+    }
+    uint32_t cnt = mdl_persist_count();
+    for (uint32_t i = 0; i < cnt; i++) {
+        mdl_persist_entry_info_t info;
+        if (mdl_persist_read_info(i, &info) && strncmp(info.name, name, MDL_NAME_MAX) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool mdl_persist_corrupt_active_bank(void)
 {
 #if MDL_PERSIST_READ_ONLY

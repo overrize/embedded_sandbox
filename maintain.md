@@ -642,6 +642,11 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-18 antigravity（K5.9-A 修复 `app_main.c` 卸载失败/延迟退场后意外删除持久化应用）
+
+- **消除 `unload --forget` 误删持久化应用与错误文本匹配**：新增只读查询 `mdl_persist_has_name()`（`mdl_persist_esp.h/.c`）、类型化生产决策函数 `mdl_reclaim_unload_and_forget()` 与 10 态 `mdl_unload_forget_status_t`（`mdl_reclaim_mgr.h/.c`），并由 `mdl_kernel_unload_ex()`（`mdl_kernel_rt.h/.c`）在 `rt_lock()` 内原子执行；`app_main.c` 移除卸载失败后无条件 `mdl_kernel_forget()` 及 `strncmp(err, "no loaded module", 16)`，覆盖具名/全量/仅持久化/纯 RAM/全局不存在/`SAFE_BOOT`/延迟退场/滞留表满/重复延迟/全量未清零/Flash 擦除失败全组合，关闭 `unload ghost --forget` 假成功。
+- **离线验证与预检待刷新声明**：新增 `mdl/tests/hil/esp32s31_kernel/host_tests/test_k5_9a_unload_forget.c`（带写/擦计数器断言禁写路径 0 次写擦，`CAP=32`/`CAP=1` 与 `k5_8a`/`k5_7c` 共 **5/5 C 测试 PASS**）与 `mdl/tools/harness/test_k5_9a_unload_forget_host.py`（**3/3 PASS**，全量 Python 回归 **121/121 PASS**）；4 个改动 C 文件在 `normal`/`safe_boot` 双配置独立 RV32 `.obj` 编译 **8/8 PASS** 且 `safe_boot` `mdl_persist_esp.c.obj` 经 `nm -u` 验证 0 写/擦符号引用；**已明确注明完整 ESP-IDF 双配置预检重编与 `preflight_report.json` 待刷新，不沿用旧 `767688b` 哈希代表新固件，且 `HIL_NOT_RUN`**，详见 `docs/mdl_audit.md` §36。
+
 ### 2026-12-18 antigravity（P4 K01 同负载跨运行时对照样例与离线正确性校验）
 
 - **补齐同负载对照样例与离线校验器（优先复用既有实现）**：直接复用 `mdl/tests/modules/k01_bench/module.c` 与 `mdl/tests/hil/esp32s31_probe/main/workload.c`（零修改固件），在 `mdl/tests/bench/k01_cross_runtime/` 新增静态 C 驱动（`k01_static_c_driver.c`）、LuatOS Lua 5.3+（`luatos/k01_workload.lua` + `k01_bench_luatos.lua`）、MicroPython（`micropython/k01_workload.py` + `k01_bench_mpy.py`）与离线校验器（`verify_k01_cross_runtime.py`）；穷举证明 `4 × 4096` 步全部中间值落在 `[-96743, 2090655]`（零 32 位溢出、非负除模），计时排除日志且导入/加载与稳态单列。

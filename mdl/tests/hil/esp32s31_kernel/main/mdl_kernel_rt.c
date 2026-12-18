@@ -1863,49 +1863,129 @@ bool mdl_kernel_load_image(const uint8_t *image, size_t len, bool persist,
     return true;
 }
 
-bool mdl_kernel_unload(const char *name, char *err_buf, size_t err_cap)
+static bool persist_op_has_named(const char *name, void *ctx)
 {
+    (void)ctx;
+    return mdl_persist_has_name(name);
+}
+
+#if MDL_ALLOW_PERSIST_WRITE
+static bool persist_op_remove_named(const char *name, void *ctx)
+{
+    (void)ctx;
+    return mdl_persist_remove(name);
+}
+
+static bool persist_op_forget_all(void *ctx)
+{
+    (void)ctx;
+    return mdl_persist_forget();
+}
+
+static void persist_op_clear_flags(const char *name, void *ctx)
+{
+    (void)ctx;
+    if (name == NULL || name[0] == '\0') {
+        for (int i = 0; i < MDL_KERNEL_MAX_SLOTS; i++) {
+            if (s_slots[i] != NULL) s_slots[i]->persisted = false;
+        }
+    } else {
+        for (int i = 0; i < MDL_KERNEL_MAX_SLOTS; i++) {
+            if (s_slots[i] != NULL && s_slots[i]->core.state != MDL_SLOT_EMPTY &&
+                strncmp(s_slots[i]->core.name, name, MDL_NAME_MAX) == 0) {
+                s_slots[i]->persisted = false;
+            }
+        }
+    }
+}
+#endif
+
+static const mdl_persist_ops_t s_persist_ops = {
+    .persist_write_allowed = (MDL_ALLOW_PERSIST_WRITE != 0),
+    .has_persisted_named   = persist_op_has_named,
+#if MDL_ALLOW_PERSIST_WRITE
+    .remove_named          = persist_op_remove_named,
+    .forget_all            = persist_op_forget_all,
+    .clear_persisted_flags = persist_op_clear_flags,
+#else
+    .remove_named          = NULL,
+    .forget_all            = NULL,
+    .clear_persisted_flags = NULL,
+#endif
+    .ctx                   = NULL,
+};
+
+bool mdl_kernel_unload_ex(const char *name, bool forget_flag,
+                          mdl_unload_forget_report_t *out_report,
+                          char *err_buf, size_t err_cap)
+{
+    mdl_unload_forget_report_t rep;
     rt_lock();
     uint32_t now = now_uptime_ms();
-    if (name == NULL || name[0] == '\0') {
-        mdl_unload_all_report_t rep;
-        bool all_clear = mdl_reclaim_unload_all(&s_reclaim_mgr, &s_slot_table_ops, now, &rep);
-        rt_unlock();
-        if (!all_clear) {
-            snprintf(err_buf, err_cap,
-                     "unload incomplete: %" PRIu32 " pending in DEFERRED_RECLAIM, %" PRIu32
-                     " retained in slot (table_full)",
-                     rep.total_pending, rep.total_retained);
-            return false;
-        }
-        return true;
+    mdl_unload_forget_status_t st = mdl_reclaim_unload_and_forget(
+        &s_reclaim_mgr, &s_slot_table_ops, &s_persist_ops,
+        name, forget_flag, now, &rep);
+    rt_unlock();
+
+    if (out_report != NULL) {
+        *out_report = rep;
     }
 
-    mdl_unload_result_t res = mdl_reclaim_unload_named(&s_reclaim_mgr, &s_slot_table_ops, name, now);
-    rt_unlock();
-    switch (res) {
-    case MDL_UNLOAD_OK:
+    const char *label = (name != NULL && name[0] != '\0') ? name : "*";
+    switch (st) {
+    case MDL_UF_OK:
+    case MDL_UF_OK_PERSIST_ONLY_FORGOTTEN:
         return true;
-    case MDL_UNLOAD_DEFERRED_PENDING:
+    case MDL_UF_ERR_SAFE_BOOT_READ_ONLY:
         snprintf(err_buf, err_cap,
-                 "unload deferred (DEFERRED_RECLAIM): `%s` worker still active; queued for supervisor",
-                 name);
+                 "persist write disabled (SAFE_BOOT read-only); unload+forget refused");
         return false;
-    case MDL_UNLOAD_RETAINED_TABLE_FULL:
+    case MDL_UF_ERR_RAM_DEFERRED_PENDING:
         snprintf(err_buf, err_cap,
-                 "unload deferred in-slot (DEFERRED_RECLAIM table full): `%s` worker still active; retained in slot for supervisor retry",
-                 name);
+                 "unload deferred (DEFERRED_RECLAIM): `%s` worker still active%s",
+                 label, forget_flag ? "; flash persisted copy preserved" : "; queued for supervisor");
         return false;
-    case MDL_UNLOAD_ALREADY_DEFERRED:
+    case MDL_UF_ERR_RAM_RETAINED_TABLE_FULL:
         snprintf(err_buf, err_cap,
-                 "unload still pending (DEFERRED_RECLAIM): `%s` worker still active",
-                 name);
+                 "unload deferred in-slot (DEFERRED_RECLAIM table full): `%s` worker still active%s",
+                 label, forget_flag ? "; flash persisted copy preserved" : "; retained in slot for supervisor retry");
         return false;
-    case MDL_UNLOAD_NOT_FOUND:
+    case MDL_UF_ERR_RAM_ALREADY_DEFERRED:
+        snprintf(err_buf, err_cap,
+                 "unload still pending (DEFERRED_RECLAIM): `%s` worker still active%s",
+                 label, forget_flag ? "; flash persisted copy preserved" : "");
+        return false;
+    case MDL_UF_ERR_RAM_ALL_INCOMPLETE:
+        snprintf(err_buf, err_cap,
+                 "unload incomplete: %" PRIu32 " pending in DEFERRED_RECLAIM, %" PRIu32
+                 " retained in slot (table_full)%s",
+                 rep.ram_all_report.total_pending, rep.ram_all_report.total_retained,
+                 forget_flag ? "; flash persisted store preserved" : "");
+        return false;
+    case MDL_UF_ERR_NOT_FOUND:
+        snprintf(err_buf, err_cap,
+                 forget_flag ? "no loaded or persisted module named `%s`"
+                             : "no loaded module named `%s`",
+                 label);
+        return false;
+    case MDL_UF_ERR_PERSIST_ERASE_FAILED:
+        snprintf(err_buf, err_cap,
+                 "flash forget failed for `%s` (RAM: %s)",
+                 label,
+                 (rep.ram_named_result == MDL_UNLOAD_NOT_FOUND && name != NULL && name[0] != '\0')
+                     ? "not loaded"
+                     : "unloaded");
+        return false;
+    case MDL_UF_ERR_INVALID_ARG:
     default:
-        snprintf(err_buf, err_cap, "no loaded module named `%s`", name);
+        snprintf(err_buf, err_cap, "unload invalid state");
         return false;
     }
+}
+
+bool mdl_kernel_unload(const char *name, char *err_buf, size_t err_cap)
+{
+    return mdl_kernel_unload_ex(name, false, NULL, err_buf, err_cap);
 }
 
 bool mdl_kernel_forget(const char *name)

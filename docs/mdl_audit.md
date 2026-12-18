@@ -796,3 +796,29 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
 - **验证分级与未验证项**：
   - **离线单元测试（`MOCK_PASS`）**：新增 [test_p4_k01_cross_runtime.py](../mdl/tools/harness/test_p4_k01_cross_runtime.py)（6/6 PASS，含静态 C 与 Python 摘要篡改失败关闭反例、缺失运行时诚实报告与非板端标注校验）；全量 Harness Python 离线回归 **118/118 PASS**。
   - **未验证项**：`HIL_NOT_RUN` / `NOT_MEASURED_ON_BOARD`（未操作设备；本机缺 `lua`/`luatos`/`micropython`/`mpy-cross`，Lua 样例未在 Lua VM 执行，三类运行时板端实机性能均未测）。
+
+---
+
+## 36. K5.9-A 修复 `app_main.c` 卸载失败/延迟退场后意外删除持久化应用（2026-12-18）
+
+- **问题根因（K5.8-A 复核遗留缺陷）**：
+  - [app_main.c](../mdl/tests/hil/esp32s31_kernel/main/app_main.c) 原 `unload <name> --forget` 分支存在两处耦合缺陷：
+    1. 在 `mdl_kernel_unload(target, ...)` 因 `DEFERRED_PENDING` / `RETAINED_TABLE_FULL` / `ALREADY_DEFERRED` / `ALL_INCOMPLETE` 失败后仍无条件调用 `mdl_kernel_forget(target)`，导致口头报卸载失败却把 Flash 中持久化应用删掉；
+    2. 依赖 `strncmp(err, "no loaded module", 16) == 0` 脆弱字符串匹配分支，且在 `target` 于 RAM、延迟退场表和 Flash 均不存在时因 `mdl_persist_remove()` 返回 `true` 而误报 `unload+forget ok`。
+- **生产代码修复（类型化统一策略，消除错误文本匹配）**：
+  - [mdl_persist_esp.h](../mdl/tests/hil/esp32s31_kernel/main/mdl_persist_esp.h) / [mdl_persist_esp.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_persist_esp.c)：新增只读查询 `mdl_persist_has_name(const char *name)`（仅读 `mdl_persist_count()` + `mdl_persist_read_info()`，零 Flash 写/擦调用，`SAFE_BOOT` 安全）。
+  - [mdl_reclaim_mgr.h](../mdl/tests/hil/esp32s31_kernel/main/mdl_reclaim_mgr.h) / [mdl_reclaim_mgr.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_reclaim_mgr.c)：新增 `mdl_persist_ops_t`、10 态类型化状态码 `mdl_unload_forget_status_t`、`mdl_unload_forget_report_t` 及生产决策函数 `mdl_reclaim_unload_and_forget()`：
+    - `SAFE_BOOT`（`!persist_write_allowed`）遇 `forget_flag=true` 立即拒止（`MDL_UF_ERR_SAFE_BOOT_READ_ONLY`），零 Flash 写擦、零 RAM 变更；
+    - 具名卸载若遇 `DEFERRED_PENDING` / `RETAINED_TABLE_FULL` / `ALREADY_DEFERRED`，严格禁止执行持久化删除，保留 Flash 副本并返回对应类型化错误码；
+    - 具名卸载若 RAM 成功：仅在 `forget_flag && has_persisted_named(name)` 时调用 `remove_named` + `clear_persisted_flags`（纯 RAM 模块零写擦；Flash 擦除失败返回 `MDL_UF_ERR_PERSIST_ERASE_FAILED`）；
+    - 具名卸载若 RAM 与延迟表均未找到（`MDL_UNLOAD_NOT_FOUND`）：仅在 `forget_flag && has_persisted_named(name)` 时执行仅持久化删除（`MDL_UF_OK_PERSIST_ONLY_FORGOTTEN`），三处皆无时返回 `MDL_UF_ERR_NOT_FOUND` 且零 Flash 写擦（关闭 `unload ghost --forget` 假成功）；
+    - 全量卸载（`name == NULL || name[0] == '\0'`）：若 `total_pending > 0 || total_retained > 0` 返回 `MDL_UF_ERR_RAM_ALL_INCOMPLETE` 且零 Flash 写擦；仅在全量清理完成时才允许执行 `forget_all` + `clear_persisted_flags`（失败如实返回 `MDL_UF_ERR_PERSIST_ERASE_FAILED`）。
+  - [mdl_kernel_rt.h](../mdl/tests/hil/esp32s31_kernel/main/mdl_kernel_rt.h) / [mdl_kernel_rt.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_kernel_rt.c)：新增 `mdl_kernel_unload_ex(name, forget_flag, out_report, err_buf, err_cap)`，在 `rt_lock()` 内原子执行 `mdl_reclaim_unload_and_forget()`（`SAFE_BOOT` 编译期置 `.persist_write_allowed = false` 且写回调为 `NULL`）；`mdl_kernel_unload()` 统一委托给 `mdl_kernel_unload_ex(..., false, ...)`。
+  - [app_main.c](../mdl/tests/hil/esp32s31_kernel/main/app_main.c)：`unload` 控制台处理移除无条件 `mdl_kernel_forget()` 与 `strncmp(err, "no loaded module", 16)`，统一经 `mdl_kernel_unload_ex()` 决策并输出 `unload+forget ok` / `unload ok` 或 `error: <err>`。
+- **离线验证结果**：
+  - **PC 宿主 C 单元测试（`MOCK_PASS`）**：新增 [test_k5_9a_unload_forget.c](../mdl/tests/hil/esp32s31_kernel/host_tests/test_k5_9a_unload_forget.c) 直接链接生产 `mdl_reclaim_mgr.c` 与带写/擦调用计数器的模拟存储，覆盖具名/全量/仅持久化/纯 RAM/全局不存在/`SAFE_BOOT`/延迟退场/滞留表满/重复延迟/全量未清零/Flash 擦除失败组合，断言所有禁写路径写/擦调用计数恒为 `0`。`-std=c11 -O2 -Wall -Wextra -Werror` 下 `CAP=32` 与 `CAP=1` 均 PASS；联动回归 `test_k5_8a_reclaim_ownership.c`（`CAP=2` 与 `CAP=1`）及 `test_k5_7c_deferred_reclaim.c` 共 **5/5 PASS**。
+  - **上位机响应兼容与全量 Python 回归（`MOCK_PASS`）**：新增 [test_k5_9a_unload_forget_host.py](../mdl/tools/harness/test_k5_9a_unload_forget_host.py) 验证真实 `SerialDeviceTransport.unload()` + `MdlHarness.unload()` 对 K5.9-A 全部控制台/MDLC 响应的兼容处理（**3/3 PASS**）；全量 Harness Python 离线回归 **121/121 PASS**。
+  - **RV32 目标对象独立编译检查（`OBJ_COMPILE_PASS`）**：按 `build/compile_commands.json` 与 `build_safe_boot/compile_commands.json` 的精确 ESP-IDF 编译参数，在临时目录独立编译全部 4 个改动 C 文件（`mdl_persist_esp.c`、`mdl_reclaim_mgr.c`、`mdl_kernel_rt.c`、`app_main.c`），`normal` 与 `safe_boot` 双配置 **8/8 PASS**（未改动工作区既有 `build/`、`build_safe_boot/` 与 `preflight_report.json`），且 `riscv32-esp-elf-nm -u` 确认 `safe_boot/mdl_persist_esp.c.obj` 的 Flash 写/擦符号引用为 **0**。
+- **未验证项与预检固件口径声明**：
+  - **整包预检固件待刷新（`PREFLIGHT_REBUILD_PENDING`）**：本轮修改了 `esp32s31_kernel/main/` 固件源码，**尚未重新执行完整 ESP-IDF 双配置链接构建（`build/`、`build_safe_boot/`）与 `docs/evidence/preflight_report.json` / `k5_6_safe_boot_audit.json` 刷新**；旧 `767688b` 预检固件哈希已过时，**严禁沿用旧哈希代表 K5.9-A 修改后的固件身份**。
+  - **`HIL_NOT_RUN`**：未连接或操作 `COM7` 及任何物理设备，板端实机行为未验证。

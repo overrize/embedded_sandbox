@@ -284,19 +284,8 @@ static void handle_console_line(char *line)
                 target = argv[a];
             }
         }
-        bool ok = mdl_kernel_unload(target, err, sizeof(err));
-        if (forget_flag) {
-            bool fok = mdl_kernel_forget(target);
-            if (!ok && fok && target[0] != '\0' &&
-                strncmp(err, "no loaded module", 16) == 0) {
-                ok = true;
-            } else if (!fok) {
-                char ram_err[64];
-                snprintf(ram_err, sizeof(ram_err), "%.63s", err[0] ? err : "ok");
-                ok = false;
-                snprintf(err, sizeof(err), "flash forget failed (RAM: %.63s)", ram_err);
-            }
-        }
+        mdl_unload_forget_report_t urep;
+        bool ok = mdl_kernel_unload_ex(target, forget_flag, &urep, err, sizeof(err));
         if (ok) {
             mdl_kernel_puts(forget_flag ? "unload+forget ok\r\n" : "unload ok\r\n");
         } else {

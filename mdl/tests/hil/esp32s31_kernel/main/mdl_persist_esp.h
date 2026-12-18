@@ -22,6 +22,8 @@ uint32_t mdl_persist_count(void);
 uint32_t mdl_persist_read(uint32_t idx, uint8_t *dst, size_t dst_cap);
 /* Read metadata (name, stored_bytes, crc32) for entry idx directly from Flash. */
 bool mdl_persist_read_info(uint32_t idx, mdl_persist_entry_info_t *out);
+/* Read-only existence check by module name (never writes/erases Flash). */
+bool mdl_persist_has_name(const char *name);
 /* Pre-flight physical byte-capacity check before committing in RAM (prevents split-brain). */
 bool mdl_persist_can_fit(const char *name, uint32_t len);
 /* Add or replace by image name using dual-bank atomic flip. */

@@ -197,6 +197,61 @@ bool mdl_reclaim_unload_all(mdl_reclaim_mgr_t *mgr,
                             mdl_unload_all_report_t *out_report);
 
 /*
+ * K5.9-A Production Unload + Forget Decision Coordinator.
+ *
+ * Guarantees (using strictly typed status codes, ZERO error-string matching):
+ *   1. If forget_flag && !persist_write_allowed (SAFE_BOOT / RO):
+ *      fails immediately with MDL_UF_ERR_SAFE_BOOT_READ_ONLY and ZERO Flash write calls.
+ *   2. If RAM unload is deferred/retained/incomplete (named or all):
+ *      NEVER invokes remove_named() or forget_all() (ZERO Flash write calls);
+ *      persisted apps remain untouched.
+ *   3. Named persist-only (absent in RAM & deferred table, present in Flash):
+ *      erases Flash only when has_persisted_named() is true; if absent everywhere,
+ *      fails with MDL_UF_ERR_NOT_FOUND and ZERO Flash write calls.
+ *   4. Flash erase failure propagates MDL_UF_ERR_PERSIST_ERASE_FAILED (ok=false).
+ */
+typedef struct {
+    bool  persist_write_allowed;
+    bool (*has_persisted_named)(const char *name, void *ctx);
+    bool (*remove_named)(const char *name, void *ctx);
+    bool (*forget_all)(void *ctx);
+    void (*clear_persisted_flags)(const char *name, void *ctx);
+    void *ctx;
+} mdl_persist_ops_t;
+
+typedef enum {
+    MDL_UF_OK                          = 0,
+    MDL_UF_OK_PERSIST_ONLY_FORGOTTEN   = 1,
+    MDL_UF_ERR_SAFE_BOOT_READ_ONLY     = 2,
+    MDL_UF_ERR_RAM_DEFERRED_PENDING    = 3,
+    MDL_UF_ERR_RAM_RETAINED_TABLE_FULL = 4,
+    MDL_UF_ERR_RAM_ALREADY_DEFERRED    = 5,
+    MDL_UF_ERR_RAM_ALL_INCOMPLETE      = 6,
+    MDL_UF_ERR_NOT_FOUND               = 7,
+    MDL_UF_ERR_PERSIST_ERASE_FAILED    = 8,
+    MDL_UF_ERR_INVALID_ARG             = 9,
+} mdl_unload_forget_status_t;
+
+typedef struct {
+    mdl_unload_forget_status_t status;
+    bool                       ok;
+    bool                       ram_unload_attempted;
+    mdl_unload_result_t        ram_named_result;
+    mdl_unload_all_report_t    ram_all_report;
+    bool                       persist_write_called;
+    bool                       persist_erased;
+} mdl_unload_forget_report_t;
+
+mdl_unload_forget_status_t mdl_reclaim_unload_and_forget(
+    mdl_reclaim_mgr_t *mgr,
+    const mdl_slot_table_ops_t *tbl,
+    const mdl_persist_ops_t *persist,
+    const char *name,
+    bool forget_flag,
+    uint32_t now_ms,
+    mdl_unload_forget_report_t *out_report);
+
+/*
  * Invoked periodically by the Supervisor task. Retries safe stop + full reclaim
  * for every ACTIVE DEFERRED_RECLAIM instance. Returns number completed this tick.
  */

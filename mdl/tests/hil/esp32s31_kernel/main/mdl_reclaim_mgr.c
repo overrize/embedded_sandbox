@@ -323,6 +323,156 @@ bool mdl_reclaim_unload_all(mdl_reclaim_mgr_t *mgr,
     return (rep.total_pending == 0u && rep.total_retained == 0u);
 }
 
+mdl_unload_forget_status_t mdl_reclaim_unload_and_forget(
+    mdl_reclaim_mgr_t *mgr,
+    const mdl_slot_table_ops_t *tbl,
+    const mdl_persist_ops_t *persist,
+    const char *name,
+    bool forget_flag,
+    uint32_t now_ms,
+    mdl_unload_forget_report_t *out_report)
+{
+    mdl_unload_forget_report_t rep;
+    memset(&rep, 0, sizeof(rep));
+    rep.status = MDL_UF_ERR_INVALID_ARG;
+    rep.ram_named_result = MDL_UNLOAD_NOT_FOUND;
+
+    if (mgr == NULL || tbl == NULL) {
+        if (out_report != NULL) *out_report = rep;
+        return rep.status;
+    }
+
+    /* Rule 1: SAFE_BOOT / read-only persistence refuses --forget BEFORE any write or RAM mutation. */
+    if (forget_flag) {
+        if (persist == NULL || !persist->persist_write_allowed) {
+            rep.status = MDL_UF_ERR_SAFE_BOOT_READ_ONLY;
+            rep.ok = false;
+            if (out_report != NULL) *out_report = rep;
+            return rep.status;
+        }
+    }
+
+    bool is_named = (name != NULL && name[0] != '\0');
+    if (is_named) {
+        rep.ram_unload_attempted = true;
+        mdl_unload_result_t r = mdl_reclaim_unload_named(mgr, tbl, name, now_ms);
+        rep.ram_named_result = r;
+
+        switch (r) {
+        case MDL_UNLOAD_OK:
+            if (!forget_flag) {
+                rep.status = MDL_UF_OK;
+                rep.ok = true;
+            } else if (persist->has_persisted_named != NULL &&
+                       !persist->has_persisted_named(name, persist->ctx)) {
+                /* RAM unloaded cleanly and target was not persisted in Flash: zero Flash writes needed. */
+                rep.status = MDL_UF_OK;
+                rep.ok = true;
+            } else if (persist->remove_named == NULL) {
+                rep.status = MDL_UF_ERR_PERSIST_ERASE_FAILED;
+                rep.ok = false;
+            } else {
+                rep.persist_write_called = true;
+                bool fok = persist->remove_named(name, persist->ctx);
+                if (fok) {
+                    if (persist->clear_persisted_flags != NULL) {
+                        persist->clear_persisted_flags(name, persist->ctx);
+                    }
+                    rep.persist_erased = true;
+                    rep.status = MDL_UF_OK;
+                    rep.ok = true;
+                } else {
+                    rep.status = MDL_UF_ERR_PERSIST_ERASE_FAILED;
+                    rep.ok = false;
+                }
+            }
+            break;
+
+        case MDL_UNLOAD_DEFERRED_PENDING:
+            /* Worker still active in DEFERRED_RECLAIM -> FORBIDDEN to erase persisted Flash copy! */
+            rep.status = MDL_UF_ERR_RAM_DEFERRED_PENDING;
+            rep.ok = false;
+            break;
+
+        case MDL_UNLOAD_RETAINED_TABLE_FULL:
+            /* Worker still active & retained in-slot -> FORBIDDEN to erase persisted Flash copy! */
+            rep.status = MDL_UF_ERR_RAM_RETAINED_TABLE_FULL;
+            rep.ok = false;
+            break;
+
+        case MDL_UNLOAD_ALREADY_DEFERRED:
+            /* Previously detached worker still pending reclaim -> FORBIDDEN to erase Flash copy! */
+            rep.status = MDL_UF_ERR_RAM_ALREADY_DEFERRED;
+            rep.ok = false;
+            break;
+
+        case MDL_UNLOAD_NOT_FOUND:
+        default:
+            /* Not loaded and not deferred in RAM. */
+            if (forget_flag &&
+                persist->has_persisted_named != NULL &&
+                persist->has_persisted_named(name, persist->ctx)) {
+                /* Persisted-only module (no running or deferred RAM instance): erase Flash copy. */
+                if (persist->remove_named == NULL) {
+                    rep.status = MDL_UF_ERR_PERSIST_ERASE_FAILED;
+                    rep.ok = false;
+                } else {
+                    rep.persist_write_called = true;
+                    bool fok = persist->remove_named(name, persist->ctx);
+                    if (fok) {
+                        if (persist->clear_persisted_flags != NULL) {
+                            persist->clear_persisted_flags(name, persist->ctx);
+                        }
+                        rep.persist_erased = true;
+                        rep.status = MDL_UF_OK_PERSIST_ONLY_FORGOTTEN;
+                        rep.ok = true;
+                    } else {
+                        rep.status = MDL_UF_ERR_PERSIST_ERASE_FAILED;
+                        rep.ok = false;
+                    }
+                }
+            } else {
+                /* Absent in RAM, absent in deferred reclaim, and absent in Flash -> 0 writes, NOT_FOUND. */
+                rep.status = MDL_UF_ERR_NOT_FOUND;
+                rep.ok = false;
+            }
+            break;
+        }
+    } else {
+        /* Unload ALL (name empty/NULL) */
+        rep.ram_unload_attempted = true;
+        bool all_clear = mdl_reclaim_unload_all(mgr, tbl, now_ms, &rep.ram_all_report);
+        if (!all_clear) {
+            /* Pending or retained RAM instances remain -> FORBIDDEN to wipe persisted store! */
+            rep.status = MDL_UF_ERR_RAM_ALL_INCOMPLETE;
+            rep.ok = false;
+        } else if (!forget_flag) {
+            rep.status = MDL_UF_OK;
+            rep.ok = true;
+        } else if (persist->forget_all == NULL) {
+            rep.status = MDL_UF_ERR_PERSIST_ERASE_FAILED;
+            rep.ok = false;
+        } else {
+            rep.persist_write_called = true;
+            bool fok = persist->forget_all(persist->ctx);
+            if (fok) {
+                if (persist->clear_persisted_flags != NULL) {
+                    persist->clear_persisted_flags(NULL, persist->ctx);
+                }
+                rep.persist_erased = true;
+                rep.status = MDL_UF_OK;
+                rep.ok = true;
+            } else {
+                rep.status = MDL_UF_ERR_PERSIST_ERASE_FAILED;
+                rep.ok = false;
+            }
+        }
+    }
+
+    if (out_report != NULL) *out_report = rep;
+    return rep.status;
+}
+
 uint32_t mdl_reclaim_supervisor_tick(mdl_reclaim_mgr_t *mgr, uint32_t now_ms)
 {
     if (mgr == NULL) return 0u;

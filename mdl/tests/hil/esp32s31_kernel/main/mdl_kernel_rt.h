@@ -7,6 +7,7 @@
 
 #include "mdl_format.h"
 #include "mdl_instance.h"
+#include "mdl_reclaim_mgr.h"
 
 #define MDL_KERNEL_MAX_SLOTS      32
 #define MDL_KERNEL_MAX_DICT_BYTES 256
@@ -74,6 +75,9 @@ bool mdl_kernel_post_event(mdl_inst_id_t inst, const mdl_event_t *evt);
 bool mdl_kernel_load_image(const uint8_t *image, size_t len, bool persist,
                            char *err_buf, size_t err_cap);
 bool mdl_kernel_unload(const char *name, char *err_buf, size_t err_cap);
+bool mdl_kernel_unload_ex(const char *name, bool forget_flag,
+                          mdl_unload_forget_report_t *out_report,
+                          char *err_buf, size_t err_cap);
 bool mdl_kernel_forget(const char *name);
 void mdl_kernel_restore_persisted(void);
 
