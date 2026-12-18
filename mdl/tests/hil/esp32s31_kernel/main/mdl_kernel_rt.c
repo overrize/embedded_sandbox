@@ -26,6 +26,7 @@
 #include "mdl_irq_esp.h"
 #include "mdl_kernel_ext.h"
 #include "mdl_persist_esp.h"
+#include "mdl_rpc_pool.h"
 #include "mdl_service.h"
 #include "registry.h"
 
@@ -56,24 +57,11 @@ typedef enum {
 } work_kind_t;
 
 typedef struct {
-    mdl_svc_handler_t handler;
-    void             *handler_ctx;
-    uint32_t          opcode;
-    const uint8_t    *req;
-    uint16_t          req_len;
-    uint8_t          *resp;
-    uint16_t          resp_cap;
-    uint16_t          resp_len;
-    int               rc;
-    SemaphoreHandle_t reply_sem;
-} svc_call_pkt_t;
-
-typedef struct {
     work_kind_t     kind;
     int             argc;
     char            argv_copy[KERNEL_CMD_ARGC_MAX][KERNEL_CMD_ARG_LEN];
     mdl_event_t     evt;
-    svc_call_pkt_t *svc_pkt;
+    uint32_t        rpc_req_id;
 } work_msg_t;
 
 typedef struct {
@@ -124,6 +112,9 @@ static kernel_slot_t *s_staging_slots[MDL_KERNEL_MAX_SLOTS];
 static uint32_t s_next_inst_gen = 0u;
 static SemaphoreHandle_t s_rt_mtx = NULL;
 static SemaphoreHandle_t s_svc_mtx = NULL;
+static SemaphoreHandle_t s_rpc_mtx = NULL;
+static SemaphoreHandle_t s_rpc_wait_sems[MDL_RPC_POOL_CAP];
+static mdl_rpc_pool_t    s_rpc_pool;
 static void (*s_console_writer)(const char *data, size_t len) = NULL;
 static i2c_master_bus_handle_t s_i2c0_bus = NULL;
 static mdl_mem_snapshot_t s_boot_mem = {0};
@@ -433,6 +424,23 @@ static int k2_release_svc(mdl_svc_handle_t handle)
     return rc;
 }
 
+static void rpc_os_lock(void *ctx)   { (void)ctx; if (s_rpc_mtx) xSemaphoreTake(s_rpc_mtx, portMAX_DELAY); }
+static void rpc_os_unlock(void *ctx) { (void)ctx; if (s_rpc_mtx) xSemaphoreGive(s_rpc_mtx); }
+static void rpc_os_reset_waiter(uint32_t slot_idx, void *ctx)
+{
+    (void)ctx;
+    if (slot_idx < MDL_RPC_POOL_CAP && s_rpc_wait_sems[slot_idx] != NULL) {
+        (void)xSemaphoreTake(s_rpc_wait_sems[slot_idx], 0);
+    }
+}
+static void rpc_os_signal_waiter(uint32_t slot_idx, void *ctx)
+{
+    (void)ctx;
+    if (slot_idx < MDL_RPC_POOL_CAP && s_rpc_wait_sems[slot_idx] != NULL) {
+        xSemaphoreGive(s_rpc_wait_sems[slot_idx]);
+    }
+}
+
 static int k2_dispatch_to_provider(mdl_inst_id_t caller_inst,
                                    mdl_inst_id_t provider_inst,
                                    mdl_svc_handler_t handler, void *handler_ctx,
@@ -455,42 +463,39 @@ static int k2_dispatch_to_provider(mdl_inst_id_t caller_inst,
         return MDL_SVC_ERR_PROVIDER_GONE;
     }
 
-    SemaphoreHandle_t rsem = xSemaphoreCreateBinary();
-    if (rsem == NULL) return MDL_SVC_ERR_BUSY;
+    uint32_t req_id = 0u;
+    uint32_t pool_idx = 0u;
+    int alloc_rc = mdl_rpc_pool_alloc(&s_rpc_pool, caller_inst, provider_inst,
+                                      handler, handler_ctx, opcode,
+                                      req, req_len, resp_cap,
+                                      &req_id, &pool_idx);
+    if (alloc_rc != MDL_SVC_OK) {
+        return alloc_rc;
+    }
 
-    svc_call_pkt_t pkt = {
-        .handler     = handler,
-        .handler_ctx = handler_ctx,
-        .opcode      = opcode,
-        .req         = req,
-        .req_len     = req_len,
-        .resp        = resp,
-        .resp_cap    = resp_cap,
-        .resp_len    = 0u,
-        .rc          = MDL_SVC_ERR_TIMEOUT,
-        .reply_sem   = rsem,
-    };
-    work_msg_t wmsg = {.kind = WORK_SVC_CALL, .svc_pkt = &pkt};
+    work_msg_t wmsg;
+    memset(&wmsg, 0, sizeof(wmsg));
+    wmsg.kind = WORK_SVC_CALL;
+    wmsg.rpc_req_id = req_id;
     uint32_t wait_ms = (timeout_ms > 0u) ? timeout_ms : 1000u;
 
+    /* Snapshot work_q handle before releasing svc_lock. */
+    QueueHandle_t prov_q = prov->work_q;
     svc_unlock();
+
     kernel_slot_t *caller = current_slot_obj();
     if (caller != NULL) mdl_k1_guard_park(&caller->guard, now_uptime_ms(), wait_ms);
 
     int rc = MDL_SVC_ERR_TIMEOUT;
-    if (xQueueSend(prov->work_q, &wmsg, pdMS_TO_TICKS(wait_ms)) == pdTRUE) {
-        if (xSemaphoreTake(rsem, pdMS_TO_TICKS(wait_ms)) == pdTRUE) {
-            rc = pkt.rc;
-            if (out_resp_len != NULL) *out_resp_len = pkt.resp_len;
-        } else {
-            rc = prov->guard.faulted ? MDL_SVC_ERR_PROVIDER_CRASHED : MDL_SVC_ERR_TIMEOUT;
-        }
+    if (xQueueSend(prov_q, &wmsg, pdMS_TO_TICKS(wait_ms)) == pdTRUE) {
+        (void)xSemaphoreTake(s_rpc_wait_sems[pool_idx], pdMS_TO_TICKS(wait_ms));
+        rc = mdl_rpc_pool_caller_finish(&s_rpc_pool, req_id, resp, resp_cap, out_resp_len);
     } else {
+        mdl_rpc_pool_abort_enqueue(&s_rpc_pool, req_id, true);
         rc = MDL_SVC_ERR_BUSY;
     }
 
     if (caller != NULL) mdl_k1_guard_unpark(&caller->guard, now_uptime_ms());
-    vSemaphoreDelete(rsem);
     svc_lock();
     return rc;
 }
@@ -639,6 +644,8 @@ static void stop_worker_task(kernel_slot_t *s, bool force_kill)
 {
     if (s == NULL) return;
     mdl_k1_trap_unbind_inst(s->inst);
+    /* Wake queued RPC callers immediately while worker drains or stops. */
+    (void)mdl_rpc_pool_cancel_provider(&s_rpc_pool, s->inst, s->guard.faulted, false);
     if (s->worker_task != NULL) {
         if (!force_kill && s->work_q != NULL) {
             work_msg_t stop_msg = {.kind = WORK_STOP};
@@ -669,6 +676,13 @@ static void reclaim_slot_resources(kernel_slot_t *s, bool keep_fault_state)
 {
     if (s == NULL) return;
     mdl_inst_id_t inst = s->inst;
+
+    /* K5.2: Cancel all in-flight RPCs involving this retired/faulted instance.
+     * Note: stop_worker_task() has already completed before reclaim_slot_resources(),
+     * so worker_stopped=true is guaranteed safe here. */
+    (void)mdl_rpc_pool_cancel_caller(&s_rpc_pool, inst);
+    (void)mdl_rpc_pool_cancel_provider(&s_rpc_pool, inst,
+                                       keep_fault_state || s->guard.faulted, true);
 
     for (int i = 0; i < s_reclaim_hook_count; i++) {
         if (s_reclaim_hooks[i] != NULL) {
@@ -756,6 +770,9 @@ static void k1_fault_trampoline(int slot, uint32_t generation,
         if (s->done_sem != NULL) {
             xSemaphoreGive(s->done_sem);
         }
+        /* K5.2: Worker is immediately suspending in trampoline (will never touch RPC buffers again). */
+        (void)mdl_rpc_pool_cancel_provider(&s_rpc_pool, inst, true, true);
+        (void)mdl_rpc_pool_cancel_caller(&s_rpc_pool, inst);
     }
     for (;;) {
         vTaskSuspend(NULL);
@@ -798,12 +815,17 @@ static void module_worker_task(void *arg)
                 s->events_delivered++;
             }
             mdl_k1_guard_work_end(&s->guard, now_uptime_ms());
-        } else if (msg.kind == WORK_SVC_CALL && msg.svc_pkt != NULL) {
-            svc_call_pkt_t *p = msg.svc_pkt;
-            p->rc = p->handler(p->opcode, p->req, p->req_len,
-                               p->resp, p->resp_cap, &p->resp_len, p->handler_ctx);
-            mdl_k1_guard_work_end(&s->guard, now_uptime_ms());
-            if (p->reply_sem != NULL) xSemaphoreGive(p->reply_sem);
+        } else if (msg.kind == WORK_SVC_CALL && msg.rpc_req_id != 0u) {
+            mdl_rpc_exec_view_t view;
+            if (mdl_rpc_pool_provider_begin(&s_rpc_pool, msg.rpc_req_id, s->inst, &view)) {
+                uint16_t out_len = 0u;
+                int hrc = view.handler(view.opcode, view.req, view.req_len,
+                                       view.resp, view.resp_cap, &out_len, view.handler_ctx);
+                mdl_k1_guard_work_end(&s->guard, now_uptime_ms());
+                mdl_rpc_pool_provider_finish(&s_rpc_pool, view.req_id, hrc, out_len);
+            } else {
+                mdl_k1_guard_work_end(&s->guard, now_uptime_ms());
+            }
         }
     }
 
@@ -1010,6 +1032,22 @@ void mdl_kernel_init(void)
     if (s_svc_mtx == NULL) {
         s_svc_mtx = xSemaphoreCreateMutex();
     }
+    if (s_rpc_mtx == NULL) {
+        s_rpc_mtx = xSemaphoreCreateMutex();
+    }
+    for (uint32_t i = 0; i < MDL_RPC_POOL_CAP; i++) {
+        if (s_rpc_wait_sems[i] == NULL) {
+            s_rpc_wait_sems[i] = xSemaphoreCreateBinary();
+        }
+    }
+    mdl_rpc_os_ops_t rpc_ops = {
+        .lock          = rpc_os_lock,
+        .unlock        = rpc_os_unlock,
+        .reset_waiter  = rpc_os_reset_waiter,
+        .signal_waiter = rpc_os_signal_waiter,
+        .os_ctx        = NULL,
+    };
+    mdl_rpc_pool_init(&s_rpc_pool, &rpc_ops);
     memset(s_slots, 0, sizeof(s_slots));
     memset(s_staging_slots, 0, sizeof(s_staging_slots));
     s_next_inst_gen = 0u;
@@ -1672,6 +1710,16 @@ void mdl_kernel_print_json(const mdl_hb_snapshot_t *hb)
         mdl_kernel_puts(buf);
     }
     mdl_kernel_puts("]");
+
+    mdl_rpc_pool_stats_t rstats;
+    mdl_rpc_pool_get_stats(&s_rpc_pool, &rstats);
+    snprintf(buf, sizeof(buf),
+             ",\"rpc_pool\":{\"cap\":%" PRIu32 ",\"in_use\":%" PRIu32
+             ",\"hwm\":%" PRIu32 ",\"total\":%" PRIu32 ",\"late\":%" PRIu32
+             ",\"exhausted\":%" PRIu32 "}",
+             rstats.capacity, rstats.in_use, rstats.high_watermark,
+             rstats.total_alloc, rstats.late_responses, rstats.pool_exhausted);
+    mdl_kernel_puts(buf);
 
     if (s_last_fault.valid) {
         snprintf(buf, sizeof(buf),

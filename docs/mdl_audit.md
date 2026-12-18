@@ -269,3 +269,22 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
     - `esp32s31_kernel.bin` 编译通过：`275,936 B (269.47 KiB <= 350 KiB)`。
     - `ws2812_fail_v3.mdl` RV32 交叉编译与打包通过：`456 B`, `CRC32=0x61D35E81`。
   - **真机验证（`BLOCKED`）**：尚未授权刷写 `COM7`，将在 K5.5 完成后统一申请授权上板实测。
+
+---
+
+## 12. K5.2 跨任务 RPC 超时与宿主托管有界请求池（2026-12-18）
+
+- **源码审查发现的缺陷**：
+  - 原 `mdl_kernel_rt.c:k2_dispatch_to_provider()` 将 `svc_call_pkt_t pkt` 分配在调用方任务栈上、每次 RPC 动态创建 `SemaphoreHandle_t rsem`，并在 `xSemaphoreTake()` 超时返回后直接调用 `vSemaphoreDelete(rsem)` 并退出栈帧。若服务提供者此时仍在队列中或正在执行 `handler()`，将发生**跨任务栈 UAF（Use-After-Free）与已删除信号量 `xSemaphoreGive` 踩踏**。
+- **修复实现**：
+  - 新增宿主托管有界请求池 [mdl_rpc_pool.h](../mdl/tests/hil/esp32s31_kernel/main/mdl_rpc_pool.h) / [mdl_rpc_pool.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_rpc_pool.c)（固定容量 `MDL_RPC_POOL_CAP = 16`，静态驻留宿主 `.bss`，零 per-RPC 动态堆分配）。
+  - 彻底删除 `svc_call_pkt_t` 与跨任务栈指针；`work_msg_t` 仅携带单调唯一 `uint32_t rpc_req_id`；`s_rpc_wait_sems[16]` 在 `mdl_kernel_init()` 一次性预分配并复用，永不 per-RPC 删除。
+  - 严格执行双端所有权回收不变量（`caller_done && provider_done` 同时为真时才回收槽位）：调用方超时或被卸载后，槽位保持锁定，保护宿主缓冲直到提供者执行完毕（丢弃迟到响应并计入 `late_responses`）或提供者被停止/回收。
+  - 在 `stop_worker_task()`、`reclaim_slot_resources()` 与 `k1_fault_trampoline()` 中接入 `mdl_rpc_pool_cancel_caller()` / `mdl_rpc_pool_cancel_provider()`，并向 `json` 输出 `rpc_pool` 实时诊断计数器。
+- **验证分级（严格区分）**：
+  - **源码检查**：确认 `mdl_kernel_rt.c` 中已完全消除栈上 RPC packet 指针与 per-RPC `vSemaphoreDelete` 路径。
+  - **主机模拟（`MOCK_PASS`）**：
+    - [test_k5_2_rpc_pool.c](../mdl/tests/hil/esp32s31_kernel/host_tests/test_k5_2_rpc_pool.c) **10/10 场景 ALL PASS**：(1) 正常 RPC、(2) 请求排队超时（入队失败 + 排队期超时跳过 handler）、(3) 服务执行超时、(4) 超时后迟到响应（验证已污染的调用方旧栈毫发无损、绝不复用未排空槽位）、(5) 调用方卸载、(6) 提供者卸载、(7) 提供者热替换（与 `mdl_service.c` 联合集成，退役 V1 不影响 V2 并发 RPC）、(8) 提供者异常唤醒 `PROVIDER_CRASHED`、(9) 请求池耗尽返回 `BUSY` 与排空恢复、(10) 连续 10,000 次混合 RPC 零泄漏（`in_use == 0`, `awaiting_provider_drain == 0`）。
+  - **实际固件编译（`BUILD_PASS`）**：
+    - `esp32s31_kernel.bin` 编译链接通过：`278,208 B (271.69 KiB <= 350 KiB)`。
+  - **真机验证（`BLOCKED`）**：等待 K5.5 完成后申请 `COM7` 刷写授权。
