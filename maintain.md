@@ -642,6 +642,11 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-19 antigravity（K5.9-J 独立可逆 L2 IRQ/RPC 验收入口与 Codex 真机千轮复核补录）
+
+- **补录 Codex K5.9-I 实板 RAM 1000 轮复核结果与局限（`docs/mdl_audit.md` §47）**：记录 `60b2965` 在 `COM7 SAFE_BOOT de28a8063aaf766a`（沿用 L1 `hil-20261218T172122Z-8c5c0f5f`）1000 轮 RAM `k01_bench`（100 trials/轮）1000/1000 PASS、0 失败、12/12 检查通过、加载 `p50/p95=232.986/278.851 ms`、整轮 `653.214/698.525 ms`（最大 `716.679 ms`）、41 检查点 7 项堆指标零漂移（`--max-heap-drift-bytes 0`）、三原应用 CRC 不变及本机 JSONL SHA256，并明确其仅代表该工作负载、不代表 L2/物理外设/跨运行时基准。
+- **新增独立可逆 L2 IRQ/RPC 验收入口（保留原 `run_hil_l2.py`、零固件改动）**：新增 `mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_l2_irq_rpc.py`，强制同设备/固件/run HIL L1、只读 `SAFE_BOOT`、空槽/零 IRQ/存储一致与 K5.9-H RV32 头校验；仅 RAM-only 加载 `ws2812_drv`、`gt1151_touch`、`app_touch_led_demo` 三模块（绝不加载 hang、故障或持久化模块），执行有界 `touch_led` 严格校验，实证 50 Hz `TIMER` 硬件中断顶半部+`module_event()` 下半部与 `rpc_pool` 增量（`>= 2 * rpc_rounds`），对未挂载 `attach_rmt_tx` 的 `RMT_TX` 路由及非 DMA `GDMA` 诚实标 `UNVERIFIED` 且核查 `GDMA` 未误增，首错即停并逆序按名清理复核资源与存储；列明 GPIO37/I2C0(GPIO0/1)/GPTimer 引脚风险与复现命令；新增 `mdl/tools/harness/test_k5_9j_l2_irq_rpc.py`（**7/7 PASS**），全量 Python 回归 **147/147 PASS**；严格离线未碰设备（`HIL_L2_IRQ_RPC_NOT_RUN_ON_BOARD`），详见 `docs/mdl_audit.md` §48。
+
 ### 2026-12-19 antigravity（K5.9-I 独立非破坏性 RAM 1000 轮验收入口与 Codex L0/L1 复核补录）
 
 - **补录 Codex K5.9-H 实板 L0/L1 复核结果与限制（`docs/mdl_audit.md` §45）**：记录 `dc16bdb` 在 `COM7 SAFE_BOOT de28a8063aaf766a`（`hil-20261218T172122Z-8c5c0f5f`）L0 17/17、L1 25/25 实测通过及未验证项（物理灯色、触摸精度、长稳与隔离）。

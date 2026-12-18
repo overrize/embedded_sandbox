@@ -979,3 +979,51 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   - 全量 Harness Python 离线回归：**140/140 PASS**（19 套件）。
 - **未验证项**：
   - **`HIL_RAM1000_NOT_RUN_ON_BOARD`**：本轮严格离线，未连接或操作 `COM7`、未执行真机 RAM 1000 轮长稳、未触碰固件、旧应用、L2 或 `.agents/`。
+
+---
+
+## 47. K5.9-I 实板 RAM 1000 轮独立复核结果与局限补录（2026-12-19，据 Codex 复核记录）
+
+- **实板验收记录（`60b2965`、`COM7`、`SAFE_BOOT` `de28a8063aaf766a`，沿用 L1 `hil-20261218T172122Z-8c5c0f5f`）**：
+  - 独立复核 `60b2965` 离线单测 **6/6 PASS** 后，Codex 于 `2026-12-18 17:33:57–17:45:01 UTC` 在实板 `COM7`（`921600 baud`）完成 1000 轮 RAM `k01_bench`（每轮 `100 trials`）热加载/计算/卸载：**1000/1000 PASS、失败 0、12/12 检查通过**。
+  - **独立重算 JSONL 延迟分位**：上位机加载 `p50/p95 = 232.986 / 278.851 ms`，整轮 `p50/p95 = 653.214 / 698.525 ms`，最大 `716.679 ms`。
+  - **资源与持久化一致性**：首轮及每 25 轮共 41 个检查点 `uptime_ms` 与心跳单调递增；7 项堆指标与首尾完全一致（显式 `--max-heap-drift-bytes 0`）；资源全部回归基线；三个既有持久化用户应用 CRC 不变。
+  - **本机原始证据**：`.agents/hil/k59h_01/ram1000_rounds.jsonl`（SHA256 `16831c634b9ecb241b3be42468291487dcbec97a3d91e617bf40d9797858a445`，不入 Git，本轮未读取）。
+- **明确局限**：
+  - 本次实板千轮结果**仅代表 RAM `k01_bench` 单工作负载**，**不代表 L2（IRQ/RPC/看门狗）、物理外设驱动精度或跨运行时（LuaTOS/MicroPython）基准**。
+
+---
+
+## 48. K5.9-J 独立可逆 L2 IRQ/RPC 验收入口与离线正反回归（2026-12-19）
+
+- **架构边界与原 L2 隔离**：
+  - 现有 [run_hil_l2.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_l2.py) 混合了 `k1_hang_init`/`k1_hang_cmd` 看门狗注入且原判据仅做 `TIMER > 0` 与 `cmd_ret` 子串匹配；本轮**原样保留 `run_hil_l2.py` 及其门槛不做修改**。
+  - 新增独立可逆 L2 IRQ/RPC 验收入口 [run_hil_l2_irq_rpc.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_l2_irq_rpc.py)，复用 [hil_common.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/hil_common.py) 证据链门控与严格 `validate_touch_led_command_output()`，以及 [build_l1_rv32_modules.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/build_l1_rv32_modules.py) RV32 头与载荷 CRC32 校验。
+- **门控、诚实证据口径与防伪判设计**：
+  - **串口前失败关闭门控**：强制校验同设备 MAC、同固件 `app_elf_sha256`、同 `run_id` 且 `mode="HIL"` 的 L1 报告（拒收 `MOCK` 证据）、L1 持久化快照、3 个 RV32 `.mdl` 二进制头，以及有界参数（`--rpc-rounds` `1..200`、`--irq-wait-s` `0.05..10.0`）。
+  - **加载前实机门控**：要求只读 `SAFE_BOOT`（`safe_boot=true`、`auto_restore=false`、`persist_write=false`）、空槽/零服务/零 `rpc_pool.in_use`/零 `deferred_reclaim`/零活跃 IRQ 路由（`0 active IRQ routes`），且 `mdl_store` 与 L1 逐项一致。
+  - **严格白名单与非破坏性执行**：仅允许以 RAM-only（`persist=False`）加载 `ws2812_drv`、`gt1151_touch`、`app_touch_led_demo` 三模块（**绝不加载 `k1_hang_*`、`k1_fault_*` 或任何持久化模块**），执行有限次 `touch_led` 并逐次严格解析输出。
+  - **真实 IRQ / 下半部 / RPC / GDMA 证据（缺失标 `UNVERIFIED`、不伪判）**：
+    - `irqs` 严格按固件 `mdl_irq_esp_print()` 实机格式解析（含 `deliv=`/`merged=`/`drop=` 及 `hw_isr`/`task`/`sim` 来源拆分），截断或缺字段一律标 `UNVERIFIED` 并失败。
+    - **`TIMER` IRQ（必须实证）**：要求 `gt1151_touch` 50 Hz GPTimer 路由（`param=20000`）`hw_isr` 增量 `> 0`、`task == 0`、`sim == 0`，路由 `deliv` 增量 `> 0` 且 `slots[gt1151_touch].events.delivered` 增量 `> 0`（同时证实顶半部与 `module_event()` 下半部）。
+    - **`RMT_TX` IRQ（按实记录、绝不伪判）**：若挂载 `RMT_TX` 路由则严格核查 `hw_isr` 增量、来源及下半部；对未改动的 `ws2812_drv.mdl`（调用同步 `pulse_tx(..., rmt_irq_ch=-1)`、未调 `attach_rmt_tx`，实机无 `RMT_TX` 路由），显式标 `UNVERIFIED_NO_RMT_TX_ROUTE_ATTACHED` 并记入 `unverified_items`。
+    - **`GDMA` IRQ（防误增 + 显式未验证）**：核查非 DMA RMT 路径（`flags.with_dma=0`）下 `GDMA` 计数为 0（`not_falsely_incremented=true`），并显式标 `UNVERIFIED_NON_DMA_PATH`。
+    - **`RPC`（必须实证）**：核查 `rpc_pool.total` 增量 `>= 2 * rpc_rounds`（每次 `touch_led` 调 `input.touch` + `led.rgb`）、`in_use == 0`、`late`/`exhausted` 增量为 0。
+  - **首错即停与逆序按名清理**：任意步出错立即终止，仅按逆依赖序 `app_touch_led -> gt1151_touch -> ws2812_drv` 具名卸载本次已加载模块（严禁空名全卸与 `--forget`），复核 `0 active IRQ routes`、空槽/零服务/零延迟回收、`uptime_ms` 单调、堆水位与 `mdl_store` CRC 不变；`MOCK` 产出 `MOCK_L2_IRQ_RPC_NOT_HIL` 绝不冒充 HIL。
+- **实板引脚与外设风险说明（ESP32-S31-Korvo-1_V1.0）**：
+  - `ws2812_drv`：申请 `MDL_RES_GPIO(0)` = **GPIO37**（RMT TX 10 MHz 非 DMA 发出 24-bit WS2812B GRB 脉冲，初始化及每次 `touch_led` 均翻转 GPIO37 / 驱动板载 RGB LED，卸载调用 `gpio_reset_pin` 复位）。
+  - `gt1151_touch`：申请 `MDL_RES_I2C(0)` = **I2C0（SDA=GPIO0, SCL=GPIO1）** 探测/轮询地址 `0x14`，并注册 50 Hz GPTimer 硬件中断（20 ms 周期，下半部触发 I2C0 事务；未接触摸屏时 NACK 非致命，但加载期间 I2C0 存在周期总线活动，卸载后停表并释放）。
+  - `app_touch_led_demo`：无硬件引脚声明（纯 K2 RPC 消费者）。UART0（GPIO58/59 硬占用）、Flash/PSRAM 与只读 `mdl_store` 不受修改。
+- **获授权后可复现真机命令（本轮严禁执行）**：
+  ```powershell
+  python mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_l2_irq_rpc.py `
+    --port COM7 --baud 921600 --rpc-rounds 20 --irq-wait-s 0.35 `
+    --run-id <L1_RUN_ID> --device-mac <DEVICE_MAC> --expected-elf-sha256 de28a8063aaf766a `
+    --modules-dir <BUILT_L1_RV32_DIR> --evidence-dir <L1_EVIDENCE_DIR>
+  ```
+- **离线验证结果（`MOCK_PASS`）**：
+  - 新增 [test_k5_9j_l2_irq_rpc.py](../mdl/tools/harness/test_k5_9j_l2_irq_rpc.py) **7/7 PASS**：覆盖串口前门控（越界参数、缺/MOCK/身份失配 L1、坏头 `.mdl` 零串口打开）、加载前实机门控（非 `SAFE_BOOT`/残留槽或 IRQ/存储漂移）、贴合实机 L1 三模块的离线正例（`TIMER` 顶+下半部与 RPC 通过、`RMT_TX`/`GDMA` 诚实标未验证、`MOCK_L2_IRQ_RPC_NOT_HIL`）、带 `RMT_TX` 路由正反例、11 类防伪判反例（停滞 `hw_isr`、`task`/`sim` 假中断、零下半部、缺 `events` 标 `UNVERIFIED`、截断 `irqs`、误增 `GDMA`、RPC 增量不足/耗尽、卸载后 IRQ 泄漏）、第 3 次 `touch_led` 与第 2 个模块加载失败的首错即停与逆序按名清理，以及 AST 静态安全边界与原 `run_hil_l2.py` 完好性检查。
+  - 全量 Harness Python 离线回归：**147/147 PASS**（20 套件）。
+- **未验证项**：
+  - **`HIL_L2_IRQ_RPC_NOT_RUN_ON_BOARD`**：本轮严格离线，未连接或操作 `COM7`、未在实板执行可逆 L2 IRQ/RPC，亦未触碰固件、旧应用、原 `run_hil_l2.py` 或 `.agents/`。
+  - **结构性未验证边界**：`rmt_tx_hw_irq_route`（当前未改动的 `ws2812_drv.mdl` 走同步 `rmt_irq_ch=-1` 未挂 `attach_rmt_tx`）、`gdma_hw_irq_completion`（RMT 非 DMA 模式）、`gpio_hw_irq_route`、物理 RGB 色彩与触摸精度、L2 看门狗 hang 注入恢复及 L3 故障隔离恢复。
