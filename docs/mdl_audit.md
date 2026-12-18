@@ -717,3 +717,36 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   - **离线回归（`MOCK_PASS`）**：新增 [test_p2_mock_hotpath.py](../mdl/tools/harness/test_p2_mock_hotpath.py)（6 组测试覆盖模块变更真实重编执行、缺文件/语法错/运行时 `abort`/常驻超时/`Harness.check` 失败传播、传递头文件/宿主源码/编译参数/环境变量/编译器 stat/损坏 `.o`/`--no-cache` 缓存失效、6 线程并发无污染与原 CLI 兼容）；全量 Harness Python 回归 **102/102 PASS**。
   - **真实 PC 对比（`PC_BENCH_PASS`）**：上述 55/55 样本全过，5/5 `.mdl` SHA256 与 P1 完全一致。
   - **未验证项**：`HIL_NOT_RUN`（端到端 `< 2s` 仍缺 USB/串口与设备确认实机耗时）；Linux/Clang 支持 ASan 的工具链路径仅走通用探针逻辑、未在非 Windows 宿主机实测。
+
+---
+
+## 33. P3 ESP32-S31 “存盘到生效 `< 2 秒`”端到端测量路径与模拟回归（2026-12-18）
+
+- **既有入口核查与补缺策略（零平行实现、不改既有默认策略）**：
+  - [mdl/tools/watch.py](../mdl/tools/watch.py) 仍保留原有 AT32 ARMv7-M 监听默认行为不动；
+  - 复用既有 [MdlHarness.push()](../mdl/tools/harness/core.py)（含 P2 进程内 `mock_host`、`riscv32-esp-elf-gcc` 编译链接、`packer.py` 打包、MDLC `CMD_LOAD` 下发与 `inspect()` 回读校验）与 [transport.py](../mdl/tools/harness/transport.py)，仅补齐 4 处缺口：
+    1. [transport.py](../mdl/tools/harness/transport.py)：在 `SerialDeviceTransport.request_frame()`/`push()` 与 `MockDeviceTransport.push()` 中分离记录 `send_ms`（MDLC 帧写出+flush）与 `device_ack_ms`（等待 `RESP_OK 0x81`），并显式标注 `ack_code`、`ack_received` 与 `simulated`（含 `serial_factory` 内存桩同样标 `simulated=True`）；
+    2. [core.py](../mdl/tools/harness/core.py)：在 `MdlHarness.push()` 显式指定 `target` 时先执行本地 `check()`（`mock_host` 失败立即返回 `mock_host_failed` 且 **0 字节发往设备**），并在成功/失败路径完整保留 `pre_inspect`/`mock_host`/`compile`/`link`/`pack`/`compile_pack`/`send`/`device_ack`/`verify` 耗时及 `readback_verified`（`name` + `crc32` + `state=running`）；默认 `persist=False`（仅 RAM 热加载，不刷写 Flash）策略保持不变；
+    3. 新增 [save_to_effective.py](../mdl/tools/harness/save_to_effective.py) 并在 [cli.py](../mdl/tools/harness/cli.py) 接入统一子命令 `watch-e2e`（支持 `--mock` 或 `--port` 二选一强校验），串联 7 个可区分节点：`save` → `detect` → `mock` → `compile_pack` → `send` → `device_ack` → `readback_verify`（`name` + 新 `CRC32` + `RUNNING`）；
+    4. 严格门控：缺任一节点（如 `--no-mock`、缺保存/检测、缺 ACK 或读回）即判 `incomplete_nodes` 不得报端到端通过；明确区分 `mock_failed`、`compile_pack_failed`、`timeout`、`stale_crc`、`outcome_unknown`、`readback_failed`、`device_rejected` 与 `simulated_all_nodes_ok`（`hardware_e2e_verified=false`、`real_2s_claim_allowed=false`）。
+- **最小复现命令**：
+  - **离线模拟回归（P3 实测，不开串口）**：
+    ```powershell
+    python -m mdl.tools.harness watch-e2e mdl/tests/modules/k01_bench/module.c --target esp32s31 --mock --mock-run --simulate-saves --cycles 5 --poll-ms 20 --out docs/evidence/p3_esp32s31_e2e_mock.json
+    ```
+  - **真机实测命令（待授权后执行）**：
+    ```powershell
+    python -m mdl.tools.harness watch-e2e mdl/tests/modules/k01_bench/module.c --target esp32s31 --port COM7 --baud 921600 --mock-run --cycles 5 --poll-ms 20 --out docs/evidence/esp32s31_e2e_hil.json
+    ```
+- **真机实测前提**：
+  1. 获得用户对 `COM7` 的明确连板授权（严禁未经授权擦除 Flash/重刷/复位）；
+  2. ESP32-S31-Korvo-1 V1.0 经 CP210x UART0（921600 bps）或 USB HS OTG 连接，固件 `json` 命令可回读每槽位 `name`、`crc32`、`state=RUNNING`；
+  3. 保持默认 `--persist` 关闭（RAM 热加载），在空闲 RAM 槽位验证以保护既有持久化用户应用；
+  4. 本机 `riscv32-esp-elf-gcc` 与宿主 `gcc`（含 P2 热缓存）就绪，且不传 `--mock` / `--synthetic` 并开启 `--mock-run`，确保全部 7 个节点在真实串口线上完成测量。
+- **离线模拟端到端实测结果（`SIMULATED_E2E_ALL_NODES_OK_NOT_HIL`，5/5 轮，不开串口）**：
+  - 证据文件：[docs/evidence/p3_esp32s31_e2e_mock.json](evidence/p3_esp32s31_e2e_mock.json)（SHA256 `278e896ab4b9546e071d07ffba71e22831aefcef97d957f51ecf5bf77d1e7291`，`hardware_e2e_verified=false`、`real_2s_claim_allowed=false`、`serial_port_opened=false`）；
+  - 5 轮真实文件改写均经 `riscv32-esp-elf-gcc`（`__attribute__((used, retain))`）产出互异真实 RV32 `.mdl` CRC32：`0xD9ACC3E6` → `0x4C04F60E` → `0x89B3E769` → `0xBC259B9F` → `0x79928AF8`（第 2–5 轮均确认 `crc_changed_from_previous=true`、`state=running`）；
+  - 阶段耗时（`p50` / `p95`，ms）：`detect` `18.559 / 19.076`、`mock` `196.877 / 218.965`、`compile_pack` `273.807 / 281.310`（其中 `compile` `193.500`、`link` `67.415`、`pack` `10.695`）；模拟传输段 `send` `0.008`、`device_ack` `0.030`、`verify` `0.041`；模拟总耗时 `end_to_end` `p50=516.057 ms`、`p95=548.127 ms`、`max=553.800 ms`（**仅代表 PC+模拟传输，不代表真实串口/板端 `< 2s` 通过**）。
+- **验证分级与未验证项**：
+  - **离线回归（`MOCK_PASS`）**：新增 [test_p3_save_to_effective.py](../mdl/tools/harness/test_p3_save_to_effective.py)（6 组测试覆盖内存串口字节流 MDLC 7 节点闭环与默认 `CMD_LOAD` 非持久化、缺 `mock`/缺 `save`/`detect`/缺 `device_ack`/缺 `readback` 拒报通过、`mock` 失败 0 字节发往串口、ACK 超时/存盘等待超时/旧 CRC `0xDEADBEEF`/缺 CRC `outcome_unknown` 区分、真机 `< 2s` vs 超预算判定及 CLI `--mock`/`--port` 护栏）；全量 Harness Python 离线回归 **108/108 PASS**。
+  - **未验证项**：`HIL_NOT_RUN`（未连接 `COM7`；真实 USB/UART 线上传输、`CMD_LOAD` 设备 ACK 与真机 `inspect()` 回读耗时未实测，真实“存盘到生效 `< 2 秒`”保持未验证）。

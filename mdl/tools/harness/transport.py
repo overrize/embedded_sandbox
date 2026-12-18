@@ -593,15 +593,29 @@ class MockDeviceTransport(DeviceTransport):
         _mark_persisted: bool = False,
     ) -> dict[str, Any]:
         # 1. Check injected transport/load faults FIRST (before mutating any state -> atomic rollback!)
+        t_send0 = time.perf_counter()
+        cmd = mdl_proto.CMD_LOAD_PERSIST if persist else mdl_proto.CMD_LOAD
+        frame_bytes = mdl_proto.build_frame(cmd, image)
+        send_ms = round((time.perf_counter() - t_send0) * 1000.0, 3)
+        t_ack0 = time.perf_counter()
         fault = self._consume_fault("push")
         if fault:
             fk = fault["kind"]
             if fk in ("timeout", "disconnect"):
+                ack_ms = round((time.perf_counter() - t_ack0) * 1000.0, 3)
                 raise TransportError(
                     f"Device transport {fk} while transferring '{name}'.",
                     code=fk,
                     exit_code=EXIT_DEVICE_ERROR,
                     next_action="Reconnect device and run inspect() before retrying push().",
+                    details={
+                        "tx_timing_ms": {
+                            "frame_bytes": len(frame_bytes),
+                            "send_ms": send_ms,
+                            "device_ack_ms": ack_ms,
+                            "ack_received": False,
+                        }
+                    },
                 )
             if fk == "oom":
                 region = fault["params"].get("region", "sram_arena")
@@ -837,6 +851,7 @@ class MockDeviceTransport(DeviceTransport):
                 "crc32": parsed["crc32"],
             }
 
+        ack_ms = round((time.perf_counter() - t_ack0) * 1000.0, 3)
         self._append_log(
             f"[load] slot {target_idx}: '{mod_name}' {'replaced' if replaced else 'loaded'} "
             f"(image={len(image)}B, persist={persist}, arch={self.profile.arch_name})"
@@ -847,8 +862,16 @@ class MockDeviceTransport(DeviceTransport):
             "replaced": replaced,
             "persisted": bool(persist),
             "image_bytes": len(image),
+            "frame_bytes": len(frame_bytes),
             "dict_meta_bytes": len(dict_meta_bytes) if dict_meta_bytes else 0,
             "memory_usage": mem_usage,
+            "ack_code": mdl_proto.RESP_OK,
+            "ack_received": True,
+            "simulated": True,
+            "tx_timing_ms": {
+                "send_ms": send_ms,
+                "device_ack_ms": ack_ms,
+            },
             "device_response": f"OK: slot {target_idx} {'replaced' if replaced else 'loaded'} '{mod_name}'",
         }
 
@@ -1034,6 +1057,7 @@ class SerialDeviceTransport(DeviceTransport):
         self._log: list[str] = []
         self._log_max = log_lines
         self._last_inspect_raw: dict[str, Any] | None = None
+        self._last_frame_timing: dict[str, Any] = {}
 
     def _open(self) -> None:
         if self._ser is not None:
@@ -1169,10 +1193,31 @@ class SerialDeviceTransport(DeviceTransport):
             if hasattr(self._ser, "reset_input_buffer"):
                 self._ser.reset_input_buffer()
             self._buf.clear()
-            self._ser.write(mdl_proto.build_frame(cmd, payload))
+            frame_bytes = mdl_proto.build_frame(cmd, payload)
+            t_send0 = time.perf_counter()
+            self._ser.write(frame_bytes)
             if hasattr(self._ser, "flush"):
                 self._ser.flush()
-            frames = self._pump(wait_s, stop_on_frame=True)
+            send_ms = round((time.perf_counter() - t_send0) * 1000.0, 3)
+            t_ack0 = time.perf_counter()
+            try:
+                frames = self._pump(wait_s, stop_on_frame=True)
+            except TransportError:
+                ack_ms = round((time.perf_counter() - t_ack0) * 1000.0, 3)
+                self._last_frame_timing = {
+                    "frame_bytes": len(frame_bytes),
+                    "send_ms": send_ms,
+                    "device_ack_ms": ack_ms,
+                    "ack_received": False,
+                }
+                raise
+            ack_ms = round((time.perf_counter() - t_ack0) * 1000.0, 3)
+            self._last_frame_timing = {
+                "frame_bytes": len(frame_bytes),
+                "send_ms": send_ms,
+                "device_ack_ms": ack_ms,
+                "ack_received": bool(frames),
+            }
         if not frames:
             raise TransportError(
                 f"No response from {self.port} within {wait_s:.1f}s for MDLC cmd={cmd}.",
@@ -1182,6 +1227,7 @@ class SerialDeviceTransport(DeviceTransport):
                     "Verify board power and firmware status (`ver` on console). "
                     "Do not blindly retry LOAD without running inspect() first."
                 ),
+                details={"tx_timing_ms": dict(self._last_frame_timing)},
             )
         return frames[0]
 
@@ -1339,6 +1385,14 @@ class SerialDeviceTransport(DeviceTransport):
             "name": name,
             "persisted": bool(persist),
             "image_bytes": len(image),
+            "frame_bytes": self._last_frame_timing.get("frame_bytes", len(image) + 13),
+            "ack_code": resp,
+            "ack_received": True,
+            "simulated": self._serial_factory is not None,
+            "tx_timing_ms": {
+                "send_ms": self._last_frame_timing.get("send_ms"),
+                "device_ack_ms": self._last_frame_timing.get("device_ack_ms"),
+            },
             "device_response": f"{mdl_proto.resp_name(resp)}" + (f": {text}" if text else ""),
         }
 

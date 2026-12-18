@@ -895,25 +895,29 @@ class MdlHarness:
         if isinstance(dev, dict):
             return dev
 
-        # Capture pre-push baseline for target inference & neighbor integrity checks
-        # (Skip pre-inspect on MockDeviceTransport if a fault is armed for push.)
+        # Determine target & pre-push baseline.
+        # When `target` is explicitly supplied, run local pre-flight check() (including
+        # mock_host & compile/pack) FIRST so mock/build failures NEVER touch the device.
         pre_insp: dict[str, Any] | None = None
+        pre_inspect_ms: float | None = None
         has_mock_fault = isinstance(dev, MockDeviceTransport) and bool(getattr(dev, "_injected_faults", None))
-        if not has_mock_fault:
-            pre_insp = self.inspect()
-            if not pre_insp["ok"] and not isinstance(dev, MockDeviceTransport):
-                return _err_resp(
-                    "push",
-                    code=pre_insp["error"]["code"],
-                    message=f"Pre-push device inspect failed (device untouched): {pre_insp['error']['message']}",
-                    next_action=pre_insp["error"]["next_action"],
-                    exit_code=pre_insp["error"]["exit_code"],
-                    timing_ms={"total": _ms(time.perf_counter() - t0)},
-                    details=pre_insp["error"].get("details"),
-                )
 
         resolved_target = target
         if resolved_target is None:
+            if not has_mock_fault:
+                t_pre0 = time.perf_counter()
+                pre_insp = self.inspect()
+                pre_inspect_ms = _ms(time.perf_counter() - t_pre0)
+                if not pre_insp["ok"] and not isinstance(dev, MockDeviceTransport):
+                    return _err_resp(
+                        "push",
+                        code=pre_insp["error"]["code"],
+                        message=f"Pre-push device inspect failed (device untouched): {pre_insp['error']['message']}",
+                        next_action=pre_insp["error"]["next_action"],
+                        exit_code=pre_insp["error"]["exit_code"],
+                        timing_ms={"pre_inspect": pre_inspect_ms, "total": _ms(time.perf_counter() - t0)},
+                        details={**(pre_insp["error"].get("details") or {}), "device_send_attempted": False},
+                    )
             if isinstance(dev, MockDeviceTransport):
                 resolved_target = dev.profile.name
             elif pre_insp and pre_insp["ok"] and pre_insp["data"]["device"].get("target"):
@@ -921,7 +925,7 @@ class MdlHarness:
             else:
                 resolved_target = "at32f435"
 
-        # 1. Pre-flight check (NEVER touches device if check fails)
+        # 1. Pre-flight check (mock_host + compile + link + pack; NEVER sends if check fails)
         chk = self.check(
             source_or_dir,
             resolved_target,
@@ -934,16 +938,50 @@ class MdlHarness:
             extra_mem=extra_mem,
             against_device=False,
         )
+        chk_t = chk.get("timing_ms") or {}
         if not chk["ok"]:
+            fail_timing: dict[str, float] = {
+                "check": chk_t.get("total", 0.0),
+                "total": _ms(time.perf_counter() - t0),
+            }
+            if pre_inspect_ms is not None:
+                fail_timing["pre_inspect"] = pre_inspect_ms
+            for k in ("prepare", "dict_encode", "toolchain_probe", "mock_host", "compile", "link", "pack"):
+                if k in chk_t:
+                    fail_timing[k] = chk_t[k]
             return _err_resp(
                 "push",
                 code=chk["error"]["code"],
                 message=f"Pre-push check failed (device untouched): {chk['error']['message']}",
                 next_action=chk["error"]["next_action"],
                 exit_code=chk["error"]["exit_code"],
-                timing_ms={"check": chk["timing_ms"]["total"], "total": _ms(time.perf_counter() - t0)},
-                details=chk["error"].get("details"),
+                timing_ms=fail_timing,
+                details={**(chk["error"].get("details") or {}), "device_send_attempted": False},
             )
+
+        # Capture pre-push neighbor baseline after local check succeeded (when not already captured)
+        if pre_insp is None and not has_mock_fault:
+            t_pre0 = time.perf_counter()
+            pre_insp = self.inspect()
+            pre_inspect_ms = _ms(time.perf_counter() - t_pre0)
+            if not pre_insp["ok"] and not isinstance(dev, MockDeviceTransport):
+                fail_timing = {
+                    "check": chk_t.get("total", 0.0),
+                    "pre_inspect": pre_inspect_ms,
+                    "total": _ms(time.perf_counter() - t0),
+                }
+                for k in ("prepare", "dict_encode", "toolchain_probe", "mock_host", "compile", "link", "pack"):
+                    if k in chk_t:
+                        fail_timing[k] = chk_t[k]
+                return _err_resp(
+                    "push",
+                    code=pre_insp["error"]["code"],
+                    message=f"Pre-push device inspect failed (device untouched): {pre_insp['error']['message']}",
+                    next_action=pre_insp["error"]["next_action"],
+                    exit_code=pre_insp["error"]["exit_code"],
+                    timing_ms=fail_timing,
+                    details={**(pre_insp["error"].get("details") or {}), "device_send_attempted": False},
+                )
 
         image_bytes = self._last_checked_image
         dict_meta_bytes = self._last_checked_meta
@@ -954,6 +992,30 @@ class MdlHarness:
             if pre_insp and pre_insp["ok"]
             else None
         )
+
+        def _base_stage_timing() -> dict[str, float]:
+            t_out: dict[str, float] = {
+                "prepare": chk_t.get("prepare", 0.0),
+                "dict_encode": chk_t.get("dict_encode", 0.0),
+                "compile": chk_t.get("compile", 0.0),
+                "pack": chk_t.get("pack", 0.0),
+            }
+            if pre_inspect_ms is not None:
+                t_out["pre_inspect"] = pre_inspect_ms
+            if "toolchain_probe" in chk_t:
+                t_out["toolchain_probe"] = chk_t["toolchain_probe"]
+            if "mock_host" in chk_t:
+                t_out["mock_host"] = chk_t["mock_host"]
+            if "link" in chk_t:
+                t_out["link"] = chk_t["link"]
+            if "compile" in chk_t and "pack" in chk_t:
+                t_out["compile_pack"] = round(
+                    float(chk_t.get("compile", 0.0))
+                    + float(chk_t.get("link", 0.0))
+                    + float(chk_t.get("pack", 0.0)),
+                    3,
+                )
+            return t_out
 
         # 2. Transfer to device (never automatically retried on failure/unknown outcome)
         t_tx0 = time.perf_counter()
@@ -966,18 +1028,30 @@ class MdlHarness:
                 extra_mem=extra_mem,
             )
         except TransportError as exc:
+            tx_err_timing = _base_stage_timing()
+            tx_err_timing["check"] = chk_t.get("total", 0.0)
+            tx_err_timing["transfer"] = _ms(time.perf_counter() - t_tx0)
+            err_tx_meta = (exc.details or {}).get("tx_timing_ms") if isinstance(exc.details, dict) else None
+            if isinstance(err_tx_meta, dict):
+                if err_tx_meta.get("send_ms") is not None:
+                    tx_err_timing["send"] = float(err_tx_meta["send_ms"])
+                if err_tx_meta.get("device_ack_ms") is not None:
+                    tx_err_timing["device_ack"] = float(err_tx_meta["device_ack_ms"])
+            tx_err_timing["total"] = _ms(time.perf_counter() - t0)
             return _err_resp(
                 "push",
                 code=exc.code,
                 message=exc.message,
                 next_action=exc.next_action,
                 exit_code=exc.exit_code,
-                timing_ms={
-                    "check": chk["timing_ms"]["total"],
-                    "transfer": _ms(time.perf_counter() - t_tx0),
-                    "total": _ms(time.perf_counter() - t0),
+                timing_ms=tx_err_timing,
+                details={
+                    **(exc.details or {}),
+                    "device_send_attempted": True,
+                    "ack_received": False,
+                    "expected_crc32": expected_crc,
+                    "build_mode": chk["data"]["build_mode"],
                 },
-                details=exc.details,
             )
         t_tx = time.perf_counter() - t_tx0
 
@@ -986,15 +1060,16 @@ class MdlHarness:
         insp = self.inspect()
         t_v = time.perf_counter() - t_v0
 
-        timing = {
-            "prepare": chk["timing_ms"].get("prepare", 0.0),
-            "dict_encode": chk["timing_ms"].get("dict_encode", 0.0),
-            "compile": chk["timing_ms"].get("compile", 0.0),
-            "pack": chk["timing_ms"].get("pack", 0.0),
-            "transfer": _ms(t_tx),
-            "verify": _ms(t_v),
-            "total": _ms(time.perf_counter() - t0),
-        }
+        timing = _base_stage_timing()
+        tx_timing = tx_res.get("tx_timing_ms") if isinstance(tx_res, dict) else None
+        if isinstance(tx_timing, dict):
+            if tx_timing.get("send_ms") is not None:
+                timing["send"] = float(tx_timing["send_ms"])
+            if tx_timing.get("device_ack_ms") is not None:
+                timing["device_ack"] = float(tx_timing["device_ack_ms"])
+        timing["transfer"] = _ms(t_tx)
+        timing["verify"] = _ms(t_v)
+        timing["total"] = _ms(time.perf_counter() - t0)
 
         if not insp["ok"]:
             return _err_resp(
@@ -1187,6 +1262,15 @@ class MdlHarness:
                         details={"verified": False, "expected_crc32": expected_crc, "persisted_crc32": p_crc},
                     )
 
+        readback_verified = (
+            {
+                "name": mod_name,
+                "crc32": str(verified_mod.get("crc32") or "").strip().upper(),
+                "state": str(verified_mod.get("state") or "").lower(),
+            }
+            if (not one_shot and verified_mod is not None)
+            else None
+        )
         return _ok_resp(
             "push",
             {
@@ -1196,10 +1280,15 @@ class MdlHarness:
                 "persisted": bool(persist),
                 "replaced": bool(tx_res.get("replaced", False)),
                 "device_response": tx_res.get("device_response"),
+                "ack_received": bool(tx_res.get("ack_received", True)),
+                "ack_code": tx_res.get("ack_code"),
+                "frame_bytes": int(tx_res.get("frame_bytes", len(image_bytes) + 13)),
+                "transport_simulated": bool(tx_res.get("simulated", isinstance(dev, MockDeviceTransport))),
                 "image_bytes": len(image_bytes),
                 "dict_meta_size_bytes": len(dict_meta_bytes),
                 "manifest": chk["data"]["manifest"],
                 "module": verified_mod,
+                "readback_verified": readback_verified,
                 "memory": insp["data"]["memory"],
                 "verified": True,
             },

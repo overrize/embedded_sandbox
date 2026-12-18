@@ -32,6 +32,10 @@ from mdl.tools.harness.offline_bench import (  # noqa: E402
     format_human_report as format_offline_bench_human,
     run_offline_benchmark,
 )
+from mdl.tools.harness.save_to_effective import (  # noqa: E402
+    format_e2e_human,
+    run_save_to_effective,
+)
 from mdl.tools.harness.dict_codec import (  # noqa: E402
     DEFAULT_C_HEADER_PATH,
     DEFAULT_DICT_PATH,
@@ -195,6 +199,24 @@ def _build_parser() -> argparse.ArgumentParser:
     p_bo.add_argument("--warm-runs", type=int, default=10, help="Warm iterations per module (default: 10).")
     p_bo.add_argument("--no-mock", action="store_true", help="Skip native mock_host stage.")
     p_bo.add_argument("--out", default=None, help="Optional JSON report output file path.")
+
+    # watch-e2e
+    p_we = sub.add_parser(
+        "watch-e2e",
+        parents=[sub_common],
+        help="Measure save-to-effective (< 2s) across all 7 milestones reusing Harness.push().",
+    )
+    p_we.add_argument("source", help="Path to module.c or module directory.")
+    p_we.add_argument("--target", default="esp32s31", help="Target profile (default: esp32s31).")
+    p_we.add_argument("--name", default=None, help="Override module name.")
+    p_we.add_argument("--mock-run", action="store_true", help="Run native mock_host check (required for all-7-nodes pass).")
+    p_we.add_argument("--persist", action="store_true", help="Persist to Flash (default: False, RAM-only).")
+    p_we.add_argument("--synthetic", action="store_true", help="Use synthetic .mdl instead of real cross-compiler.")
+    p_we.add_argument("--simulate-saves", action="store_true", help="Trigger real file saves on an isolated temp copy.")
+    p_we.add_argument("--cycles", type=int, default=1, help="Number of save-to-effective cycles (default: 1).")
+    p_we.add_argument("--poll-ms", type=float, default=20.0, help="File watcher poll interval in ms (default: 20).")
+    p_we.add_argument("--save-timeout", type=float, default=60.0, help="Seconds to wait for each save event.")
+    p_we.add_argument("--out", default=None, help="Optional JSON report output file path.")
 
     # targets
     p_t = sub.add_parser("targets", parents=[sub_common], help="List supported cross-arch target profiles.")
@@ -495,6 +517,75 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
         else:
             sys.stdout.write(format_offline_bench_human(report) + "\n")
+        return int(report["exit_code"])
+
+    # Handle `watch-e2e` (reuses MdlHarness.push() + explicit transport selection)
+    if args.command == "watch-e2e":
+        use_mock = bool(getattr(args, "mock", False))
+        use_port = getattr(args, "port", None)
+        if use_mock == bool(use_port):
+            return _emit(
+                {
+                    "ok": False,
+                    "action": "watch_e2e",
+                    "timing_ms": {"total": 0.0},
+                    "error": {
+                        "code": "invalid_arguments",
+                        "exit_code": EXIT_ARG_ERROR,
+                        "message": "Specify exactly one transport: --mock (offline simulation) or --port <PORT> (hardware HIL).",
+                        "next_action": "Pass either `--mock` or `--port COM7`.",
+                    },
+                },
+                as_json,
+            )
+        w_transport: Any = None
+        try:
+            if use_mock:
+                w_transport = MockDeviceTransport(target=args.target, dict_codec=codec)
+            else:
+                w_transport = SerialDeviceTransport(use_port, args.baud, target=args.target)
+            w_harness = MdlHarness(transport=w_transport, dict_codec=codec)
+            cli_cmd = "python -m mdl.tools.harness " + " ".join(raw_argv)
+            report = run_save_to_effective(
+                args.source,
+                harness=w_harness,
+                target=args.target,
+                name=args.name,
+                cycles=args.cycles,
+                poll_ms=args.poll_ms,
+                save_timeout_s=args.save_timeout,
+                run_mock=bool(args.mock_run),
+                persist=bool(args.persist),
+                synthetic=bool(args.synthetic),
+                simulate_saves=bool(args.simulate_saves),
+                cli_command=cli_cmd.strip(),
+            )
+        except (FileNotFoundError, ValueError, KeyError, DictError, OSError) as exc:
+            return _emit(
+                {
+                    "ok": False,
+                    "action": "watch_e2e",
+                    "timing_ms": {"total": 0.0},
+                    "error": {
+                        "code": "invalid_arguments",
+                        "exit_code": EXIT_ARG_ERROR,
+                        "message": str(exc),
+                        "next_action": "Verify source path, --target, --cycles, and --poll-ms.",
+                    },
+                },
+                as_json,
+            )
+        finally:
+            if w_transport is not None:
+                w_transport.close()
+        if args.out:
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        if as_json:
+            sys.stdout.write(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+        else:
+            sys.stdout.write(format_e2e_human(report) + "\n")
         return int(report["exit_code"])
 
     transport = None

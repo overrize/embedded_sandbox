@@ -1,0 +1,622 @@
+{
+  "schema_version": "mdl.p3.save_to_effective.v1",
+  "ok": true,
+  "verdict": "SIMULATED_E2E_ALL_NODES_OK_NOT_HIL",
+  "measurement_mode": "SIMULATED_MOCK_TRANSPORT",
+  "hardware_e2e_verified": false,
+  "real_2s_claim_allowed": false,
+  "exit_code": 0,
+  "command": "python -m mdl.tools.harness watch-e2e mdl/tests/modules/k01_bench/module.c --target esp32s31 --mock --mock-run --simulate-saves --cycles 5 --poll-ms 20 --out docs/evidence/p3_esp32s31_e2e_mock.json",
+  "environment": {
+    "timestamp_utc": "2026-12-18T09:36:18Z",
+    "git_commit": "bf77890",
+    "git_dirty": true,
+    "os_system": "Windows",
+    "os_release": "11",
+    "os_platform": "Windows-11-10.0.26300-SP0",
+    "machine": "AMD64",
+    "processor": "AMD64 Family 26 Model 36 Stepping 0, AuthenticAMD",
+    "cpu_count_logical": 16,
+    "python_version": "3.12.10 (tags/v3.12.10:0cc8128, Apr  8 2025, 12:21:36) [MSC v.1943 64 bit (AMD64)]",
+    "target": "esp32s31",
+    "target_chip": "ESP32-S31",
+    "target_arch": "rv32",
+    "target_arch_id": 2,
+    "cross_gcc_found": true,
+    "cross_gcc_runnable": true,
+    "cross_gcc_path": "C:\\esp-tools\\tools\\riscv32-esp-elf\\esp-15.2.0_20251204\\riscv32-esp-elf\\bin\\riscv32-esp-elf-gcc.exe",
+    "cross_gcc_version": "riscv32-esp-elf-gcc.exe (crosstool-NG esp-15.2.0_20251204) 15.2.0",
+    "cross_gcc_probe_error": null,
+    "host_cc_name": "gcc",
+    "host_cc_path": "C:\\Users\\51771\\AppData\\Local\\Microsoft\\WinGet\\Packages\\BrechtSanders.WinLibs.POSIX.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe\\mingw64\\bin\\gcc.EXE",
+    "host_cc_version": "gcc.EXE (MinGW-W64 x86_64-ucrt-posix-seh, built by Brecht Sanders, r4) 16.1.0",
+    "offline_only": true,
+    "serial_port_opened": false,
+    "transport_kind": "MockDeviceTransport"
+  },
+  "config": {
+    "target": "esp32s31",
+    "module": "k01_bench",
+    "source": "mdl/tests/modules/k01_bench/module.c",
+    "cycles": 5,
+    "poll_ms": 20.0,
+    "run_mock": true,
+    "persist": false,
+    "synthetic": false,
+    "simulate_saves": true,
+    "budget_ms": 2000.0,
+    "required_nodes": [
+      "save",
+      "detect",
+      "mock",
+      "compile_pack",
+      "send",
+      "device_ack",
+      "readback_verify"
+    ]
+  },
+  "summary": {
+    "cycles_total": 5,
+    "cycles_all_nodes_passed": 5,
+    "cycles_failed_or_incomplete": 0,
+    "cycles_within_2s_budget": 5,
+    "outcome_counts": {
+      "simulated_all_nodes_ok": 5
+    },
+    "stage_stats_ms": {
+      "detect_ms": {
+        "count": 5,
+        "min_ms": 17.111,
+        "avg_ms": 18.423,
+        "p50_ms": 18.559,
+        "p95_ms": 19.076,
+        "max_ms": 19.152
+      },
+      "mock_ms": {
+        "count": 5,
+        "min_ms": 193.465,
+        "avg_ms": 201.963,
+        "p50_ms": 196.877,
+        "p95_ms": 218.965,
+        "max_ms": 223.642
+      },
+      "compile_ms": {
+        "count": 5,
+        "min_ms": 187.089,
+        "avg_ms": 194.63,
+        "p50_ms": 193.5,
+        "p95_ms": 201.048,
+        "max_ms": 201.86
+      },
+      "link_ms": {
+        "count": 5,
+        "min_ms": 66.943,
+        "avg_ms": 68.676,
+        "p50_ms": 67.415,
+        "p95_ms": 71.643,
+        "max_ms": 72.102
+      },
+      "pack_ms": {
+        "count": 5,
+        "min_ms": 7.076,
+        "avg_ms": 10.314,
+        "p50_ms": 10.695,
+        "p95_ms": 12.857,
+        "max_ms": 13.097
+      },
+      "compile_pack_ms": {
+        "count": 5,
+        "min_ms": 261.108,
+        "avg_ms": 273.62,
+        "p50_ms": 273.807,
+        "p95_ms": 281.31,
+        "max_ms": 282.36
+      },
+      "pre_inspect_ms": {
+        "count": 5,
+        "min_ms": 0.092,
+        "avg_ms": 0.116,
+        "p50_ms": 0.103,
+        "p95_ms": 0.156,
+        "max_ms": 0.165
+      },
+      "send_ms": {
+        "count": 5,
+        "min_ms": 0.006,
+        "avg_ms": 0.009,
+        "p50_ms": 0.008,
+        "p95_ms": 0.013,
+        "max_ms": 0.013
+      },
+      "device_ack_ms": {
+        "count": 5,
+        "min_ms": 0.027,
+        "avg_ms": 0.047,
+        "p50_ms": 0.03,
+        "p95_ms": 0.082,
+        "max_ms": 0.086
+      },
+      "transfer_ms": {
+        "count": 5,
+        "min_ms": 0.041,
+        "avg_ms": 0.069,
+        "p50_ms": 0.046,
+        "p95_ms": 0.115,
+        "max_ms": 0.12
+      },
+      "verify_ms": {
+        "count": 5,
+        "min_ms": 0.032,
+        "avg_ms": 0.063,
+        "p50_ms": 0.041,
+        "p95_ms": 0.118,
+        "max_ms": 0.128
+      },
+      "end_to_end_ms": {
+        "count": 5,
+        "min_ms": 502.228,
+        "avg_ms": 522.08,
+        "p50_ms": 516.057,
+        "p95_ms": 548.127,
+        "max_ms": 553.8
+      }
+    }
+  },
+  "samples": [
+    {
+      "cycle": 1,
+      "module": "k01_bench",
+      "source": "mdl/tests/modules/k01_bench/module.c",
+      "measurement_mode": "SIMULATED_MOCK_TRANSPORT",
+      "is_simulated": true,
+      "ok": true,
+      "outcome_category": "simulated_all_nodes_ok",
+      "error_code": null,
+      "error_message": null,
+      "missing_nodes": [],
+      "failed_nodes": [],
+      "within_2s_budget": true,
+      "hardware_e2e_pass": false,
+      "simulated_e2e_pass": true,
+      "real_2s_claim_allowed": false,
+      "timing_ms": {
+        "detect_ms": 18.774,
+        "mock_ms": 223.642,
+        "compile_ms": 201.86,
+        "link_ms": 69.805,
+        "pack_ms": 10.695,
+        "compile_pack_ms": 282.36,
+        "pre_inspect_ms": 0.121,
+        "send_ms": 0.013,
+        "device_ack_ms": 0.086,
+        "transfer_ms": 0.12,
+        "verify_ms": 0.128,
+        "push_total_ms": 534.86,
+        "end_to_end_ms": 553.8
+      },
+      "nodes": {
+        "save": {
+          "present": true,
+          "passed": true,
+          "save_ts_utc": "2026-12-18T09:36:18.357901Z",
+          "file_mtime_ns": 1797586578339830900,
+          "content_sha256": "ee28cb863fc5f3a12c4ff94920dcf0d60425c37bb5465814cc5355569870bc5c",
+          "clock_source": "perf_counter_save_ref"
+        },
+        "detect": {
+          "present": true,
+          "passed": true,
+          "timing_ms": 18.774
+        },
+        "mock": {
+          "present": true,
+          "passed": true,
+          "requested": true,
+          "timing_ms": 223.642
+        },
+        "compile_pack": {
+          "present": true,
+          "passed": true,
+          "build_mode": "real_toolchain",
+          "compile_ms": 201.86,
+          "link_ms": 69.805,
+          "pack_ms": 10.695,
+          "timing_ms": 282.36
+        },
+        "send": {
+          "present": true,
+          "passed": true,
+          "attempted": true,
+          "frame_bytes": 2419,
+          "timing_ms": 0.013
+        },
+        "device_ack": {
+          "present": true,
+          "passed": true,
+          "ack_received": true,
+          "ack_code": "0x81",
+          "timing_ms": 0.086
+        },
+        "readback_verify": {
+          "present": true,
+          "passed": true,
+          "expected_name": "k01_bench",
+          "reported_name": "k01_bench",
+          "expected_crc32": "0xD9ACC3E6",
+          "reported_crc32": "0xD9ACC3E6",
+          "previous_crc32": null,
+          "crc_changed_from_previous": null,
+          "reported_state": "running",
+          "timing_ms": 0.128
+        }
+      }
+    },
+    {
+      "cycle": 2,
+      "module": "k01_bench",
+      "source": "mdl/tests/modules/k01_bench/module.c",
+      "measurement_mode": "SIMULATED_MOCK_TRANSPORT",
+      "is_simulated": true,
+      "ok": true,
+      "outcome_category": "simulated_all_nodes_ok",
+      "error_code": null,
+      "error_message": null,
+      "missing_nodes": [],
+      "failed_nodes": [],
+      "within_2s_budget": true,
+      "hardware_e2e_pass": false,
+      "simulated_e2e_pass": true,
+      "real_2s_claim_allowed": false,
+      "timing_ms": {
+        "detect_ms": 19.152,
+        "mock_ms": 200.256,
+        "compile_ms": 197.798,
+        "link_ms": 67.415,
+        "pack_ms": 11.899,
+        "compile_pack_ms": 277.112,
+        "pre_inspect_ms": 0.165,
+        "send_ms": 0.013,
+        "device_ack_ms": 0.064,
+        "transfer_ms": 0.094,
+        "verify_ms": 0.08,
+        "push_total_ms": 506.131,
+        "end_to_end_ms": 525.433
+      },
+      "nodes": {
+        "save": {
+          "present": true,
+          "passed": true,
+          "save_ts_utc": "2026-12-18T09:36:18.925390Z",
+          "file_mtime_ns": 1797586578905160900,
+          "content_sha256": "437fd866a6760e12a91f2938f50d829cdb5c6435c086cf1e5755d87b0436d8ac",
+          "clock_source": "perf_counter_save_ref"
+        },
+        "detect": {
+          "present": true,
+          "passed": true,
+          "timing_ms": 19.152
+        },
+        "mock": {
+          "present": true,
+          "passed": true,
+          "requested": true,
+          "timing_ms": 200.256
+        },
+        "compile_pack": {
+          "present": true,
+          "passed": true,
+          "build_mode": "real_toolchain",
+          "compile_ms": 197.798,
+          "link_ms": 67.415,
+          "pack_ms": 11.899,
+          "timing_ms": 277.112
+        },
+        "send": {
+          "present": true,
+          "passed": true,
+          "attempted": true,
+          "frame_bytes": 2419,
+          "timing_ms": 0.013
+        },
+        "device_ack": {
+          "present": true,
+          "passed": true,
+          "ack_received": true,
+          "ack_code": "0x81",
+          "timing_ms": 0.064
+        },
+        "readback_verify": {
+          "present": true,
+          "passed": true,
+          "expected_name": "k01_bench",
+          "reported_name": "k01_bench",
+          "expected_crc32": "0x4C04F60E",
+          "reported_crc32": "0x4C04F60E",
+          "previous_crc32": "0xD9ACC3E6",
+          "crc_changed_from_previous": true,
+          "reported_state": "running",
+          "timing_ms": 0.08
+        }
+      }
+    },
+    {
+      "cycle": 3,
+      "module": "k01_bench",
+      "source": "mdl/tests/modules/k01_bench/module.c",
+      "measurement_mode": "SIMULATED_MOCK_TRANSPORT",
+      "is_simulated": true,
+      "ok": true,
+      "outcome_category": "simulated_all_nodes_ok",
+      "error_code": null,
+      "error_message": null,
+      "missing_nodes": [],
+      "failed_nodes": [],
+      "within_2s_budget": true,
+      "hardware_e2e_pass": false,
+      "simulated_e2e_pass": true,
+      "real_2s_claim_allowed": false,
+      "timing_ms": {
+        "detect_ms": 18.517,
+        "mock_ms": 193.465,
+        "compile_ms": 193.5,
+        "link_ms": 67.115,
+        "pack_ms": 13.097,
+        "compile_pack_ms": 273.712,
+        "pre_inspect_ms": 0.1,
+        "send_ms": 0.008,
+        "device_ack_ms": 0.03,
+        "transfer_ms": 0.046,
+        "verify_ms": 0.033,
+        "push_total_ms": 494.247,
+        "end_to_end_ms": 512.88
+      },
+      "nodes": {
+        "save": {
+          "present": true,
+          "passed": true,
+          "save_ts_utc": "2026-12-18T09:36:19.462037Z",
+          "file_mtime_ns": 1797586579443244700,
+          "content_sha256": "fe15cf14c03694e6b2aedd4598adc9535e092a3798a0bbdc700ed7ccd01e1d56",
+          "clock_source": "perf_counter_save_ref"
+        },
+        "detect": {
+          "present": true,
+          "passed": true,
+          "timing_ms": 18.517
+        },
+        "mock": {
+          "present": true,
+          "passed": true,
+          "requested": true,
+          "timing_ms": 193.465
+        },
+        "compile_pack": {
+          "present": true,
+          "passed": true,
+          "build_mode": "real_toolchain",
+          "compile_ms": 193.5,
+          "link_ms": 67.115,
+          "pack_ms": 13.097,
+          "timing_ms": 273.712
+        },
+        "send": {
+          "present": true,
+          "passed": true,
+          "attempted": true,
+          "frame_bytes": 2419,
+          "timing_ms": 0.008
+        },
+        "device_ack": {
+          "present": true,
+          "passed": true,
+          "ack_received": true,
+          "ack_code": "0x81",
+          "timing_ms": 0.03
+        },
+        "readback_verify": {
+          "present": true,
+          "passed": true,
+          "expected_name": "k01_bench",
+          "reported_name": "k01_bench",
+          "expected_crc32": "0x89B3E769",
+          "reported_crc32": "0x89B3E769",
+          "previous_crc32": "0x4C04F60E",
+          "crc_changed_from_previous": true,
+          "reported_state": "running",
+          "timing_ms": 0.033
+        }
+      }
+    },
+    {
+      "cycle": 4,
+      "module": "k01_bench",
+      "source": "mdl/tests/modules/k01_bench/module.c",
+      "measurement_mode": "SIMULATED_MOCK_TRANSPORT",
+      "is_simulated": true,
+      "ok": true,
+      "outcome_category": "simulated_all_nodes_ok",
+      "error_code": null,
+      "error_message": null,
+      "missing_nodes": [],
+      "failed_nodes": [],
+      "within_2s_budget": true,
+      "hardware_e2e_pass": false,
+      "simulated_e2e_pass": true,
+      "real_2s_claim_allowed": false,
+      "timing_ms": {
+        "detect_ms": 17.111,
+        "mock_ms": 196.877,
+        "compile_ms": 187.089,
+        "link_ms": 66.943,
+        "pack_ms": 7.076,
+        "compile_pack_ms": 261.108,
+        "pre_inspect_ms": 0.092,
+        "send_ms": 0.006,
+        "device_ack_ms": 0.027,
+        "transfer_ms": 0.041,
+        "verify_ms": 0.032,
+        "push_total_ms": 485.01,
+        "end_to_end_ms": 502.228
+      },
+      "nodes": {
+        "save": {
+          "present": true,
+          "passed": true,
+          "save_ts_utc": "2026-12-18T09:36:19.985059Z",
+          "file_mtime_ns": 1797586579966878400,
+          "content_sha256": "7918a0d124a912921241f8511fe07bc9b2975be99e99b9973bb9266efa48bc6b",
+          "clock_source": "perf_counter_save_ref"
+        },
+        "detect": {
+          "present": true,
+          "passed": true,
+          "timing_ms": 17.111
+        },
+        "mock": {
+          "present": true,
+          "passed": true,
+          "requested": true,
+          "timing_ms": 196.877
+        },
+        "compile_pack": {
+          "present": true,
+          "passed": true,
+          "build_mode": "real_toolchain",
+          "compile_ms": 187.089,
+          "link_ms": 66.943,
+          "pack_ms": 7.076,
+          "timing_ms": 261.108
+        },
+        "send": {
+          "present": true,
+          "passed": true,
+          "attempted": true,
+          "frame_bytes": 2419,
+          "timing_ms": 0.006
+        },
+        "device_ack": {
+          "present": true,
+          "passed": true,
+          "ack_received": true,
+          "ack_code": "0x81",
+          "timing_ms": 0.027
+        },
+        "readback_verify": {
+          "present": true,
+          "passed": true,
+          "expected_name": "k01_bench",
+          "reported_name": "k01_bench",
+          "expected_crc32": "0xBC259B9F",
+          "reported_crc32": "0xBC259B9F",
+          "previous_crc32": "0x89B3E769",
+          "crc_changed_from_previous": true,
+          "reported_state": "running",
+          "timing_ms": 0.032
+        }
+      }
+    },
+    {
+      "cycle": 5,
+      "module": "k01_bench",
+      "source": "mdl/tests/modules/k01_bench/module.c",
+      "measurement_mode": "SIMULATED_MOCK_TRANSPORT",
+      "is_simulated": true,
+      "ok": true,
+      "outcome_category": "simulated_all_nodes_ok",
+      "error_code": null,
+      "error_message": null,
+      "missing_nodes": [],
+      "failed_nodes": [],
+      "within_2s_budget": true,
+      "hardware_e2e_pass": false,
+      "simulated_e2e_pass": true,
+      "real_2s_claim_allowed": false,
+      "timing_ms": {
+        "detect_ms": 18.559,
+        "mock_ms": 195.576,
+        "compile_ms": 192.901,
+        "link_ms": 72.102,
+        "pack_ms": 8.804,
+        "compile_pack_ms": 273.807,
+        "pre_inspect_ms": 0.103,
+        "send_ms": 0.007,
+        "device_ack_ms": 0.03,
+        "transfer_ms": 0.046,
+        "verify_ms": 0.041,
+        "push_total_ms": 497.371,
+        "end_to_end_ms": 516.057
+      },
+      "nodes": {
+        "save": {
+          "present": true,
+          "passed": true,
+          "save_ts_utc": "2026-12-18T09:36:20.500925Z",
+          "file_mtime_ns": 1797586580481365300,
+          "content_sha256": "dfee410a1e115d73003b7fa285c47f9ee47970e8cad806c04daea08962e69500",
+          "clock_source": "perf_counter_save_ref"
+        },
+        "detect": {
+          "present": true,
+          "passed": true,
+          "timing_ms": 18.559
+        },
+        "mock": {
+          "present": true,
+          "passed": true,
+          "requested": true,
+          "timing_ms": 195.576
+        },
+        "compile_pack": {
+          "present": true,
+          "passed": true,
+          "build_mode": "real_toolchain",
+          "compile_ms": 192.901,
+          "link_ms": 72.102,
+          "pack_ms": 8.804,
+          "timing_ms": 273.807
+        },
+        "send": {
+          "present": true,
+          "passed": true,
+          "attempted": true,
+          "frame_bytes": 2419,
+          "timing_ms": 0.007
+        },
+        "device_ack": {
+          "present": true,
+          "passed": true,
+          "ack_received": true,
+          "ack_code": "0x81",
+          "timing_ms": 0.03
+        },
+        "readback_verify": {
+          "present": true,
+          "passed": true,
+          "expected_name": "k01_bench",
+          "reported_name": "k01_bench",
+          "expected_crc32": "0x79928AF8",
+          "reported_crc32": "0x79928AF8",
+          "previous_crc32": "0xBC259B9F",
+          "crc_changed_from_previous": true,
+          "reported_state": "running",
+          "timing_ms": 0.041
+        }
+      }
+    }
+  ],
+  "failures": [],
+  "hil_measurement_preconditions": {
+    "target": "esp32s31",
+    "goal": "save-to-effective < 2000 ms (real ESP32-S31 hardware)",
+    "hardware_verified_in_this_run": false,
+    "preconditions": [
+      "1. Explicit user authorization to connect COM7 (no unauthorized flash/erase/reset).",
+      "2. ESP32-S31-Korvo-1 V1.0 connected via CP210x UART0 (921600 bps) or USB HS OTG, running firmware that reports `json` per-slot `name`, `crc32`, and `state=RUNNING`.",
+      "3. Existing persisted user apps protected: keep default `--persist` OFF (RAM-only hot-load) and operate in a free RAM slot (e.g. `k01_bench`).",
+      "4. Real RV32 cross-toolchain (`riscv32-esp-elf-gcc`) and native host C compiler (`gcc`) available with warm P2 mock_host cache.",
+      "5. Run WITHOUT `--mock` and WITHOUT `--synthetic`, with `--mock-run` enabled so all 7 milestones (save, detect, mock, compile_pack, send, device_ack, readback_verify) are genuinely measured on wire."
+    ],
+    "minimal_hil_command": "python -m mdl.tools.harness watch-e2e mdl/tests/modules/k01_bench/module.c --target esp32s31 --port COM7 --baud 921600 --mock-run --cycles 5 --poll-ms 20 --out docs/evidence/esp32s31_e2e_hil.json",
+    "minimal_offline_mock_command": "python -m mdl.tools.harness watch-e2e mdl/tests/modules/k01_bench/module.c --target esp32s31 --mock --mock-run --simulate-saves --cycles 5 --poll-ms 20 --out docs/evidence/p3_esp32s31_e2e_mock.json"
+  }
+}

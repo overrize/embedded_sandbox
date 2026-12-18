@@ -642,6 +642,11 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-18 antigravity（P3 ESP32-S31 “存盘到生效 `<2s`”端到端测量路径与模拟回归）
+
+- **复用 `Harness.push` 补齐 7 节点端到端测量路径（零平行实现、不改既有默认策略）**：在 `mdl/tools/harness/transport.py` 分离记录 `send_ms`/`device_ack_ms`/`ack_code`/`simulated`；在 `mdl/tools/harness/core.py` 保证指定目标时本地 `check()`（含 `mock_host`）先于设备交互执行（`mock` 失败 0 字节发送），并透出全阶段耗时与 `readback_verified`；新增 `mdl/tools/harness/save_to_effective.py` 并接入 `python -m mdl.tools.harness watch-e2e`，强制校验 `save → detect → mock → compile_pack → send → device_ack → readback_verify(name+CRC+RUNNING)` 全部 7 节点，缺节点报 `incomplete_nodes`、明确区分 `mock_failed`/`timeout`/`stale_crc`/`outcome_unknown` 与模拟结果（`hardware_e2e_verified=false`），保留 `watch.py` 与默认 `persist=False` 不变。
+- **离线模拟证据与全量回归**：执行 `watch-e2e ... --target esp32s31 --mock --mock-run --simulate-saves --cycles 5 --poll-ms 20 --out docs/evidence/p3_esp32s31_e2e_mock.json`（5/5 `simulated_all_nodes_ok`，5 轮真实 RV32 `.mdl` CRC32 均不同，`detect p50=18.559ms`、`mock p50=196.877ms`、`compile+pack p50=273.807ms`，模拟总计 `p50=516.057ms / p95=548.127ms`，明确标为非 HIL）；新增 `mdl/tools/harness/test_p3_save_to_effective.py`（6/6 PASS），全量 Harness Python 离线回归 **108/108 PASS**，详见 `docs/mdl_audit.md` §33。
+
 ### 2026-12-18 antigravity（P2 PC `mock_host` 热路径剖析与缓存优化）
 
 - **定位并消除 `mock_host` ~740 ms 热点开销**：实测原耗时主要来自每次重复失败的 3 文件 `-fsanitize=address,undefined` 探测（`405.7 ms`）、重复编译固定宿主 `mock_api.c`/`main.c`（`181.0 ms`）、每次 `Harness.check()` 启动 Python 子进程（`33.2 ms`）及临时汇编落盘 I/O（`-pipe` 节省 `30.3 ms`）。
