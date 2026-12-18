@@ -274,12 +274,25 @@ class MockKernelSession:
         if c == "fault clear":
             self.fault = None
             return "fault cleared\r\n> "
-        if c == "k01":
-            return "k01_bench sum=499500\r\ncmd_ret=0\r\n> "
+        if c == "k01" or c.startswith("k01 "):
+            parts = c.split()
+            trials = 100
+            if len(parts) >= 2:
+                try:
+                    req = int(parts[1], 10)
+                    if 4 <= req <= 200:
+                        trials = req
+                except ValueError:
+                    pass
+            return (
+                f"K01_DYN: trials={trials} fail=0 "
+                "cyc(min=184374 p50=185565 p95=185612 max=185616) runs=1\r\n"
+                "cmd_ret=185565\r\n> "
+            )
         if c == "touch_led":
             self.rpc_total += 2
             self.rmt_hw_isr += 1
-            return "touch_led ok\r\ncmd_ret=0\r\n> "
+            return "[app_touch_led] synced touch -> led.rgb ok\r\ncmd_ret=0\r\n> "
         if c == "k1_hang":
             self.fault = {
                 "slot": 0,

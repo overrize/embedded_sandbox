@@ -924,3 +924,22 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
 - COM7 的 factory 刷入 28cef87 的 285568 B 镜像，verify-flash 一致。板端返回 de28a8063aaf766a，L0 17 项通过。三个原应用保留且未运行，Bank 0 seq 3。原始记录在本机 .agents/hil/k59f_20261219_010243/，脱敏摘要见 [实测数据](evidence/k59g_s31_hil_summary.json)。
 - 真实 RV32 K01 的 SHA256 与 P2 一致，单次加载后运行 k01 100，fail=0。具名卸载后，watch-e2e 以临时源码自动保存、真实 mock 和物理串口连续 5 次仅加载 RAM。5 个不同 CRC 均读回 RUNNING，耗时 p50 651.577 ms、p95 769.041 ms（线性插值）、最大 793.472 ms。仅此样例与本机，不推及其他业务或平台。
 - 最后一次 k01 100 仍 fail=0，卸载后空槽、无待回收项，应用清单、大小和 CRC 不变。未执行完整 L1–L3。L1 中 k01 误要求 cmd_ret=0，真实成功值为正的 p50 周期数，需修改测试判据。
+
+---
+
+## 44. K5.9-H 离线修正 L1 `k01`/`touch_led` 严格判据、失败具名清理与 L1 RV32 模块离线构建（2026-12-19）
+
+- **问题根因（依据 §43 与 [k59g_s31_hil_summary.json](evidence/k59g_s31_hil_summary.json)）**：
+  - 真实 `k01_bench/module.c` 在 `fail==0` 时返回正的 `p50` 周期数（如实板输出 `K01_DYN: trials=100 fail=0 cyc(min=184374 p50=185565 p95=185612 max=185616) runs=1` 与 `cmd_ret=185565`），而 `run_hil_l1.py` 原误要求 `cmd_ret=0`；
+  - 同步排查 L1 其余指令与模块兼容：原 `touch_led` 仅子串查 `cmd_ret=0` 未校验 `app_touch_led_demo` 正向日志与单行唯一性，`ws2812_fail_v3` 未校验 `-42` / `rolled back`，`baseline_clean_after_l1` 未核查 `deferred_reclaim` 为零，且 `run_l1()` 中途失败时缺少具名 RAM 清理路径导致测试模块残留。
+- **离线脚本与工具更新（零固件改动、零 L0/存储边界放松）**：
+  - [hil_common.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/hil_common.py)：新增 `validate_k01_command_output()`（严格单行匹配 `K01_DYN:` 与 `cmd_ret=`、校验顺序、`trials == expected_trials`、`fail == 0`、`runs >= 1`、`0 < min <= p50 <= p95 <= max`、`0 < cmd_ret <= 0x7FFFFFFF` 且 `cmd_ret == p50`，拒绝伪成功 `cmd_ret=0`、负值、重复/截断行与 `K01_DYN_ERR:`）及 `validate_touch_led_command_output()`（校验唯一 `[app_touch_led] synced touch -> led.rgb ok` 先于唯一 `cmd_ret=0` 并拒绝 `led.rgb call failed`），接入 `validate_console_command_output()`。
+  - [run_hil_l1.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_l1.py)：`k01` 与 3 处 `touch_led` 改用严格校验器；`ws2812_fail_v3` 校验 `-42` 且 `rolled back`；结束基线增检 `deferred_reclaim.pending == 0` 且 `in_slot_retiring == 0`；新增异常路径具名 RAM-only 清理 `_named_cleanup_on_failure()`（仅按逆依赖序 `app_touch_led -> gt1151_touch -> ws2812_drv -> k01_bench` 调用 `mdlc_unload`，严禁空名全卸与 `--forget`，清理结果与 `mdl_store` 不变状态记入 `raw_logs["cleanup_on_failure"]`，清理失败与主失败一并暴露不静默吞没）。
+  - 新增可复现离线构建器 [build_l1_rv32_modules.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/build_l1_rv32_modules.py)：离线调用 `MdlHarness.check(..., target="esp32s31", run_mock=False)` 编译打包全部 6 个 L1 RV32 `.mdl` 并逐一校验 `MDL0` 魔数、`ABI=10`、`arch=2 (RV32)`、载荷 CRC32、内嵌 `MDL_MODULE_NAME` 与 `MDL_MODULE_COMMAND`，输出 `l1_modules_manifest.json`。
+  - 对齐 [test_k5_6e_hil_scripts.py](../mdl/tools/harness/test_k5_6e_hil_scripts.py) 行为孪生体输出至真实模块格式，新增 [test_k5_9h_l1_k01_and_cleanup.py](../mdl/tools/harness/test_k5_9h_l1_k01_and_cleanup.py)（6 组反例与清理回归）。
+- **离线验证结果（`MOCK_PASS` + `RV32_MODULES_BUILD_PASS`）**：
+  - 实跑 `build_l1_rv32_modules.py` 至临时目录，全部 **6/6 L1 RV32 模块编译打包校验 PASS**：`k01_bench.mdl`（`2334B`, `0xD2B1EAB8`, `bf0e235bf1d5`，与 P1/P2/K5.9-G 一致）、`ws2812_drv.mdl`（`1268B`, `0xB34E82A0`）、`gt1151_touch.mdl`（`1466B`, `0x7EA8CD08`）、`app_touch_led_demo.mdl`（`1348B`, `0xEC5F4F26`, `name=app_touch_led`）、`ws2812_rgb_order_drv.mdl`（`1088B`, `0xA92D3FD8`, `name=ws2812_drv`）、`ws2812_fail_v3.mdl`（`456B`, `0x61D35E81`, `name=ws2812_drv`）。
+  - 新增 [test_k5_9h_l1_k01_and_cleanup.py](../mdl/tools/harness/test_k5_9h_l1_k01_and_cleanup.py) **6/6 PASS**（覆盖 K5.9-G 实板 `before`/`after` 原串通过、19 类 K01 反例拒收、7 类 `touch_led` 反例拒收、L1 `k01` 与驱动链失败后具名逆序清理与错误暴露、6 模块源码宏与二进制头反例）。
+  - 全量 Harness Python 离线回归：**134/134 PASS**（18 套件，含 `test_k5_6e_hil_scripts` 与 `test_k5_7e_hil_bytestream_sim` 全链 L0–L3 模拟通过）。
+- **未验证项**：
+  - **`HIL_L1_NOT_RUN_ON_BOARD`**：本轮严格离线，未连接设备、未刷写、未在实板 `COM7` 执行修正后的完整 L1–L3（§43 仅验证过 `28cef87` 的 L0 与 `k01_bench` 局部加载，完整 L1 驱动热替换与失败回滚仍待授权实板运行）。

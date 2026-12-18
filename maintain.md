@@ -642,6 +642,11 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-19 antigravity（K5.9-H 离线修正 L1 `k01`/`touch_led` 严格判据、失败具名清理与 RV32 模块构建）
+
+- **修正 L1 成功判据与中途失败具名清理（零固件改动）**：依据 §43 与 `docs/evidence/k59g_s31_hil_summary.json`，在 `hil_common.py` 新增 `validate_k01_command_output()`（严格校验单行 `K01_DYN:`、`trials`、`fail=0`、单调正周期、`cmd_ret == p50 > 0`，拒绝 `cmd_ret=0`/负值/重复/截断/失配）与 `validate_touch_led_command_output()`；更新 `run_hil_l1.py` 接入严格判据、`ws2812_fail_v3` `-42/rolled back` 校验、`deferred_reclaim` 零基线及异常路径逆序具名 RAM-only 清理（禁空名全卸与 `--forget`）；新增可复现离线构建器 `build_l1_rv32_modules.py`（6/6 L1 RV32 `.mdl` 实编与头/CRC 校验通过）。
+- **离线回归与边界**：同步对齐 `test_k5_6e_hil_scripts.py` 行为孪生体并新增 `test_k5_9h_l1_k01_and_cleanup.py`（**6/6 PASS**），全量 Python 回归 **134/134 PASS**；严格离线，未碰设备、未改固件或 `.agents/`，完整实板 L1–L3 仍待授权实测（`HIL_L1_NOT_RUN_ON_BOARD`），详见 `docs/mdl_audit.md` §44。
+
 ### 2026-12-19 Codex（K5.9-G 实板）
 
 - 新内核 L0 17/17，K01 自动保存至实板生效 5/5 低于 2 秒，详见审计 §43。完整 L1 尚未执行。

@@ -448,7 +448,17 @@ FORBIDDEN_CONSOLE_PATTERNS = [
     re.compile(r"unknown\s+command", re.IGNORECASE),
     re.compile(r"not\s+supported", re.IGNORECASE),
     re.compile(r"^\s*error\s*:", re.IGNORECASE | re.MULTILINE),
+    re.compile(r"K01_DYN_ERR\s*:", re.IGNORECASE),
 ]
+
+K01_DYN_LINE_RE = re.compile(
+    r"^K01_DYN:\s+trials=(?P<trials>\d+)\s+fail=(?P<fail>\d+)\s+"
+    r"cyc\(min=(?P<min>\d+)\s+p50=(?P<p50>\d+)\s+p95=(?P<p95>\d+)\s+max=(?P<max>\d+)\)\s+"
+    r"runs=(?P<runs>\d+)$"
+)
+CMD_RET_LINE_RE = re.compile(r"^cmd_ret=(?P<ret>-?\d+)$")
+TOUCH_LED_OK_MARKER = "[app_touch_led] synced touch -> led.rgb ok"
+TOUCH_LED_FAIL_MARKER = "[app_touch_led] led.rgb call failed"
 
 
 class ProtocolError(RuntimeError):
@@ -635,8 +645,7 @@ def parse_slots_summary(raw: str) -> dict[str, int] | None:
     }
 
 
-def validate_console_command_output(cmd: str, raw: str) -> tuple[bool, str]:
-    """Validate console command output for completeness, absence of errors, and exact semantics."""
+def _check_base_console_output(cmd: str, raw: str) -> tuple[bool, str]:
     if not isinstance(raw, str) or not raw.strip():
         return False, f"empty response for '{cmd}'"
     if not raw.rstrip().endswith(">"):
@@ -645,8 +654,168 @@ def validate_console_command_output(cmd: str, raw: str) -> tuple[bool, str]:
         m = pat.search(raw)
         if m:
             return False, f"forbidden error text in '{cmd}' response: {m.group(0)!r}"
+    return True, "ok"
 
-    c = cmd.strip().split()[0]
+
+def validate_k01_command_output(
+    raw: str,
+    *,
+    expected_trials: int = 100,
+) -> tuple[bool, str, dict[str, int] | None]:
+    """Strictly validate real `k01_bench` console output against hardware semantics.
+
+    Real `k01_bench/module.c` logs:
+      K01_DYN: trials=<T> fail=0 cyc(min=<MIN> p50=<P50> p95=<P95> max=<MAX>) runs=<R>
+    and returns `(fail == 0) ? (int)c_p50 : -1`, printed by kernel as:
+      cmd_ret=<P50>
+      >
+
+    Rejects fake `cmd_ret=0`, negative return codes, `fail != 0`, wrong `trials`,
+    non-monotonic or zero cycles, `cmd_ret != p50`, duplicate/truncated lines,
+    or out-of-order output.
+    """
+    ok_base, reason_base = _check_base_console_output("k01", raw)
+    if not ok_base:
+        return False, reason_base, None
+
+    k01_matches: list[tuple[int, re.Match[str]]] = []
+    ret_matches: list[tuple[int, re.Match[str]]] = []
+    lines = [ln.strip() for ln in raw.splitlines()]
+
+    for idx, s in enumerate(lines):
+        if not s or s == ">":
+            continue
+        if s.startswith("K01_DYN"):
+            m = K01_DYN_LINE_RE.match(s)
+            if not m:
+                return False, f"malformed or truncated K01_DYN line: {s!r}", None
+            k01_matches.append((idx, m))
+            continue
+        if s.startswith("cmd_ret"):
+            m = CMD_RET_LINE_RE.match(s)
+            if not m:
+                return False, f"malformed or truncated cmd_ret line: {s!r}", None
+            ret_matches.append((idx, m))
+            continue
+
+    if len(k01_matches) == 0:
+        return False, "'k01' output missing strict 'K01_DYN: trials=... fail=... cyc(...) runs=...' line", None
+    if len(k01_matches) > 1:
+        return False, f"'k01' output contains duplicate K01_DYN lines ({len(k01_matches)})", None
+    if len(ret_matches) == 0:
+        return False, "'k01' output missing 'cmd_ret=<int>' line", None
+    if len(ret_matches) > 1:
+        return False, f"'k01' output contains duplicate cmd_ret lines ({len(ret_matches)})", None
+
+    k01_idx, km = k01_matches[0]
+    ret_idx, rm = ret_matches[0]
+    if k01_idx >= ret_idx:
+        return False, "'k01' output out of order: K01_DYN line must precede cmd_ret line", None
+
+    parsed = {
+        "trials": int(km.group("trials")),
+        "fail": int(km.group("fail")),
+        "min": int(km.group("min")),
+        "p50": int(km.group("p50")),
+        "p95": int(km.group("p95")),
+        "max": int(km.group("max")),
+        "runs": int(km.group("runs")),
+        "cmd_ret": int(rm.group("ret")),
+    }
+
+    if parsed["trials"] != expected_trials:
+        return (
+            False,
+            f"'k01' trials mismatch: expected {expected_trials}, got {parsed['trials']}",
+            parsed,
+        )
+    if parsed["fail"] != 0:
+        return False, f"'k01' reported non-zero fail={parsed['fail']}", parsed
+    if parsed["runs"] < 1:
+        return False, f"'k01' reported illegal runs={parsed['runs']} (must be >= 1)", parsed
+    if parsed["min"] <= 0 or parsed["p50"] <= 0:
+        return (
+            False,
+            f"'k01' cycles must be strictly positive (min={parsed['min']}, p50={parsed['p50']})",
+            parsed,
+        )
+    if not (parsed["min"] <= parsed["p50"] <= parsed["p95"] <= parsed["max"]):
+        return (
+            False,
+            f"'k01' cycles non-monotonic: min={parsed['min']} p50={parsed['p50']} "
+            f"p95={parsed['p95']} max={parsed['max']}",
+            parsed,
+        )
+    if parsed["cmd_ret"] <= 0:
+        return (
+            False,
+            f"'k01' cmd_ret must be positive p50 cycle count, got cmd_ret={parsed['cmd_ret']}",
+            parsed,
+        )
+    if parsed["cmd_ret"] > 0x7FFFFFFF:
+        return False, f"'k01' cmd_ret exceeds signed 32-bit int: {parsed['cmd_ret']}", parsed
+    if parsed["cmd_ret"] != parsed["p50"]:
+        return (
+            False,
+            f"'k01' cmd_ret ({parsed['cmd_ret']}) != K01_DYN p50 ({parsed['p50']})",
+            parsed,
+        )
+    return True, "ok", parsed
+
+
+def validate_touch_led_command_output(raw: str) -> tuple[bool, str, dict[str, int] | None]:
+    """Strictly validate real `app_touch_led_demo` (`touch_led`) console output."""
+    ok_base, reason_base = _check_base_console_output("touch_led", raw)
+    if not ok_base:
+        return False, reason_base, None
+
+    ok_indices: list[int] = []
+    ret_matches: list[tuple[int, re.Match[str]]] = []
+    lines = [ln.strip() for ln in raw.splitlines()]
+
+    for idx, s in enumerate(lines):
+        if not s or s == ">":
+            continue
+        if TOUCH_LED_FAIL_MARKER in s or "call failed" in s.lower():
+            return False, f"'touch_led' reported failure marker: {s!r}", None
+        if s == TOUCH_LED_OK_MARKER:
+            ok_indices.append(idx)
+            continue
+        if s.startswith("cmd_ret"):
+            m = CMD_RET_LINE_RE.match(s)
+            if not m:
+                return False, f"malformed or truncated cmd_ret line: {s!r}", None
+            ret_matches.append((idx, m))
+            continue
+
+    if len(ok_indices) == 0:
+        return False, f"'touch_led' output missing expected log line {TOUCH_LED_OK_MARKER!r}", None
+    if len(ok_indices) > 1:
+        return False, f"'touch_led' output contains duplicate success markers ({len(ok_indices)})", None
+    if len(ret_matches) == 0:
+        return False, "'touch_led' output missing 'cmd_ret=0' line", None
+    if len(ret_matches) > 1:
+        return False, f"'touch_led' output contains duplicate cmd_ret lines ({len(ret_matches)})", None
+
+    ret_idx, rm = ret_matches[0]
+    if ok_indices[0] >= ret_idx:
+        return False, "'touch_led' success marker must precede cmd_ret line", None
+
+    cmd_ret = int(rm.group("ret"))
+    parsed = {"cmd_ret": cmd_ret}
+    if cmd_ret != 0:
+        return False, f"'touch_led' returned non-zero cmd_ret={cmd_ret}", parsed
+    return True, "ok", parsed
+
+
+def validate_console_command_output(cmd: str, raw: str) -> tuple[bool, str]:
+    """Validate console command output for completeness, absence of errors, and exact semantics."""
+    ok_base, reason_base = _check_base_console_output(cmd, raw)
+    if not ok_base:
+        return False, reason_base
+
+    parts = cmd.strip().split()
+    c = parts[0]
     if c == "mem":
         patterns = [
             r"iram_exec:\s+free=\d+B\s+largest=\d+B\s+total=\d+B",
@@ -691,6 +860,22 @@ def validate_console_command_output(cmd: str, raw: str) -> tuple[bool, str]:
     elif c == "hb":
         if not re.search(r"hb_1khz:\s+ticks=\d+\s+min=\d+us\s+max=\d+us\s+over_1100us=\d+", raw):
             return False, "'hb' output missing 'hb_1khz: ticks=... min=... max=... over_1100us=...'"
+    elif c == "k01":
+        expected_trials = 100
+        if len(parts) >= 2:
+            try:
+                req = int(parts[1], 10)
+                if 4 <= req <= 200:
+                    expected_trials = req
+            except ValueError:
+                pass
+        ok_k01, reason_k01, _ = validate_k01_command_output(raw, expected_trials=expected_trials)
+        if not ok_k01:
+            return False, reason_k01
+    elif c == "touch_led":
+        ok_tl, reason_tl, _ = validate_touch_led_command_output(raw)
+        if not ok_tl:
+            return False, reason_tl
 
     return True, "ok"
 
