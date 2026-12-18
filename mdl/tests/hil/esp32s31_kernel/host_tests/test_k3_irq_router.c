@@ -21,7 +21,12 @@ static int  mock_arm_timer(int r, uint32_t p, void *ctx)            { (void)r; (
 static void mock_disarm_timer(int r, void *ctx)                     { (void)r; (void)ctx; s_timer_armed--; }
 static int  mock_arm_dma(int r, uint8_t ch, void *ctx)              { (void)r; (void)ch; (void)ctx; s_dma_armed++; return 0; }
 static void mock_disarm_dma(int r, uint8_t ch, void *ctx)           { (void)r; (void)ch; (void)ctx; s_dma_armed--; }
-static void mock_wake_isr(int r, mdl_inst_id_t inst, void *ctx)     { (void)r; (void)inst; (void)ctx; s_wake_calls++; }
+static void mock_wake_isr(int r, mdl_inst_id_t inst, bool *out_hpw, void *ctx)
+{
+    (void)r; (void)inst; (void)ctx;
+    if (out_hpw) *out_hpw = true;
+    s_wake_calls++;
+}
 
 static void init_router(void)
 {
@@ -47,8 +52,9 @@ static void test_01_gpio_irq_two_stage_and_conflict(void)
 
     assert(mdl_irq_router_attach_gpio(m2, 2, MDL_EDGE_FALLING, MDL_IRQ_BP_DROP_NEWEST, 4) == MDL_IRQ_INVALID_HANDLE);
 
-    assert(mdl_irq_router_top_half_isr(h, 123000u, 1u));
-    assert(mdl_irq_router_top_half_isr(h, 125000u, 0u));
+    bool hpw = false;
+    assert(mdl_irq_router_top_half_isr(h, 123000u, 1u, &hpw) && hpw);
+    assert(mdl_irq_router_top_half_isr(h, 125000u, 0u, &hpw) && hpw);
     assert(s_wake_calls == 2);
 
     mdl_inst_id_t owner = MDL_INST_INVALID;
@@ -74,7 +80,7 @@ static void test_02_timer_coalescing_and_min_period_guard(void)
     assert(ht >= 0 && s_timer_armed == 1);
 
     for (uint32_t i = 1; i <= 5; i++) {
-        assert(mdl_irq_router_top_half_isr(ht, i * 10000u, i));
+        assert(mdl_irq_router_top_half_isr(ht, i * 10000u, i, NULL));
     }
     mdl_irq_stats_t st;
     assert(mdl_irq_router_get_stats(ht, &st) == 0);
@@ -96,8 +102,8 @@ static void test_03_dma_backpressure_drop_oldest_vs_newest(void)
     assert(h_old >= 0 && h_new >= 0 && s_dma_armed == 2);
 
     for (uint32_t i = 1; i <= 4; i++) {
-        mdl_irq_router_top_half_isr(h_old, i * 100u, i);
-        mdl_irq_router_top_half_isr(h_new, i * 100u, i);
+        mdl_irq_router_top_half_isr(h_old, i * 100u, i, NULL);
+        mdl_irq_router_top_half_isr(h_new, i * 100u, i, NULL);
     }
 
     mdl_inst_id_t owner = MDL_INST_INVALID;

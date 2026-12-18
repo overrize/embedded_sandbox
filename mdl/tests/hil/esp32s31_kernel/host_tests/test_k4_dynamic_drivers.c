@@ -251,7 +251,7 @@ int main(void)
     assert(app_init(&s_ext.base) == 0);
 
     /* 4. Fire K3 hardware timer Top Half -> Bottom Half runs gt1151_event() -> reads x=400,y=240! */
-    assert(mdl_irq_router_top_half_isr(s_timer_irq, 20000u, 1u));
+    assert(mdl_irq_router_inject_simulated(s_timer_irq, 20000u, 1u));
     mdl_inst_id_t owner = MDL_INST_INVALID;
     mdl_event_t ev;
     assert(mdl_irq_router_pop_event(s_timer_irq, &owner, &ev) && mdl_inst_eq(owner, gt_inst));
@@ -287,7 +287,7 @@ int main(void)
     /* Update touch to x=80, y=400 -> R=25, G=212, B=180; app transparently re-acquires & sends RGB order! */
     s_gt1151_status = 0x81u;
     s_gt1151_xy[0] = 80; s_gt1151_xy[1] = 0; s_gt1151_xy[2] = 0x90u; s_gt1151_xy[3] = 0x01u;
-    assert(mdl_irq_router_top_half_isr(s_timer_irq, 40000u, 1u));
+    assert(mdl_irq_router_inject_simulated(s_timer_irq, 40000u, 1u));
     assert(mdl_irq_router_pop_event(s_timer_irq, &owner, &ev));
     s_cur_inst = gt_inst;
     assert(gt1151_event(&s_ext.base, &ev) == 0);

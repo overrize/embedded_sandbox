@@ -309,3 +309,29 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   - **实际固件编译（`BUILD_PASS`）**：
     - `esp32s31_kernel.bin` 编译通过：`279,840 B (273.28 KiB <= 350 KiB)`。
   - **真机验证（`BLOCKED`）**：等待 K5.5 完成后统一申请 `COM7` 刷写授权。
+
+---
+
+## 14. K5.4 IRQ 与 DMA 真实能力核查及在途中断生命周期（2026-12-18）
+
+- **源码审查与能力定性**：
+  - **已修复缺陷**：原 `mdl_bus_esp.c:167` 在 `rmt_tx_wait_all_done()` 返回后从**任务上下文**调用 `mdl_irq_esp_notify_dma_done_isr()`，进而触发 `portENTER_CRITICAL_ISR` + `xTaskNotifyFromISR` + `portYIELD_FROM_ISR`，且错误混记为硬件 DMA 中断。同时原 `timer_top_half_isr()` 在 IDF `bool` 回调内直接调用 `portYIELD_FROM_ISR()` 而返回 `false`。
+  - **严格三源分离**：在 [mdl_irq_api.h](../mdl/host/mdl_irq_api.h) 与 [mdl_irq_router.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_irq_router.c) 引入 `mdl_irq_origin_t` 与独立分账计数器（`hw_isr_fired` / `task_notify_fired` / `sim_fired` / `last_origin`），并在 `irqs` 控制台输出中明确拆分：
+    1. **硬件 ISR Top-Half（`MDL_IRQ_ORIGIN_HW_ISR`）**：`mdl_irq_router_top_half_isr()`（仅限真硬件 ISR，`IRQ_LOCK_ISR` + `wake_bottom_half_isr`）。接入 ESP-IDF RMT 真硬件发射完成 ISR 回调 `rmt_tx_register_event_callbacks(.on_trans_done = rmt_hw_tx_done_isr)`（`IRAM_ATTR`）并加 `xPortInIsrContext()` 运行期硬屏障。**诚实定性**：当前 RMT 通道未启用独立 GDMA（`with_dma=0`），`rmt_hw_tx_done_isr` 属于**外设硬件 TX-done ISR**，待上板实测验证；绝不再将任何任务上下文通知宣称为已验证的硬件 DMA IRQ。
+    2. **任务上下文完成通知（`MDL_IRQ_ORIGIN_TASK_NOTIFY`）**：`mdl_irq_router_notify_from_task()` / `mdl_irq_esp_notify_task_done()`，使用非 ISR 临界区与 `xTaskNotify()`，**零 `*FromISR` 调用**，永不计入 `hw_isr_fired`。
+    3. **模拟事件注入（`MDL_IRQ_ORIGIN_SIMULATED`）**：`mdl_irq_router_inject_simulated()`，供宿主机模拟测试使用。
+  - **全量 `*FromISR` 调用点审查表**（`mdl/tests/hil/esp32s31_kernel/main/`）：
+    | 调用点 | API | 调用链与上下文 | 结论 |
+    | --- | --- | --- | --- |
+    | `mdl_irq_esp.c:38` | `xTaskNotifyFromISR` | `wake_bh_from_isr` ← `mdl_irq_router_top_half_isr` ← `gpio_top_half_isr` / `timer_top_half_isr` / `rmt_hw_tx_done_isr`（硬件 ISR，带 `xPortInIsrContext()` 校验） | 合法 ISR 上下文 |
+    | `mdl_irq_esp.c:67` | `portYIELD_FROM_ISR` | 仅在 `gpio_top_half_isr`（`void` 签名）中按 `hpw` 条件调用；`gptimer` 与 `rmt` 回调规范返回 `bool hpw` | 合法 ISR 上下文 |
+    | `mdl_irq_router.c:10-11` | `portENTER/EXIT_CRITICAL_ISR` | 仅由 `mdl_irq_router_top_half_isr` 调用；所有任务态路径均改用 `portENTER/EXIT_CRITICAL` | 合法 ISR 上下文 |
+    | `mdl_bus_esp.c` | （已删除旧误用） | 任务上下文仅调用 `rmt_transmit` / `rmt_tx_wait_all_done`；无任何 `*FromISR` 调用 | 缺陷已关闭 |
+- **验证分级（严格区分）**：
+  - **源码检查**：全量 grep 确认无任务上下文误调 `*FromISR` / `*_ISR` 路径。
+  - **主机模拟（`MOCK_PASS`）**：
+    - [test_k5_4_irq_lifecycle.c](../mdl/tests/hil/esp32s31_kernel/host_tests/test_k5_4_irq_lifecycle.c) **3/3 套件 ALL PASS**（三源独立计数与 ISR/Task 唤醒钩子隔离、在途中断与模块卸载/故障并发清空防串投、在途中断与同槽热替换及 `route_id` 复用零串代投递）。
+    - 既有回归 `test_k3_irq_router` (4/4)、`test_k4_dynamic_drivers`、`test_k5_1_tx_hotswap` **ALL PASS**。
+  - **实际固件编译（`BUILD_PASS`）**：
+    - `esp32s31_kernel.bin` 编译链接通过：`280,304 B (273.73 KiB <= 350 KiB)`。
+  - **真机验证（`BLOCKED`）**：硬件 GPIO / GPTimer / RMT `on_trans_done` ISR 实测待 K5.5 完成后申请 `COM7` 刷写授权。

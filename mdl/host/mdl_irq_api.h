@@ -5,15 +5,16 @@
 #include <stdint.h>
 
 /*
- * K3 Generic Two-Stage Dynamic Interrupt Router Contract.
+ * K3/K5.4 Generic Two-Stage Dynamic Interrupt Router Contract.
  *
- * Isolation invariant:
- *   - Host exclusively owns all hardware ISR vectors (GPIO / Hardware Timer / DMA).
+ * Isolation & Provenance Invariants:
+ *   - Host exclusively owns all hardware ISR vectors (GPIO / Hardware Timer / Peripheral/DMA).
  *   - Untrusted module code NEVER executes in ISR context.
- *   - Top Half (host IRAM ISR): identifies IRQ source, captures timestamp, clears
- *     hardware status, pushes event with coalescing/backpressure, wakes module.
- *   - Bottom Half (module K1 worker task): executes module_event() under watchdog
- *     and synchronous trap recovery.
+ *   - Event origins are strictly separated into:
+ *       1. MDL_IRQ_ORIGIN_HW_ISR      : Verified hardware ISR context
+ *       2. MDL_IRQ_ORIGIN_TASK_NOTIFY : Non-ISR task-context notification (NEVER labeled HW DMA IRQ!)
+ *       3. MDL_IRQ_ORIGIN_SIMULATED   : Host test / diagnostic event injection
+ *   - Bottom Half runs in module K1 worker task under watchdog & 4-way trap classification.
  */
 
 typedef enum {
@@ -21,6 +22,13 @@ typedef enum {
     MDL_IRQ_SRC_TIMER = 2,
     MDL_IRQ_SRC_DMA   = 3,
 } mdl_irq_source_t;
+
+typedef enum {
+    MDL_IRQ_ORIGIN_NONE        = 0,
+    MDL_IRQ_ORIGIN_HW_ISR      = 1, /* Real hardware ISR top-half (GPIO/GPTimer/RMT-TX-done ISR) */
+    MDL_IRQ_ORIGIN_TASK_NOTIFY = 2, /* Task-context completion notify (NO *FromISR API!) */
+    MDL_IRQ_ORIGIN_SIMULATED   = 3, /* Simulated injection (host mock / test harness) */
+} mdl_irq_origin_t;
 
 typedef enum {
     MDL_IRQ_BP_DROP_NEWEST = 0, /* Reject incoming event when queue full */
@@ -37,11 +45,15 @@ typedef int32_t mdl_irq_handle_t;
 #define MDL_IRQ_INVALID_HANDLE (-1)
 
 typedef struct {
-    uint32_t fired;       /* Total Top-Half ISR fires */
-    uint32_t delivered;   /* Dispatched to Bottom-Half module_event() */
-    uint32_t merged;      /* Coalesced events absorbed while pending */
-    uint32_t dropped;     /* Dropped due to queue backpressure */
-    uint32_t last_ts_us;  /* Timestamp (low 32-bit us) of most recent Top Half */
+    uint32_t fired;             /* Total events accepted across all origins */
+    uint32_t hw_isr_fired;      /* Verified hardware ISR fires ONLY */
+    uint32_t task_notify_fired; /* Non-ISR task-context completion notifications */
+    uint32_t sim_fired;         /* Simulated test injections */
+    uint32_t delivered;         /* Dispatched to Bottom-Half module_event() */
+    uint32_t merged;            /* Coalesced events absorbed while pending */
+    uint32_t dropped;           /* Dropped due to queue backpressure */
+    uint32_t last_ts_us;        /* Timestamp (low 32-bit us) of most recent event */
+    uint8_t  last_origin;       /* mdl_irq_origin_t of most recent event */
 } mdl_irq_stats_t;
 
 typedef struct mdl_irq_api {
@@ -53,7 +65,7 @@ typedef struct mdl_irq_api {
     mdl_irq_handle_t (*attach_timer)(uint32_t period_us,
                                      mdl_irq_backpressure_t policy, uint16_t queue_depth);
 
-    /* Attach DMA / peripheral transfer completion channel (0..3). */
+    /* Attach peripheral/DMA transfer completion channel (0..3). */
     mdl_irq_handle_t (*attach_dma)(uint8_t dma_channel,
                                    mdl_irq_backpressure_t policy, uint16_t queue_depth);
 

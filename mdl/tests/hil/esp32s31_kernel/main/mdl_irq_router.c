@@ -217,23 +217,28 @@ int mdl_irq_router_get_stats(mdl_irq_handle_t handle, mdl_irq_stats_t *out_stats
     return 0;
 }
 
-bool IRQ_IRAM mdl_irq_router_top_half_isr(int route_id, uint32_t ts_us, uint32_t aux_val)
+/* Shared lock-held ring push helper (IRAM-safe, zero OS calls). */
+static bool IRQ_IRAM push_event_locked(irq_route_t *r, int route_id,
+                                       uint32_t ts_us, uint32_t aux_val,
+                                       mdl_irq_origin_t origin,
+                                       bool *out_should_wake,
+                                       mdl_inst_id_t *out_owner_inst)
 {
-    if (route_id < 0 || route_id >= MDL_IRQ_MAX_ROUTES) return false;
-
-    bool should_wake = false;
-    mdl_inst_id_t owner_inst = MDL_INST_INVALID;
-
-    IRQ_LOCK_ISR();
-    irq_route_t *r = &s_routes[route_id];
     if (!r->active) {
-        IRQ_UNLOCK_ISR();
         return false;
     }
 
     r->stats.fired++;
-    r->stats.last_ts_us = ts_us;
-    owner_inst = r->owner_inst;
+    if (origin == MDL_IRQ_ORIGIN_HW_ISR) {
+        r->stats.hw_isr_fired++;
+    } else if (origin == MDL_IRQ_ORIGIN_TASK_NOTIFY) {
+        r->stats.task_notify_fired++;
+    } else if (origin == MDL_IRQ_ORIGIN_SIMULATED) {
+        r->stats.sim_fired++;
+    }
+    r->stats.last_ts_us  = ts_us;
+    r->stats.last_origin = (uint8_t)origin;
+    *out_owner_inst = r->owner_inst;
 
     uint8_t evt_src = MDL_EVT_SRC_GPIO_IRQ;
     if (r->source == MDL_IRQ_SRC_TIMER) evt_src = MDL_EVT_SRC_TIMER_IRQ;
@@ -245,35 +250,82 @@ bool IRQ_IRAM mdl_irq_router_top_half_isr(int route_id, uint32_t ts_us, uint32_t
         r->ring[last].cycles = ts_us;
         r->ring[last].payload = aux_val;
         r->stats.merged++;
-    } else {
-        if (r->count >= r->cap) {
-            if (r->policy == MDL_IRQ_BP_DROP_OLDEST) {
-                r->head = (uint16_t)((r->head + 1u) % r->cap);
-                r->count--;
-                r->stats.dropped++;
-            } else {
-                r->stats.dropped++;
-                IRQ_UNLOCK_ISR();
-                return false;
-            }
-        }
-        mdl_event_t *slot_ev = &r->ring[r->tail];
-        slot_ev->source    = evt_src;
-        slot_ev->id        = (uint8_t)(r->source == MDL_IRQ_SRC_TIMER ? (uint32_t)route_id : r->param);
-        slot_ev->coalesced = 1u;
-        slot_ev->payload   = aux_val;
-        slot_ev->tick_ms   = ts_us / 1000u;
-        slot_ev->cycles    = ts_us;
-        r->tail = (uint16_t)((r->tail + 1u) % r->cap);
-        r->count++;
-        should_wake = true;
+        *out_should_wake = false;
+        return true;
     }
+
+    if (r->count >= r->cap) {
+        if (r->policy == MDL_IRQ_BP_DROP_OLDEST) {
+            r->head = (uint16_t)((r->head + 1u) % r->cap);
+            r->count--;
+            r->stats.dropped++;
+        } else {
+            r->stats.dropped++;
+            *out_should_wake = false;
+            return false;
+        }
+    }
+
+    mdl_event_t *slot_ev = &r->ring[r->tail];
+    slot_ev->source    = evt_src;
+    slot_ev->id        = (uint8_t)(r->source == MDL_IRQ_SRC_TIMER ? (uint32_t)route_id : r->param);
+    slot_ev->coalesced = 1u;
+    slot_ev->payload   = aux_val;
+    slot_ev->tick_ms   = ts_us / 1000u;
+    slot_ev->cycles    = ts_us;
+    r->tail = (uint16_t)((r->tail + 1u) % r->cap);
+    r->count++;
+    *out_should_wake = true;
+    return true;
+}
+
+bool IRQ_IRAM mdl_irq_router_top_half_isr(int route_id, uint32_t ts_us, uint32_t aux_val, bool *out_hpw)
+{
+    if (out_hpw != NULL) *out_hpw = false;
+    if (route_id < 0 || route_id >= MDL_IRQ_MAX_ROUTES) return false;
+
+    bool should_wake = false;
+    mdl_inst_id_t owner_inst = MDL_INST_INVALID;
+
+    IRQ_LOCK_ISR();
+    bool accepted = push_event_locked(&s_routes[route_id], route_id, ts_us, aux_val,
+                                      MDL_IRQ_ORIGIN_HW_ISR, &should_wake, &owner_inst);
     IRQ_UNLOCK_ISR();
 
-    if (should_wake && s_hw.wake_bottom_half_isr != NULL) {
-        s_hw.wake_bottom_half_isr(route_id, owner_inst, s_hw.ctx);
+    if (accepted && should_wake && s_hw.wake_bottom_half_isr != NULL) {
+        bool hpw = false;
+        s_hw.wake_bottom_half_isr(route_id, owner_inst, &hpw, s_hw.ctx);
+        if (out_hpw != NULL) *out_hpw = hpw;
     }
-    return true;
+    return accepted;
+}
+
+static bool push_non_isr(int route_id, uint32_t ts_us, uint32_t aux_val, mdl_irq_origin_t origin)
+{
+    if (route_id < 0 || route_id >= MDL_IRQ_MAX_ROUTES) return false;
+
+    bool should_wake = false;
+    mdl_inst_id_t owner_inst = MDL_INST_INVALID;
+
+    IRQ_LOCK();
+    bool accepted = push_event_locked(&s_routes[route_id], route_id, ts_us, aux_val,
+                                      origin, &should_wake, &owner_inst);
+    IRQ_UNLOCK();
+
+    if (accepted && should_wake && s_hw.wake_bottom_half_task != NULL) {
+        s_hw.wake_bottom_half_task(route_id, owner_inst, s_hw.ctx);
+    }
+    return accepted;
+}
+
+bool mdl_irq_router_notify_from_task(int route_id, uint32_t ts_us, uint32_t aux_val)
+{
+    return push_non_isr(route_id, ts_us, aux_val, MDL_IRQ_ORIGIN_TASK_NOTIFY);
+}
+
+bool mdl_irq_router_inject_simulated(int route_id, uint32_t ts_us, uint32_t aux_val)
+{
+    return push_non_isr(route_id, ts_us, aux_val, MDL_IRQ_ORIGIN_SIMULATED);
 }
 
 bool mdl_irq_router_pop_event(int route_id, mdl_inst_id_t *out_owner_inst, mdl_event_t *out_evt)
@@ -302,7 +354,13 @@ void mdl_irq_router_on_inst_reclaim(mdl_inst_id_t inst)
         bool match = (s_routes[i].active && mdl_inst_eq(s_routes[i].owner_inst, inst));
         mdl_irq_source_t src = s_routes[i].source;
         uint32_t param = s_routes[i].param;
-        if (match) s_routes[i].active = false;
+        if (match) {
+            /* Mark inactive immediately so any in-flight ISR rejects new pushes. */
+            s_routes[i].active = false;
+            s_routes[i].count  = 0u;
+            s_routes[i].head   = 0u;
+            s_routes[i].tail   = 0u;
+        }
         IRQ_UNLOCK();
 
         if (match) {

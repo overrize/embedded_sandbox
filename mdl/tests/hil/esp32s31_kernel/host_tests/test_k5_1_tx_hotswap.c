@@ -436,7 +436,7 @@ int main(void)
     assert(sim_tx_load(2, "app_touch_led", app_init, app_cmd, NULL, false, NULL));
 
     /* Deliver one GT1151 timer event so touch sample is (400, 240, pressed=1) */
-    assert(mdl_irq_router_top_half_isr(s_timer_irq, 20000u, 1u));
+    assert(mdl_irq_router_inject_simulated(s_timer_irq, 20000u, 1u));
     mdl_inst_id_t owner = MDL_INST_INVALID;
     mdl_event_t ev;
     assert(mdl_irq_router_pop_event(s_timer_irq, &owner, &ev));
@@ -464,7 +464,7 @@ int main(void)
     /* 5. Update touch to (80, 400) -> consumer old handle gets STALE_HANDLE, re-acquires V2, succeeds! */
     s_gt_status = 0x81u;
     s_gt_xy[0] = 80; s_gt_xy[1] = 0; s_gt_xy[2] = 0x90u; s_gt_xy[3] = 0x01u;
-    assert(mdl_irq_router_top_half_isr(s_timer_irq, 40000u, 1u));
+    assert(mdl_irq_router_inject_simulated(s_timer_irq, 40000u, 1u));
     assert(mdl_irq_router_pop_event(s_timer_irq, &owner, &ev));
     s_cur = &s_active[1];
     assert(gt1151_event(&s_ext.base, &ev) == 0);
