@@ -888,3 +888,10 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   - 全量 Harness Python 离线回归：**125/125 PASS**（16 套件）。
 - **未验证项**：
   - **`HIL_NOT_RUN`**：新版 `backup_flash.ps1` 尚未在真实 `COM7` 设备上执行实机全量备份与实机 `factory`/`mdl_store` 读取收尾验证（现场运行中的旧脚本由 Codex 监护，其最终结果不在本离线提交中采集或声明）；固件与 `docs/evidence/preflight_report.json` / `k5_6_safe_boot_audit.json` 按约束保持未改动。
+
+## 40. K5.9-D ESP32-S31 原宿主实机备份与复位回读（2026-12-18）
+
+- 使用 6adde91 中的备份脚本。460800 读取 MAC 成功，第一段读取无响应。显式 115200 后读完 bootloader、partition_table、nvs、factory、mdl_store，共 1844 KiB。读取耗时合计 1445.5 秒，不含连接和校验。操作中应用暂停，结束后硬复位。这不是无复位热更新测试。后续 b7cc391 已将默认波特率改为 115200。
+- 分区表前 3072 字节与参考一致，factory 前 814848 字节与参考 SpringBoard BIN 一致。HIL 证据加载器复核设备身份、文件长度和哈希、分区表与 MDB1 通过。备份仅存于本机 .agents/backups/s31_20261218_194113/rom115200，包含 NVS，不入 Git。
+- 复位前后各 3 次 json 查询，旧宿主 ELF 前缀 fd12acd7f，Bank 0、seq 3。app_handwrite C7CE2CE1、app_rgb_lab 9E50EB8B、smart_pad F9C058DA 的运行状态均为 RUNNING，CRC 与备份一致，复位后心跳从 100757 增至 101954。未验证触屏等业务行为。
+- 用实际清单执行 factory 刷写与恢复脚本的 Dry-Run 均退出 0。未执行写入、擦除或真实恢复。新内核 HIL_NOT_RUN，端到端性能目标仍未验证。

@@ -642,6 +642,10 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-18 Codex（K5.9-D 真机备份）
+
+- COM7 以 115200 读取五段并核验，复位后三个应用均 RUNNING，详见 docs/mdl_audit.md §40。板载仍是旧 SpringBoard，未刷写新内核。
+
 ### 2026-12-18 antigravity（K5.9-C 离线修复 `backup_flash.ps1` 跨进程 ROM 连接波特率可靠性）
 
 - **关闭跨进程 `--no-stub`/`--before no-reset` 波特率失步根因**：基于实物现场证据（默认 `460800` 读 MAC 成功、后续跨进程 `no-reset read-flash` 报 `No serial data received`，显式 `-Baud 115200` 连续读完前三段并正在读 `factory`），修改 `docs/safe_boot/backup_flash.ps1` 默认 `-Baud` 为 `115200`，并在串口/建目录前增加 `ERR_UNSAFE_NO_RESET_BAUD`/`ERR_INVALID_BAUD`/`ERR_INVALID_PORT`/`ERR_INVALID_MIN_MODULES` 门控（全程锁定 `-b 115200`，完整保留 `-ConfirmBackup`、分区表与 SHA256/MDB1 校验）。
