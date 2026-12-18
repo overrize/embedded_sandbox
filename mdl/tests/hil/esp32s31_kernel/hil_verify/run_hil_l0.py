@@ -1,24 +1,23 @@
 #!/usr/bin/env python3
-"""K5.7-B Independent HIL L0 Acceptance Script (STRICT PURE READ-ONLY QUERY).
+"""K5.8-B Independent HIL L0 Acceptance Script (STRICT PURE READ-ONLY QUERY).
 
 L0 NEVER sends any MDLC write/load/persist/forget command. Persistence-write
 rejection testing lives in L1.
 
-Verifies:
-  1. Strict JSON schema (ALL mandatory fields present with exact types; zero empty defaults).
-  2. Kernel identity matches authorized build (`app_elf_sha256` matches expected ELF prefix).
-  3. Safe-boot flags strictly active (`safe_boot=True`, `auto_restore=False`, `persist_write=False`).
-  4. UART console commands (`mem`, `slots`, `services`, `irqs`, `hb`) pass strict semantic
-     validators (rejecting unknown command / error / not supported / truncated / empty).
-  5. All 3 persisted user apps readable in `mdl_store` AND cross-checked against backup
-     manifest (names, CRC32s, count, active_bank, seq) AND NOT executed (`slots == []`).
-  6. Memory baseline (IRAM/DRAM/DMA/PSRAM) & 1 kHz hardware heartbeat strictly increasing.
+Pre-serial fail-closed gate (enforced BEFORE opening UART/COM7 in CLI main()):
+  - Authorized 16-hex `expected_elf_sha256` required.
+  - In HIL mode, requires complete, verified production backup evidence
+    (`backup_sha256_manifest.json` + sibling `mdb1_verification.json` + all 5
+    authorized region files & SHA256 + `mdl_store` binary cross-check).
+    Compatible with both UTF-8 with BOM (Windows PowerShell 5.1) and UTF-8 without BOM.
+  - Refuses missing, duplicate, inconsistent, or skipped verification and NEVER
+    opens the serial port when evidence is missing or invalid.
+  - Retains independent MOCK mode (backup_manifest optional when mode == "MOCK").
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 import time
 from pathlib import Path
@@ -29,6 +28,7 @@ REPO_ROOT = SCRIPT_DIR.parents[4]
 sys.path.insert(0, str(SCRIPT_DIR))
 
 from hil_common import (  # noqa: E402
+    HEX16_RE,
     REQUIRED_USER_APPS,
     KernelSession,
     SerialKernelSession,
@@ -37,34 +37,48 @@ from hil_common import (  # noqa: E402
     git_head_info,
     new_run_id,
     snapshot_persisted,
+    validate_and_load_backup_evidence,
     validate_console_command_output,
     validate_kernel_json_schema,
 )
 
 
-def _load_backup_manifest_expectations(backup_manifest: Path) -> dict[str, Any]:
-    bm = json.loads(backup_manifest.read_text(encoding="utf-8"))
-    if not bm.get("mdb1_verified"):
-        raise RuntimeError(f"Backup manifest {backup_manifest} is not mdb1_verified=true")
-    summary = bm.get("mdb1_summary") or {}
-    # Load detailed per-module CRCs from sibling mdb1_verification.json if present
-    mdb1_path = backup_manifest.parent / "mdb1_verification.json"
-    mod_crcs: dict[str, str] = {}
-    if mdb1_path.exists():
-        mdata = json.loads(mdb1_path.read_text(encoding="utf-8"))
-        for m in mdata.get("active_modules", []):
-            if "name" in m and "crc32" in m:
-                mod_crcs[m["name"]] = m["crc32"].lower()
-    elif isinstance(summary.get("module_crcs"), dict):
-        mod_crcs = {k: str(v).lower() for k, v in summary["module_crcs"].items()}
-    return {
-        "device_mac": (bm.get("device_identity") or {}).get("mac", "").lower(),
-        "active_bank": summary.get("active_bank"),
-        "active_seq": summary.get("active_seq"),
-        "active_count": summary.get("active_count"),
-        "modules": list(summary.get("modules", [])),
-        "module_crcs": mod_crcs,
-    }
+def _load_backup_manifest_expectations(
+    backup_manifest: Path,
+    *,
+    expected_device_mac: str = "",
+) -> dict[str, Any]:
+    return validate_and_load_backup_evidence(
+        backup_manifest,
+        expected_device_mac=expected_device_mac,
+        verify_region_files=True,
+    )
+
+
+def validate_l0_preconditions(
+    *,
+    expected_elf_sha256: str,
+    backup_manifest: Path | None,
+    device_mac: str = "",
+    mode: str = "HIL",
+) -> dict[str, Any] | None:
+    """Offline pre-serial gate for L0. Must pass BEFORE opening COM7 in HIL mode."""
+    if mode not in ("HIL", "MOCK"):
+        raise RuntimeError(f"Unsupported L0 mode {mode!r}; expected 'HIL' or 'MOCK'")
+    if not isinstance(expected_elf_sha256, str) or not HEX16_RE.match(expected_elf_sha256):
+        raise RuntimeError(
+            f"L0 requires authorized 16-char hex expected_elf_sha256, got {expected_elf_sha256!r}"
+        )
+    if mode == "HIL" and backup_manifest is None:
+        raise RuntimeError(
+            "HIL L0 requires verified --backup-manifest (and sibling mdb1_verification.json + region backups)"
+        )
+    if backup_manifest is not None:
+        return _load_backup_manifest_expectations(
+            backup_manifest,
+            expected_device_mac=device_mac,
+        )
+    return None
 
 
 def run_l0(
@@ -81,11 +95,6 @@ def run_l0(
 ) -> StageReport:
     if not run_id:
         run_id = new_run_id()
-    bm_exp: dict[str, Any] | None = None
-    if backup_manifest is not None:
-        bm_exp = _load_backup_manifest_expectations(backup_manifest)
-        if not device_mac:
-            device_mac = bm_exp["device_mac"]
 
     rep = StageReport(
         stage="L0",
@@ -98,12 +107,35 @@ def run_l0(
     out_path = evidence_dir / "hil_l0_report.json"
 
     try:
-        if not expected_elf_sha256 or len(expected_elf_sha256) != 16:
-            raise RuntimeError(
-                f"L0 requires authorized 16-char expected_elf_sha256, got {expected_elf_sha256!r}"
+        bm_exp = validate_l0_preconditions(
+            expected_elf_sha256=expected_elf_sha256,
+            backup_manifest=backup_manifest,
+            device_mac=device_mac,
+            mode=mode,
+        )
+        if bm_exp is not None:
+            rep.device_mac = bm_exp["device_mac"]
+            rep.precondition_checked = (
+                f"BACKUP_VERIFIED(mac={bm_exp['device_mac']}, bank={bm_exp['active_bank']}, "
+                f"seq={bm_exp['active_seq']}, count={bm_exp['active_count']})"
             )
-        if mode == "HIL" and backup_manifest is None:
-            raise RuntimeError("HIL L0 requires --backup-manifest to cross-check mdl_store & device identity")
+            rep.record(
+                "backup_evidence_complete_and_verified",
+                True,
+                {
+                    "device_mac": bm_exp["device_mac"],
+                    "partition_table_verified": bm_exp["partition_table_verified"],
+                    "ref_partition_table_sha256": bm_exp["ref_partition_table_sha256"],
+                    "regions": sorted(bm_exp["regions"].keys()),
+                    "active_bank": bm_exp["active_bank"],
+                    "active_seq": bm_exp["active_seq"],
+                    "active_count": bm_exp["active_count"],
+                    "modules": bm_exp["modules"],
+                    "module_crcs": bm_exp["module_crcs"],
+                },
+            )
+        else:
+            rep.precondition_checked = "MOCK_INDEPENDENT_NO_BACKUP_MANIFEST"
 
         js0 = session.query_json()
         rep.log_raw("json_initial", js0)
@@ -148,15 +180,24 @@ def run_l0(
             ok_cmd, reason = validate_console_command_output(cmd, out)
             rep.record(f"uart_cmd_{cmd}_semantic_ok", ok_cmd, {"reason": reason, "raw": out.strip()})
 
-        # 4. Verify 3 persisted user apps readable, empty slots (not auto-executed), and match backup manifest
+        # 4. Verify 3 persisted user apps readable, unique, not auto-executed, and match backup evidence
         pmods = js0["persisted_modules"]
         pbank = js0["persist_bank"]
         persisted_names = [m["name"] for m in pmods]
+        dup_dev_names = sorted({nm for nm in persisted_names if persisted_names.count(nm) > 1})
         missing = [m for m in REQUIRED_USER_APPS if m not in persisted_names]
         rep.record(
             "persisted_3_apps_readable",
-            len(missing) == 0 and len(persisted_names) >= 3 and pbank["count"] == len(pmods),
-            {"found": persisted_names, "missing": missing, "persist_bank": pbank},
+            len(missing) == 0
+            and len(dup_dev_names) == 0
+            and len(persisted_names) >= len(REQUIRED_USER_APPS)
+            and pbank["count"] == len(pmods),
+            {
+                "found": persisted_names,
+                "duplicates": dup_dev_names,
+                "missing": missing,
+                "persist_bank": pbank,
+            },
         )
         rep.record(
             "empty_slots_no_auto_exec",
@@ -166,18 +207,39 @@ def run_l0(
 
         if bm_exp is not None:
             dev_crcs = {m["name"]: m["crc32"].lower() for m in pmods}
+            dev_sizes = {m["name"]: m["stored_bytes"] for m in pmods}
+            exp_crcs: dict[str, str] = bm_exp["module_crcs"]
+            exp_sizes: dict[str, int] = bm_exp["module_sizes"]
+
             bank_match = (
                 pbank["active_bank"] == bm_exp["active_bank"]
                 and pbank["seq"] == bm_exp["active_seq"]
                 and pbank["count"] == bm_exp["active_count"]
             )
-            names_match = sorted(persisted_names) == sorted(bm_exp["modules"])
-            crcs_match = True
+            no_dups = len(dup_dev_names) == 0 and len(bm_exp["modules"]) == len(set(bm_exp["modules"]))
+            names_match = (
+                no_dups
+                and len(persisted_names) == len(bm_exp["modules"])
+                and set(persisted_names) == set(bm_exp["modules"])
+                and set(exp_crcs.keys()) == set(bm_exp["modules"])
+            )
+            all_names = sorted(set(dev_crcs.keys()) | set(exp_crcs.keys()))
             crc_diffs: dict[str, Any] = {}
-            for mname, exp_crc in bm_exp["module_crcs"].items():
-                if dev_crcs.get(mname) != exp_crc:
-                    crcs_match = False
-                    crc_diffs[mname] = {"device": dev_crcs.get(mname), "backup": exp_crc}
+            size_diffs: dict[str, Any] = {}
+            checked_modules = 0
+            for mname in all_names:
+                checked_modules += 1
+                if dev_crcs.get(mname) != exp_crcs.get(mname):
+                    crc_diffs[mname] = {"device": dev_crcs.get(mname), "backup": exp_crcs.get(mname)}
+                if dev_sizes.get(mname) != exp_sizes.get(mname):
+                    size_diffs[mname] = {"device": dev_sizes.get(mname), "backup": exp_sizes.get(mname)}
+
+            crcs_match = (
+                checked_modules == bm_exp["active_count"]
+                and checked_modules >= len(REQUIRED_USER_APPS)
+                and len(crc_diffs) == 0
+                and len(size_diffs) == 0
+            )
             rep.record(
                 "mdl_store_matches_backup_manifest",
                 bank_match and names_match and crcs_match,
@@ -190,7 +252,9 @@ def run_l0(
                     },
                     "device_names": persisted_names,
                     "backup_names": bm_exp["modules"],
+                    "checked_modules": checked_modules,
                     "crc_diffs": crc_diffs,
+                    "size_diffs": size_diffs,
                 },
             )
 
@@ -227,15 +291,38 @@ def run_l0(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="K5.7-B HIL L0 Pure Read-Only Safe-Boot Acceptance")
+    ap = argparse.ArgumentParser(description="K5.8-B HIL L0 Pure Read-Only Safe-Boot Acceptance")
     ap.add_argument("--port", default="COM7")
     ap.add_argument("--baud", type=int, default=921600)
-    ap.add_argument("--expected-elf-sha256", required=True, help="Authorized 16-char ELF SHA256 prefix")
+    ap.add_argument("--expected-elf-sha256", required=True, help="Authorized 16-char hex ELF SHA256 prefix")
     ap.add_argument("--backup-manifest", type=Path, required=True, help="Verified backup_sha256_manifest.json")
+    ap.add_argument("--device-mac", default="", help="Optional expected ESP32-S31 MAC address")
     ap.add_argument("--run-id", default="")
     ap.add_argument("--evidence-dir", type=Path, default=REPO_ROOT / "docs" / "evidence" / "hil_runs")
     ap.add_argument("--hb-interval-s", type=float, default=1.0)
     args = ap.parse_args(argv)
+
+    run_id = args.run_id or new_run_id()
+    # Pre-serial fail-closed gate: NEVER open COM7 when evidence is missing or invalid!
+    try:
+        bm_exp = validate_l0_preconditions(
+            expected_elf_sha256=args.expected_elf_sha256,
+            backup_manifest=args.backup_manifest,
+            device_mac=args.device_mac,
+            mode="HIL",
+        )
+    except Exception as exc:
+        rep = StageReport(
+            stage="L0",
+            port=args.port,
+            mode="HIL",
+            run_id=run_id,
+            device_mac=args.device_mac,
+            git=git_head_info(REPO_ROOT),
+        )
+        rep.finalize(args.evidence_dir / "hil_l0_report.json", passed=False, error=str(exc))
+        print(f"[L0] passed=False run_id={run_id} checks=0 error={str(exc)!r}")
+        return 1
 
     sess = SerialKernelSession(port=args.port, baud=args.baud)
     try:
@@ -244,8 +331,10 @@ def main(argv: list[str] | None = None) -> int:
             args.evidence_dir,
             expected_elf_sha256=args.expected_elf_sha256,
             backup_manifest=args.backup_manifest,
-            run_id=args.run_id,
+            device_mac=(bm_exp["device_mac"] if bm_exp else args.device_mac),
+            run_id=run_id,
             port=args.port,
+            mode="HIL",
             hb_interval_s=args.hb_interval_s,
         )
     finally:

@@ -17,8 +17,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parents[4]
 sys.path.insert(0, str(SCRIPT_DIR))
 
-from hil_common import KernelSession, SerialKernelSession, new_run_id  # noqa: E402
-from run_hil_l0 import run_l0  # noqa: E402
+from hil_common import KernelSession, SerialKernelSession, StageReport, git_head_info, new_run_id  # noqa: E402
+from run_hil_l0 import run_l0, validate_l0_preconditions  # noqa: E402
 from run_hil_l1 import run_l1  # noqa: E402
 from run_hil_l2 import run_l2  # noqa: E402
 from run_hil_l3 import run_l3  # noqa: E402
@@ -118,6 +118,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--baud", type=int, default=921600)
     ap.add_argument("--expected-elf-sha256", required=True)
     ap.add_argument("--backup-manifest", type=Path, required=True)
+    ap.add_argument("--device-mac", default="")
     ap.add_argument("--run-id", default="")
     ap.add_argument("--max-stage", choices=STAGE_ORDER, default="L0")
     ap.add_argument("--authorize-l3-fault-injection", action="store_true")
@@ -126,6 +127,29 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--evidence-dir", type=Path, default=REPO_ROOT / "docs" / "evidence" / "hil_runs")
     args = ap.parse_args(argv)
 
+    run_id = args.run_id or new_run_id()
+    # Pre-serial fail-closed gate: NEVER open COM7 when backup/L0 evidence is missing or invalid!
+    try:
+        bm_exp = validate_l0_preconditions(
+            expected_elf_sha256=args.expected_elf_sha256,
+            backup_manifest=args.backup_manifest,
+            device_mac=args.device_mac,
+            mode="HIL",
+        )
+    except Exception as exc:
+        rep = StageReport(
+            stage="L0",
+            port=args.port,
+            mode="HIL",
+            run_id=run_id,
+            device_mac=args.device_mac,
+            git=git_head_info(REPO_ROOT),
+        )
+        rep.finalize(args.evidence_dir / "hil_l0_report.json", passed=False, error=str(exc))
+        print(f"[SUITE:L0] passed=False run_id={run_id} checks=0 error={str(exc)!r}")
+        print("[SUITE] Pre-serial evidence gate FAILED. Serial port was NOT opened.")
+        return 1
+
     sess = SerialKernelSession(port=args.port, baud=args.baud)
     try:
         res = run_staged_suite(
@@ -133,7 +157,8 @@ def main(argv: list[str] | None = None) -> int:
             args.evidence_dir,
             expected_elf_sha256=args.expected_elf_sha256,
             backup_manifest=args.backup_manifest,
-            run_id=args.run_id,
+            device_mac=(bm_exp["device_mac"] if bm_exp else args.device_mac),
+            run_id=run_id,
             max_stage=args.max_stage,
             authorize_l3=args.authorize_l3_fault_injection,
             modules_dir=args.modules_dir,

@@ -559,3 +559,28 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
     - 3 份分区表（`reference` / `kernel_normal` / `kernel_safe_boot`）逐字节一致，SHA256 `55aa485f09df5a8a2ff26ff318f32246dfd993ae3cd2d7f004344b37d0517d39`；
     - **缺口说明**：本次双模式构建于提交前完成（嵌入版本号为 `1c6938d-dirty`），且 `docs/evidence/preflight_report.json` 与 `docs/evidence/k5_6_safe_boot_audit.json` 仍保留前轮 `bf24693` 记录，待后续完成 REVIEW 第 2 项并统一进入最终预检时再执行干净重建与哈希刷新。
   - **真机验证**：`HIL_NOT_RUN`（禁止触碰串口/板卡，不得据此上板）。
+
+---
+
+## 27. K5.8-B Windows 备份清单与 HIL L0 证据链修复（2026-12-18）
+
+- **前轮复核阻断项闭环（`d6f10507b70145deac33c06d29b98dee` REVIEW 第 2 项）**：
+  1. **UTF-8 BOM 与无 BOM 兼容**（[hil_common.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/hil_common.py)）：
+     - 新增 `load_json_file()`（统一 `encoding="utf-8-sig"`），兼容 Windows `powershell.exe Set-Content -Encoding UTF8` 写出的 `EF BB BF` UTF-8 BOM 与无 BOM UTF-8，覆盖 `backup_sha256_manifest.json`、`mdb1_verification.json` 以及 `require_prior_stage()` 读取的阶段报告。
+  2. **按真实生产格式强制校验完整备份证据链**（`validate_and_load_backup_evidence()` / [run_hil_l0.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_l0.py)）：
+     - 校验 `device_identity`（`chip == "ESP32-S31"`、合法 6 字节 MAC、非空 `port` 及与显式 `--device-mac` 一致）；
+     - 校验 `partition_table_verified == true`、`ref_partition_table_sha256`（64-hex）以及 5 个固定授权分区（`bootloader`、`partition_table`、`nvs`、`factory`、`mdl_store`）无缺失、无重复、无越权，逐项校验 `offset`/`size`/`end`、磁盘文件存在、字节长度与 SHA256；
+     - 强制要求同目录 `mdb1_verification.json` 存在且 `ok == true`、`errors == []`、`size_bytes == 262144`、`file` 与 `mdl_store` 分区匹配，彻底关闭缺校验文件时 `module_crcs == {}` 跳过循环校验的漏洞；
+     - 三方交叉核对 `backup_sha256_manifest.json`、`mdb1_verification.json`（含 `banks[]`）与磁盘 256 KiB `mdl_store` 二进制的 `active_bank` / `active_seq` / `active_count`、每个模块名称与 `crc32`；
+     - 在 `run_l0()` 设备回读阶段对 `persisted_modules` 执行查重、必需应用检查以及与备份证据的双向全量名称/CRC32/`stored_bytes` 与 `persist_bank`（`active_bank`/`seq`/`count`）逐项核对；
+     - 保留 `MOCK` 独立模式（`mode="MOCK"` 允许 `backup_manifest=None`，但 `MOCK` 报告在 `HIL` 证据链中仍被严格拒收）。
+  3. **禁止在缺证据时开串口**：
+     - [run_hil_l0.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_l0.py)、[run_hil_suite.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_suite.py)、[run_hil_l1.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_l1.py)、[run_hil_l2.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_l2.py)、[run_hil_l3.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_l3.py) 的 CLI `main()` 全部改为在实例化 `SerialKernelSession` **之前**完成离线前置证据校验（`validate_l0_preconditions` / `require_prior_stage` / L3 授权检查）；失败即写失败报告并退出码 1，绝不打开 `COM7`。
+- **验证分级与未验证项**：
+  - **主机模拟与离线回归（`MOCK_PASS`）**：
+    - 新增 [test_k5_8b_backup_evidence_chain.py](../mdl/tools/harness/test_k5_8b_backup_evidence_chain.py)（**6/6 PASS**），直接调用 Windows `powershell.exe Set-Content -Encoding UTF8`（断言文件前缀 `EF BB BF`）与 `docs/safe_boot/mdb1_verify.py` 构造真实生产格式夹具及无 BOM 夹具，覆盖正例、MOCK 独立模式、30+ 项缺失/重复/不一致/篡改反例，以及 5 个 CLI 入口缺证据时 `SerialKernelSession` 调用次数严格为 0；
+    - 升级 [test_k5_6e_hil_scripts.py](../mdl/tools/harness/test_k5_6e_hil_scripts.py) 测试夹具为完整 5 分区 + 真实 MDB1 生产格式；
+    - 全量 **76/76 项 Python 离线回归测试**（9 套件）**ALL PASS**。
+  - **未验证项**：
+    - `HIL_NOT_RUN`：未实连 `COM7`、未执行真机只读备份、未刷写、未在真机执行 L0–L3；
+    - 本轮仅修改离线 Python 验证工具、测试与文档，未触碰固件 C 代码，故未重新执行 ESP-IDF 固件构建与 C 主机测试；`docs/evidence/preflight_report.json` 与 `docs/evidence/k5_6_safe_boot_audit.json` 仍保留 `1c6938d` 时的固件哈希记录，待统一最终预检阶段再做干净重建与刷新。

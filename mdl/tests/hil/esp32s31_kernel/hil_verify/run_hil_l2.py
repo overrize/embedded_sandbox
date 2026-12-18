@@ -196,6 +196,29 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--evidence-dir", type=Path, default=REPO_ROOT / "docs" / "evidence" / "hil_runs")
     args = ap.parse_args(argv)
 
+    # Pre-serial fail-closed gate: NEVER open COM7 when L1 HIL evidence is missing or invalid!
+    try:
+        require_prior_stage(
+            args.evidence_dir,
+            "L1",
+            expected_mode="HIL",
+            expected_run_id=args.run_id,
+            expected_device_mac=args.device_mac,
+            expected_elf_sha256=args.expected_elf_sha256,
+        )
+    except Exception as exc:
+        rep = StageReport(
+            stage="L2",
+            port=args.port,
+            mode="HIL",
+            run_id=args.run_id,
+            device_mac=args.device_mac,
+            git=git_head_info(REPO_ROOT),
+        )
+        rep.finalize(args.evidence_dir / "hil_l2_report.json", passed=False, error=str(exc))
+        print(f"[L2] passed=False run_id={args.run_id} checks=0 error={str(exc)!r}")
+        return 1
+
     sess = SerialKernelSession(port=args.port, baud=args.baud)
     try:
         rep = run_l2(

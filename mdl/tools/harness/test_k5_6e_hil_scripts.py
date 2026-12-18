@@ -6,6 +6,7 @@ emitting authentic firmware console formats and strict JSON schema.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import struct
 import sys
@@ -17,8 +18,12 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 HIL_DIR = REPO_ROOT / "mdl" / "tests" / "hil" / "esp32s31_kernel" / "hil_verify"
+SAFE_BOOT_DIR = REPO_ROOT / "docs" / "safe_boot"
 sys.path.insert(0, str(HIL_DIR))
+sys.path.insert(0, str(SAFE_BOOT_DIR))
 
+import mdb1_verify  # noqa: E402
+from hil_common import AUTHORIZED_BACKUP_REGIONS  # noqa: E402
 from run_hil_l0 import run_l0  # noqa: E402
 from run_hil_l1 import run_l1  # noqa: E402
 from run_hil_l2 import run_l2  # noqa: E402
@@ -29,8 +34,9 @@ AUTH_ELF_SHA = "deadbeef12345678"
 TEST_MAC = "aa:bb:cc:dd:ee:ff"
 
 
-def make_stub_mdl(name: str) -> bytes:
-    payload = b"\x13\x00\x00\x00" * 4
+def make_stub_mdl(name: str, payload: bytes | None = None) -> bytes:
+    if payload is None:
+        payload = (b"\x13\x00\x00\x00" * 4) + name.encode("ascii")
     crc = zlib.crc32(payload) & 0xFFFFFFFF
     hdr = bytearray(96)
     struct.pack_into("<IHHI", hdr, 0, 0x304C444D, 10, 2, crc)
@@ -39,33 +45,111 @@ def make_stub_mdl(name: str) -> bytes:
     return bytes(hdr) + payload
 
 
-def write_mock_backup_manifest(dirpath: Path, *, mac: str = TEST_MAC, seq: int = 3, crc_handwrite: str = "0x11111111") -> Path:
-    mdb1 = {
-        "ok": True,
-        "active_bank": 0,
-        "active_seq": seq,
-        "active_count": 3,
-        "active_modules": [
-            {"name": "app_handwrite", "crc32": crc_handwrite},
-            {"name": "app_rgb_lab", "crc32": "0x22222222"},
-            {"name": "smart_pad", "crc32": "0x33333333"},
-        ],
+def _build_mdb1_bank(seq: int, modules: list[bytes]) -> bytes:
+    body = bytearray()
+    for img in modules:
+        body += struct.pack("<I", len(img))
+        body += img
+        pad = ((len(img) + 3) & ~3) - len(img)
+        body += b"\x00" * pad
+    crc = zlib.crc32(body) & 0xFFFFFFFF
+    hdr = struct.pack("<5I", mdb1_verify.BANK_MAGIC, seq, len(modules), len(body), crc)
+    bank = bytearray(b"\xff" * mdb1_verify.BANK_SIZE)
+    bank[: len(hdr)] = hdr
+    bank[len(hdr) : len(hdr) + len(body)] = body
+    return bytes(bank)
+
+
+def _default_persisted_mdl_images() -> list[tuple[str, bytes]]:
+    return [
+        ("app_handwrite", make_stub_mdl("app_handwrite", b"\x11\x22\x33\x44" * 16)),
+        ("app_rgb_lab", make_stub_mdl("app_rgb_lab", b"\x55\x66\x77\x88" * 12)),
+        ("smart_pad", make_stub_mdl("smart_pad", b"\x99\xAA\xBB\xCC" * 20)),
+    ]
+
+
+def default_persisted_modules_meta() -> list[dict[str, Any]]:
+    out = []
+    for name, img in _default_persisted_mdl_images():
+        crc = struct.unpack_from("<I", img, 8)[0]
+        out.append({"name": name, "stored_bytes": len(img), "crc32": f"0x{crc:08X}"})
+    return out
+
+
+def write_mock_backup_manifest(
+    dirpath: Path,
+    *,
+    mac: str = TEST_MAC,
+    seq: int = 3,
+    crc_handwrite: str | None = None,
+    with_utf8_bom: bool = False,
+) -> Path:
+    """Create a production-format backup directory (5 region files + mdb1_verification.json + manifest)."""
+    images = _default_persisted_mdl_images()
+    if crc_handwrite is not None:
+        # Produce an authentic different payload for app_handwrite so binary, mdb1 report, and manifest stay consistent
+        # while differing from MockKernelSession's device readback CRC!
+        images = [
+            ("app_handwrite", make_stub_mdl("app_handwrite", b"\xDE\xAD\xBE\xEF" * 16)),
+            images[1],
+            images[2],
+        ]
+
+    b0 = _build_mdb1_bank(seq, [img for _, img in images])
+    b1 = b"\xff" * mdb1_verify.BANK_SIZE
+    store_bytes = b0 + b1
+
+    region_files = {
+        "bootloader": ("bootloader_0x2000.bin", b"\xAA" * AUTHORIZED_BACKUP_REGIONS["bootloader"]["size"]),
+        "partition_table": ("partition_table_0x8000.bin", b"\xAA\x50" + b"\xFF" * (AUTHORIZED_BACKUP_REGIONS["partition_table"]["size"] - 2)),
+        "nvs": ("nvs_0x9000.bin", b"\xFF" * AUTHORIZED_BACKUP_REGIONS["nvs"]["size"]),
+        "factory": ("factory_0x10000.bin", b"\xE9\x04\x02\x30" + b"\x00" * (AUTHORIZED_BACKUP_REGIONS["factory"]["size"] - 4)),
+        "mdl_store": ("mdl_store_0x190000.bin", store_bytes),
     }
-    (dirpath / "mdb1_verification.json").write_text(json.dumps(mdb1), encoding="utf-8")
+
+    regions_entries = []
+    for rname, spec in AUTHORIZED_BACKUP_REGIONS.items():
+        fname, rdata = region_files[rname]
+        rpath = dirpath / fname
+        rpath.write_bytes(rdata)
+        regions_entries.append(
+            {
+                "name": rname,
+                "offset": f"0x{spec['offset']:X}",
+                "end": f"0x{spec['offset'] + spec['size']:X}",
+                "size": spec["size"],
+                "file": fname,
+                "sha256": hashlib.sha256(rdata).hexdigest(),
+            }
+        )
+
+    store_path = dirpath / "mdl_store_0x190000.bin"
+    mdb1 = mdb1_verify.verify_mdl_store(store_path)
+    assert mdb1["ok"], mdb1
+    (dirpath / "mdb1_verification.json").write_text(
+        json.dumps(mdb1, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    ref_pt_sha = hashlib.sha256(region_files["partition_table"][1][:3072]).hexdigest()
     manifest = {
-        "schema_version": "k5.6-d-v1",
+        "schema_version": "k5.7-d-v1",
+        "timestamp_utc": "2026-12-18T00:00:00Z",
         "device_identity": {"chip": "ESP32-S31", "mac": mac, "port": "COM7"},
+        "partition_table_verified": True,
+        "ref_partition_table_sha256": ref_pt_sha,
         "mdb1_verified": True,
         "mdb1_summary": {
-            "active_bank": 0,
-            "active_seq": seq,
-            "active_count": 3,
-            "modules": ["app_handwrite", "app_rgb_lab", "smart_pad"],
+            "active_bank": mdb1["active_bank"],
+            "active_seq": mdb1["active_seq"],
+            "active_count": mdb1["active_count"],
+            "modules": mdb1["active_module_names"],
         },
-        "regions": [],
+        "regions": regions_entries,
     }
     p = dirpath / "backup_sha256_manifest.json"
-    p.write_text(json.dumps(manifest), encoding="utf-8")
+    enc = "utf-8-sig" if with_utf8_bom else "utf-8"
+    p.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding=enc)
     return p
 
 
@@ -92,11 +176,7 @@ class MockKernelSession:
         self.rpc_total = 0
         self.fault: dict[str, Any] | None = None
         self.mdlc_load_calls = 0
-        self.persisted_modules = [
-            {"name": "app_handwrite", "stored_bytes": 12400, "crc32": "0x11111111"},
-            {"name": "app_rgb_lab", "stored_bytes": 8200, "crc32": "0x22222222"},
-            {"name": "smart_pad", "stored_bytes": 14100, "crc32": "0x33333333"},
-        ]
+        self.persisted_modules = default_persisted_modules_meta()
 
     def close(self) -> None:
         pass

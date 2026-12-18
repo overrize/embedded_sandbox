@@ -642,6 +642,13 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-18 antigravity（K5.8-B Windows 备份清单 UTF-8 BOM 与 HIL L0 证据链修复）
+
+- **修复 Windows 备份清单 BOM 与 HIL L0 证据链（`d6f10507` REVIEW 第 2 项）**：仅改动离线验证工具、测试与文档（未改固件 C 代码、未触板）：
+  - `mdl/tests/hil/esp32s31_kernel/hil_verify/hil_common.py` 新增 `load_json_file()`（`utf-8-sig`，同时兼容 `powershell.exe Set-Content -Encoding UTF8` 带 BOM 与无 BOM JSON）及 `validate_and_load_backup_evidence()`，按真实生产格式强制校验 `device_identity`、`partition_table_verified`、`ref_partition_table_sha256`、5 个授权分区文件与 SHA256、同目录 `mdb1_verification.json`（禁止缺失时静默跳过 CRC 循环）及 `mdl_store` 二进制三方一致性（Bank/seq/数量/每模块名与 CRC，严拒缺失、重复、不一致）。
+  - `run_hil_l0.py` 强化设备 `persisted_modules` 查重与双向全量名/CRC/`stored_bytes` 比对，保留 `MOCK` 独立模式；`run_hil_l0.py`、`run_hil_suite.py`、`run_hil_l1.py`、`run_hil_l2.py`、`run_hil_l3.py` 全部改为在打开 `SerialKernelSession` 前执行离线前置校验，缺证据时绝不开串口。
+- **离线回归验证**：升级 `test_k5_6e_hil_scripts.py` 夹具为真实生产格式，新增 `mdl/tools/harness/test_k5_8b_backup_evidence_chain.py`（6/6 PASS，实测 PowerShell UTF-8 BOM `EF BB BF`、无 BOM、30+ 反例与 5 入口零开串口）；全量 Python 离线回归 **76/76 PASS**（`MOCK_PASS`）；未连板、未重编固件、未刷新 `preflight_report.json`（详见 `docs/mdl_audit.md` §27）。
+
 ### 2026-12-18 antigravity（K5.8-A ESP32-S31 Kernel 延迟回收表满所有权与卸载状态修复）
 
 - **修复延迟回收表满所有权丢失与卸载误报（`d6f10507` REVIEW 第 1 项）**：扩展 `mdl/tests/hil/esp32s31_kernel/main/mdl_reclaim_mgr.h/.c`，新增预留票据（`mdl_reclaim_reserve`/`cancel`/`retire_with_ticket`）与统一槽位退场/卸载/监督重试协调器（`mdl_reclaim_detach_and_retire_slot`、`mdl_reclaim_unload_named`、`mdl_reclaim_unload_all`、`mdl_reclaim_supervisor_retry_in_slot`）；同步改造 `mdl_kernel_rt.c` 与 `app_main.c`：

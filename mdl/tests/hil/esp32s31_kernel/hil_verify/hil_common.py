@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
@@ -19,18 +20,378 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Protocol
 
 REPO_ROOT_DEFAULT = Path(__file__).resolve().parents[5]
 MDL_TOOLS_DIR = REPO_ROOT_DEFAULT / "mdl" / "tools"
+SAFE_BOOT_DIR_DEFAULT = REPO_ROOT_DEFAULT / "docs" / "safe_boot"
 if str(MDL_TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(MDL_TOOLS_DIR))
+if str(SAFE_BOOT_DIR_DEFAULT) not in sys.path:
+    sys.path.insert(0, str(SAFE_BOOT_DIR_DEFAULT))
 
+import mdb1_verify  # noqa: E402
 import mdl_proto  # noqa: E402
 
 REQUIRED_USER_APPS = ["app_handwrite", "app_rgb_lab", "smart_pad"]
 HEX16_RE = re.compile(r"^[0-9a-fA-F]{16}$")
+HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+CRC32_HEX_RE = re.compile(r"^0x[0-9a-fA-F]{8}$")
+MAC_RE = re.compile(r"^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$")
+
+AUTHORIZED_BACKUP_REGIONS: dict[str, dict[str, int]] = {
+    "bootloader": {"offset": 0x00002000, "size": 0x00006000},
+    "partition_table": {"offset": 0x00008000, "size": 0x00001000},
+    "nvs": {"offset": 0x00009000, "size": 0x00006000},
+    "factory": {"offset": 0x00010000, "size": 0x00180000},
+    "mdl_store": {"offset": 0x00190000, "size": 0x00040000},
+}
+
+
+def load_json_file(path: Path) -> Any:
+    """Read and parse JSON accepting both UTF-8 with BOM (PowerShell 5.1) and UTF-8 without BOM."""
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _parse_hex_or_int(val: Any) -> int | None:
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if re.match(r"^0[xX][0-9a-fA-F]+$", s):
+            return int(s, 16)
+        if re.match(r"^[0-9]+$", s):
+            return int(s, 10)
+    return None
+
+
+def _basename_cross_platform(raw_path: str) -> str:
+    if "\\" in raw_path or (len(raw_path) >= 2 and raw_path[1] == ":"):
+        return PureWindowsPath(raw_path).name
+    return PurePosixPath(raw_path).name
+
+
+def validate_and_load_backup_evidence(
+    backup_manifest: Path,
+    *,
+    expected_device_mac: str = "",
+    verify_region_files: bool = True,
+) -> dict[str, Any]:
+    """Strictly validate production backup_sha256_manifest.json + mdb1_verification.json + region files.
+
+    Compatible with both UTF-8 with BOM (Windows powershell.exe Set-Content -Encoding UTF8)
+    and UTF-8 without BOM. Fails closed on ANY missing field, missing sibling evidence,
+    duplicate module/region, layout/hash mismatch, or inconsistency between manifest,
+    mdb1_verification.json, and mdl_store binary.
+    """
+    if not backup_manifest.exists() or not backup_manifest.is_file():
+        raise RuntimeError(f"Backup manifest not found: {backup_manifest}")
+
+    try:
+        bm = load_json_file(backup_manifest)
+    except Exception as exc:
+        raise RuntimeError(f"Failed to parse backup manifest {backup_manifest}: {exc}") from exc
+    if not isinstance(bm, dict):
+        raise RuntimeError(f"Malformed backup manifest {backup_manifest}: root must be JSON object")
+
+    # 1. Device identity
+    dev_id = bm.get("device_identity")
+    if not isinstance(dev_id, dict):
+        raise RuntimeError("Backup manifest missing valid 'device_identity' object")
+    if dev_id.get("chip") != "ESP32-S31":
+        raise RuntimeError(f"Backup manifest chip mismatch: expected 'ESP32-S31', got {dev_id.get('chip')!r}")
+    raw_mac = dev_id.get("mac")
+    if not isinstance(raw_mac, str) or not MAC_RE.match(raw_mac.strip()):
+        raise RuntimeError(f"Backup manifest missing valid ESP32-S31 MAC address: {raw_mac!r}")
+    device_mac = raw_mac.strip().lower()
+    if expected_device_mac and expected_device_mac.strip().lower() != device_mac:
+        raise RuntimeError(
+            f"Backup manifest device MAC mismatch: expected {expected_device_mac!r}, got {device_mac!r}"
+        )
+    raw_port = dev_id.get("port")
+    if not isinstance(raw_port, str) or not raw_port.strip():
+        raise RuntimeError(f"Backup manifest missing valid device_identity.port: {raw_port!r}")
+
+    # 2. Partition table verification & 5 authorized regions
+    if bm.get("partition_table_verified") is not True:
+        raise RuntimeError("Backup manifest does not have partition_table_verified=true")
+    ref_pt_sha = bm.get("ref_partition_table_sha256")
+    if not isinstance(ref_pt_sha, str) or not HEX64_RE.match(ref_pt_sha.strip()):
+        raise RuntimeError(
+            f"Backup manifest missing valid 64-hex ref_partition_table_sha256: {ref_pt_sha!r}"
+        )
+
+    regions = bm.get("regions")
+    if not isinstance(regions, list) or len(regions) == 0:
+        raise RuntimeError("Backup manifest missing 'regions' array")
+
+    backup_dir = backup_manifest.resolve().parent
+    seen_regions: dict[str, dict[str, Any]] = {}
+    for idx, reg in enumerate(regions):
+        if not isinstance(reg, dict):
+            raise RuntimeError(f"Backup manifest regions[{idx}] must be object")
+        rname = reg.get("name")
+        if not isinstance(rname, str) or rname not in AUTHORIZED_BACKUP_REGIONS:
+            raise RuntimeError(f"Unauthorized or unknown backup region {rname!r} at regions[{idx}]")
+        if rname in seen_regions:
+            raise RuntimeError(f"Duplicate backup region {rname!r} in manifest")
+
+        exp_spec = AUTHORIZED_BACKUP_REGIONS[rname]
+        off_v = _parse_hex_or_int(reg.get("offset"))
+        sz_v = _parse_hex_or_int(reg.get("size"))
+        end_v = _parse_hex_or_int(reg.get("end"))
+        if off_v != exp_spec["offset"]:
+            raise RuntimeError(
+                f"Backup region '{rname}' offset mismatch: expected 0x{exp_spec['offset']:X}, got {reg.get('offset')!r}"
+            )
+        if sz_v != exp_spec["size"]:
+            raise RuntimeError(
+                f"Backup region '{rname}' size mismatch: expected 0x{exp_spec['size']:X}, got {reg.get('size')!r}"
+            )
+        if end_v != (exp_spec["offset"] + exp_spec["size"]):
+            raise RuntimeError(
+                f"Backup region '{rname}' end mismatch: expected 0x{exp_spec['offset'] + exp_spec['size']:X}, got {reg.get('end')!r}"
+            )
+
+        rsha = reg.get("sha256")
+        if not isinstance(rsha, str) or not HEX64_RE.match(rsha.strip()):
+            raise RuntimeError(f"Backup region '{rname}' missing valid 64-hex sha256: {rsha!r}")
+        rsha_norm = rsha.strip().lower()
+
+        rfile = reg.get("file")
+        if not isinstance(rfile, str) or not rfile.strip():
+            raise RuntimeError(f"Backup region '{rname}' missing valid file name")
+        rpath = (backup_dir / rfile).resolve()
+        try:
+            rpath.relative_to(backup_dir)
+        except ValueError as exc:
+            raise RuntimeError(f"Backup region '{rname}' file path escapes backup directory: {rfile!r}") from exc
+
+        if verify_region_files:
+            if not rpath.exists() or not rpath.is_file():
+                raise RuntimeError(f"Backup region '{rname}' file missing on disk: {rpath}")
+            actual_sz = rpath.stat().st_size
+            if actual_sz != exp_spec["size"]:
+                raise RuntimeError(
+                    f"Backup region '{rname}' on-disk size mismatch: expected {exp_spec['size']}B, got {actual_sz}B"
+                )
+            actual_sha = _sha256_file(rpath)
+            if actual_sha != rsha_norm:
+                raise RuntimeError(
+                    f"Backup region '{rname}' SHA256 mismatch: manifest={rsha_norm} actual={actual_sha}"
+                )
+
+        seen_regions[rname] = {
+            "name": rname,
+            "offset": off_v,
+            "size": sz_v,
+            "end": end_v,
+            "file": rfile,
+            "path": rpath,
+            "sha256": rsha_norm,
+        }
+
+    missing_regions = [k for k in AUTHORIZED_BACKUP_REGIONS if k not in seen_regions]
+    if missing_regions:
+        raise RuntimeError(f"Backup manifest missing required authorized regions: {missing_regions}")
+
+    # 3. MDB1 summary in backup manifest
+    if bm.get("mdb1_verified") is not True:
+        raise RuntimeError(f"Backup manifest {backup_manifest} does not have mdb1_verified=true")
+    summary = bm.get("mdb1_summary")
+    if not isinstance(summary, dict):
+        raise RuntimeError("Backup manifest missing valid 'mdb1_summary' object")
+
+    sum_bank = summary.get("active_bank")
+    sum_seq = summary.get("active_seq")
+    sum_count = summary.get("active_count")
+    sum_mods = summary.get("modules")
+    if not _is_int(sum_bank) or sum_bank not in (0, 1):
+        raise RuntimeError(f"Backup manifest mdb1_summary.active_bank must be 0 or 1, got {sum_bank!r}")
+    if not _is_int(sum_seq) or sum_seq < 0:
+        raise RuntimeError(f"Backup manifest mdb1_summary.active_seq must be int >= 0, got {sum_seq!r}")
+    if not _is_int(sum_count) or sum_count < len(REQUIRED_USER_APPS):
+        raise RuntimeError(
+            f"Backup manifest mdb1_summary.active_count must be >= {len(REQUIRED_USER_APPS)}, got {sum_count!r}"
+        )
+    if not isinstance(sum_mods, list) or len(sum_mods) != sum_count:
+        raise RuntimeError(
+            f"Backup manifest mdb1_summary.modules count mismatch: active_count={sum_count}, modules={sum_mods!r}"
+        )
+    seen_sum_names: set[str] = set()
+    for mn in sum_mods:
+        if not isinstance(mn, str) or not mn.strip():
+            raise RuntimeError(f"Backup manifest mdb1_summary.modules contains invalid name: {mn!r}")
+        if mn in seen_sum_names:
+            raise RuntimeError(f"Backup manifest mdb1_summary.modules contains duplicate module name: {mn!r}")
+        seen_sum_names.add(mn)
+    missing_req_sum = [req for req in REQUIRED_USER_APPS if req not in seen_sum_names]
+    if missing_req_sum:
+        raise RuntimeError(f"Backup manifest mdb1_summary.modules missing required apps: {missing_req_sum}")
+
+    # 4. Mandatory sibling mdb1_verification.json (NEVER silently skip per-module CRC verification!)
+    mdb1_path = backup_dir / "mdb1_verification.json"
+    if not mdb1_path.exists() or not mdb1_path.is_file():
+        raise RuntimeError(
+            f"Missing required MDB1 verification detail file: {mdb1_path} "
+            "(refusing to skip per-module CRC verification)"
+        )
+    try:
+        mdata = load_json_file(mdb1_path)
+    except Exception as exc:
+        raise RuntimeError(f"Failed to parse {mdb1_path}: {exc}") from exc
+    if not isinstance(mdata, dict):
+        raise RuntimeError(f"Malformed {mdb1_path}: root must be JSON object")
+    if mdata.get("ok") is not True:
+        raise RuntimeError(f"MDB1 verification report is not ok=true: errors={mdata.get('errors')!r}")
+    if not isinstance(mdata.get("errors"), list) or len(mdata["errors"]) != 0:
+        raise RuntimeError(f"MDB1 verification report has non-empty errors: {mdata.get('errors')!r}")
+    if mdata.get("size_bytes") != AUTHORIZED_BACKUP_REGIONS["mdl_store"]["size"]:
+        raise RuntimeError(
+            f"MDB1 verification size_bytes mismatch: expected {AUTHORIZED_BACKUP_REGIONS['mdl_store']['size']}, "
+            f"got {mdata.get('size_bytes')!r}"
+        )
+    mfile = mdata.get("file")
+    if not isinstance(mfile, str) or not mfile.strip():
+        raise RuntimeError(f"MDB1 verification report missing 'file' field: {mfile!r}")
+    if _basename_cross_platform(mfile) != _basename_cross_platform(seen_regions["mdl_store"]["file"]):
+        raise RuntimeError(
+            f"MDB1 verification 'file' ({mfile!r}) does not match manifest mdl_store region "
+            f"({seen_regions['mdl_store']['file']!r})"
+        )
+
+    if mdata.get("active_bank") != sum_bank:
+        raise RuntimeError(
+            f"MDB1 active_bank mismatch between manifest ({sum_bank}) and mdb1_verification.json ({mdata.get('active_bank')!r})"
+        )
+    if mdata.get("active_seq") != sum_seq:
+        raise RuntimeError(
+            f"MDB1 active_seq mismatch between manifest ({sum_seq}) and mdb1_verification.json ({mdata.get('active_seq')!r})"
+        )
+    if mdata.get("active_count") != sum_count:
+        raise RuntimeError(
+            f"MDB1 active_count mismatch between manifest ({sum_count}) and mdb1_verification.json ({mdata.get('active_count')!r})"
+        )
+
+    m_names = mdata.get("active_module_names")
+    if not isinstance(m_names, list) or m_names != sum_mods:
+        raise RuntimeError(
+            f"MDB1 active_module_names mismatch between manifest ({sum_mods!r}) and mdb1_verification.json ({m_names!r})"
+        )
+
+    active_mods = mdata.get("active_modules")
+    if not isinstance(active_mods, list) or len(active_mods) != sum_count:
+        raise RuntimeError(
+            f"MDB1 active_modules missing or length mismatch: expected {sum_count}, got {active_mods!r}"
+        )
+    mod_crcs: dict[str, str] = {}
+    mod_sizes: dict[str, int] = {}
+    active_mod_order: list[str] = []
+    for idx, entry in enumerate(active_mods):
+        if not isinstance(entry, dict):
+            raise RuntimeError(f"MDB1 active_modules[{idx}] must be object")
+        nm = entry.get("name")
+        crc = entry.get("crc32")
+        sbytes = entry.get("stored_bytes")
+        if not isinstance(nm, str) or not nm.strip():
+            raise RuntimeError(f"MDB1 active_modules[{idx}] missing valid 'name': {nm!r}")
+        if nm in mod_crcs:
+            raise RuntimeError(f"MDB1 active_modules contains duplicate module name: {nm!r}")
+        if not isinstance(crc, str) or not CRC32_HEX_RE.match(crc.strip()):
+            raise RuntimeError(f"MDB1 active_modules[{idx}] ('{nm}') missing valid 0xXXXXXXXX crc32: {crc!r}")
+        if not _is_int(sbytes) or sbytes <= 0:
+            raise RuntimeError(f"MDB1 active_modules[{idx}] ('{nm}') missing valid stored_bytes: {sbytes!r}")
+        mod_crcs[nm] = crc.strip().lower()
+        mod_sizes[nm] = sbytes
+        active_mod_order.append(nm)
+
+    if active_mod_order != sum_mods:
+        raise RuntimeError(
+            f"MDB1 active_modules names ({active_mod_order!r}) do not match manifest summary ({sum_mods!r})"
+        )
+
+    # Cross-check banks[] entry inside mdb1_verification.json
+    banks = mdata.get("banks")
+    if not isinstance(banks, list) or len(banks) != 2:
+        raise RuntimeError(f"MDB1 verification report missing valid 2-bank 'banks' list: {banks!r}")
+    active_bank_entry = next((b for b in banks if isinstance(b, dict) and b.get("bank") == sum_bank), None)
+    if active_bank_entry is None or active_bank_entry.get("valid") is not True:
+        raise RuntimeError(f"MDB1 verification banks[{sum_bank}] is missing or not valid=true")
+    if active_bank_entry.get("seq") != sum_seq or active_bank_entry.get("count") != sum_count:
+        raise RuntimeError(
+            f"MDB1 banks[{sum_bank}] seq/count inconsistent with active summary: "
+            f"bank=({active_bank_entry.get('seq')},{active_bank_entry.get('count')}) summary=({sum_seq},{sum_count})"
+        )
+    bank_mods = active_bank_entry.get("modules")
+    if not isinstance(bank_mods, list) or len(bank_mods) != sum_count:
+        raise RuntimeError(f"MDB1 banks[{sum_bank}].modules length mismatch")
+    bank_pairs = [
+        (m.get("name"), str(m.get("crc32", "")).strip().lower())
+        for m in bank_mods
+        if isinstance(m, dict)
+    ]
+    active_pairs = [(nm, mod_crcs[nm]) for nm in active_mod_order]
+    if bank_pairs != active_pairs:
+        raise RuntimeError(
+            f"MDB1 banks[{sum_bank}].modules {bank_pairs!r} inconsistent with active_modules {active_pairs!r}"
+        )
+
+    # 5. Cross-verify directly against the backed-up 256 KiB mdl_store binary on disk
+    if verify_region_files:
+        bin_check = mdb1_verify.verify_mdl_store(
+            seen_regions["mdl_store"]["path"],
+            expect_modules=list(REQUIRED_USER_APPS),
+            min_count=len(REQUIRED_USER_APPS),
+        )
+        if not bin_check.get("ok"):
+            raise RuntimeError(
+                f"Backed-up mdl_store binary failed independent MDB1 parse: {bin_check.get('errors')!r}"
+            )
+        if (
+            bin_check.get("active_bank") != sum_bank
+            or bin_check.get("active_seq") != sum_seq
+            or bin_check.get("active_count") != sum_count
+        ):
+            raise RuntimeError(
+                f"Backed-up mdl_store binary bank/seq/count "
+                f"({bin_check.get('active_bank')},{bin_check.get('active_seq')},{bin_check.get('active_count')}) "
+                f"does not match manifest/mdb1_verification ({sum_bank},{sum_seq},{sum_count})"
+            )
+        bin_pairs = [
+            (m["name"], m["crc32"].lower())
+            for m in bin_check.get("active_modules", [])
+        ]
+        if bin_pairs != active_pairs:
+            raise RuntimeError(
+                f"Backed-up mdl_store binary modules/CRCs {bin_pairs!r} "
+                f"do not match mdb1_verification.json {active_pairs!r}"
+            )
+
+    return {
+        "device_mac": device_mac,
+        "device_chip": "ESP32-S31",
+        "device_port": raw_port.strip(),
+        "partition_table_verified": True,
+        "ref_partition_table_sha256": ref_pt_sha.strip().lower(),
+        "regions": seen_regions,
+        "active_bank": sum_bank,
+        "active_seq": sum_seq,
+        "active_count": sum_count,
+        "modules": list(sum_mods),
+        "module_crcs": mod_crcs,
+        "module_sizes": mod_sizes,
+    }
 
 # Negative patterns that MUST fail any console command response immediately
 FORBIDDEN_CONSOLE_PATTERNS = [
@@ -409,7 +770,7 @@ def require_prior_stage(
             f"PRECONDITION FAILED: required prior stage report not found: {p}. "
             f"Run {prior_stage} first; auto-advancing is forbidden."
         )
-    data = json.loads(p.read_text(encoding="utf-8"))
+    data = load_json_file(p)
     if not isinstance(data, dict):
         raise RuntimeError(f"PRECONDITION FAILED: malformed prior stage report {p}")
     if data.get("stage") != prior_stage:

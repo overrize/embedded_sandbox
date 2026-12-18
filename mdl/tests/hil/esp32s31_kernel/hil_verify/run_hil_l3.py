@@ -157,6 +157,34 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = ap.parse_args(argv)
 
+    # Pre-serial fail-closed gate: NEVER open COM7 without L3 auth AND valid L2 HIL evidence!
+    try:
+        if not args.authorize_l3_fault_injection:
+            raise RuntimeError(
+                "L3 AUTHORIZATION REQUIRED: synchronous CPU fault injection requires explicit "
+                "--authorize-l3-fault-injection flag."
+            )
+        require_prior_stage(
+            args.evidence_dir,
+            "L2",
+            expected_mode="HIL",
+            expected_run_id=args.run_id,
+            expected_device_mac=args.device_mac,
+            expected_elf_sha256=args.expected_elf_sha256,
+        )
+    except Exception as exc:
+        rep = StageReport(
+            stage="L3",
+            port=args.port,
+            mode="HIL",
+            run_id=args.run_id,
+            device_mac=args.device_mac,
+            git=git_head_info(REPO_ROOT),
+        )
+        rep.finalize(args.evidence_dir / "hil_l3_report.json", passed=False, error=str(exc))
+        print(f"[L3] passed=False run_id={args.run_id} checks=0 error={str(exc)!r}")
+        return 1
+
     sess = SerialKernelSession(port=args.port, baud=args.baud)
     try:
         rep = run_l3(
