@@ -311,10 +311,11 @@ class TestP3SaveToEffective(unittest.TestCase):
         now = time.perf_counter()
         save_ev = {"save_perf_s": now - 0.35, "detect_ms": 10.0, "file_mtime_ns": 1, "content_sha256": "aa", "save_ts_utc": "t", "clock_source": "perf_counter_save_ref"}
 
-        # Control: all 7 nodes present on real hardware under 2s -> PASS
+        # Control: all 7 nodes present on real hardware with verified physical serial open under 2s -> PASS
         ctrl = s2e.evaluate_e2e_sample(
             cycle=1, module_name="k01_bench", source_label="k01", save_event=save_ev,
-            push_res=good_push, verify_done_perf_s=now, run_mock=True, synthetic=False, transport_is_simulated=False,
+            push_res=good_push, verify_done_perf_s=now, run_mock=True, synthetic=False,
+            transport_class="physical_serial", physical_serial_opened=True,
         )
         self.assertTrue(ctrl["ok"])
         self.assertTrue(ctrl["hardware_e2e_pass"])
@@ -324,11 +325,22 @@ class TestP3SaveToEffective(unittest.TestCase):
         over = s2e.evaluate_e2e_sample(
             cycle=1, module_name="k01_bench", source_label="k01",
             save_event={**save_ev, "save_perf_s": now - 2.35},
-            push_res=good_push, verify_done_perf_s=now, run_mock=True, synthetic=False, transport_is_simulated=False,
+            push_res=good_push, verify_done_perf_s=now, run_mock=True, synthetic=False,
+            transport_class="physical_serial", physical_serial_opened=True,
         )
         self.assertTrue(over["ok"])
         self.assertFalse(over["hardware_e2e_pass"])
         self.assertEqual(over["outcome_category"], "hil_over_2s_budget")
+
+        # Physical serial without observed serial open event -> CANNOT claim hardware HIL PASS
+        unopened_hil = s2e.evaluate_e2e_sample(
+            cycle=1, module_name="k01_bench", source_label="k01", save_event=save_ev,
+            push_res=good_push, verify_done_perf_s=now, run_mock=True, synthetic=False,
+            transport_class="physical_serial", physical_serial_opened=False,
+        )
+        self.assertFalse(unopened_hil["ok"])
+        self.assertFalse(unopened_hil["hardware_e2e_pass"])
+        self.assertEqual(unopened_hil["outcome_category"], "unverified_serial_open_state")
 
         # Missing save/detect
         no_save = s2e.evaluate_e2e_sample(
@@ -496,6 +508,251 @@ class TestP3SaveToEffective(unittest.TestCase):
                 rc_both = harness_cli.main(["watch-e2e", str(K01_SOURCE), "--mock", "--port", "COM7", "--json"])
             self.assertEqual(rc_both, EXIT_ARG_ERROR)
             mock_ser.assert_not_called()
+
+    def test_07_both_clis_and_push_reject_synthetic_with_port_before_constructing_transport(self) -> None:
+        # 1. `harness watch-e2e --port NO_DEVICE --synthetic`
+        with (
+            mock.patch("mdl.tools.harness.cli.SerialDeviceTransport") as mock_cli_ser,
+            mock.patch("mdl.tools.harness.cli.run_save_to_effective") as mock_cli_s2e,
+        ):
+            out = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(io.StringIO()):
+                rc = harness_cli.main(
+                    ["watch-e2e", str(K01_SOURCE), "--port", "NO_DEVICE", "--synthetic", "--json"]
+                )
+            self.assertEqual(rc, EXIT_ARG_ERROR)
+            self.assertEqual(json.loads(out.getvalue())["error"]["code"], "synthetic_forbidden_on_serial")
+            mock_cli_ser.assert_not_called()
+            mock_cli_s2e.assert_not_called()
+
+        # 2. `save_to_effective.main --port NO_DEVICE --synthetic`
+        with (
+            mock.patch("mdl.tools.harness.save_to_effective.SerialDeviceTransport") as mock_s2e_ser,
+            mock.patch("mdl.tools.harness.save_to_effective.run_save_to_effective") as mock_s2e_fn,
+        ):
+            out2 = io.StringIO()
+            with redirect_stdout(out2), redirect_stderr(io.StringIO()):
+                rc2 = s2e.main([str(K01_SOURCE), "--port", "NO_DEVICE", "--synthetic", "--json"])
+            self.assertEqual(rc2, EXIT_ARG_ERROR)
+            self.assertEqual(json.loads(out2.getvalue())["error"]["code"], "synthetic_forbidden_on_serial")
+            mock_s2e_ser.assert_not_called()
+            mock_s2e_fn.assert_not_called()
+
+        # 3. Ordinary `harness push --port NO_DEVICE --synthetic`
+        with mock.patch("mdl.tools.harness.cli.SerialDeviceTransport") as mock_push_ser:
+            out3 = io.StringIO()
+            with redirect_stdout(out3), redirect_stderr(io.StringIO()):
+                rc3 = harness_cli.main(
+                    ["push", str(K01_SOURCE), "--target", "esp32s31", "--port", "NO_DEVICE", "--synthetic", "--json"]
+                )
+            self.assertEqual(rc3, EXIT_ARG_ERROR)
+            self.assertEqual(json.loads(out3.getvalue())["error"]["code"], "synthetic_forbidden_on_serial")
+            mock_push_ser.assert_not_called()
+
+        # 4. Offline `--mock --synthetic` remains supported and cleanly marked simulated
+        out4 = io.StringIO()
+        with redirect_stdout(out4), redirect_stderr(io.StringIO()):
+            rc4 = harness_cli.main(
+                [
+                    "watch-e2e",
+                    str(K01_SOURCE),
+                    "--target",
+                    "esp32s31",
+                    "--mock",
+                    "--synthetic",
+                    "--simulate-saves",
+                    "--cycles",
+                    "1",
+                    "--poll-ms",
+                    "10",
+                    "--json",
+                ]
+            )
+        rep4 = json.loads(out4.getvalue())
+        self.assertEqual(rep4["measurement_mode"], "SIMULATED_SYNTHETIC")
+        self.assertFalse(rep4["hardware_e2e_verified"])
+        self.assertTrue(rep4["environment"]["offline_only"])
+        self.assertFalse(rep4["environment"]["serial_port_opened"])
+        # Because --mock-run was omitted, missing mock node must still prevent E2E pass
+        self.assertEqual(rc4, EXIT_DEVICE_ERROR)
+        self.assertIn("mock", rep4["samples"][0]["missing_nodes"])
+
+    def test_08_python_apis_forbid_synthetic_on_physical_serial_zero_open_zero_send(self) -> None:
+        dev = SerialDeviceTransport("NO_DEVICE", 921600, target="esp32s31", timeout=0.2)
+        h = MdlHarness(dev, dict_codec=self.codec)
+
+        with (
+            mock.patch.object(dev, "_open", wraps=dev._open) as spy_open,
+            mock.patch.object(dev, "push", wraps=dev.push) as spy_push,
+        ):
+            # A. Python API run_save_to_effective forbids synthetic on physical serial
+            with self.assertRaises(ValueError):
+                s2e.run_save_to_effective(
+                    K01_SOURCE,
+                    harness=h,
+                    target="esp32s31",
+                    cycles=1,
+                    poll_ms=10.0,
+                    run_mock=True,
+                    synthetic=True,
+                    simulate_saves=True,
+                )
+            spy_open.assert_not_called()
+            spy_push.assert_not_called()
+            self.assertEqual(dev.serial_open_count, 0)
+            self.assertFalse(dev.serial_opened)
+            self.assertFalse(dev.physical_serial_opened)
+
+            # B. Ordinary MdlHarness.push() also refuses synthetic on physical serial
+            res = h.push(K01_SOURCE, target="esp32s31", synthetic=True)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["error"]["code"], "synthetic_forbidden_on_serial")
+            self.assertEqual(res["error"]["exit_code"], EXIT_ARG_ERROR)
+            self.assertFalse(res["error"]["details"]["device_send_attempted"])
+            self.assertFalse(res["error"]["details"]["serial_port_opened"])
+            spy_open.assert_not_called()
+            spy_push.assert_not_called()
+            self.assertEqual(dev.serial_open_count, 0)
+
+    def test_09_unknown_transport_cannot_claim_hil_or_offline_and_rejects_synthetic(self) -> None:
+        class _UnknownTransport:
+            def __init__(self) -> None:
+                self.push_calls = 0
+                self._crc = "0x11223344"
+
+            def inspect(self) -> dict:
+                return {
+                    "transport": "custom://unknown",
+                    "arch_id": MDL_ARCH_RV32,
+                    "board_id": 2,
+                    "target_name": "esp32s31",
+                    "chip": "ESP32-S31",
+                    "board": "custom",
+                    "abi_ver": 10,
+                    "firmware_build": "custom-sim",
+                    "uptime_ms": 100,
+                    "max_slots": 32,
+                    "memory_regions": {},
+                    "slots": [
+                        {
+                            "slot": 0,
+                            "state": "running",
+                            "name": "k01_bench",
+                            "crc32": self._crc,
+                            "persisted": False,
+                        }
+                    ],
+                    "persisted_modules": [],
+                    "persisted_modules_reported": True,
+                }
+
+            def push(self, image: bytes, *, name: str, **_kw) -> dict:
+                self.push_calls += 1
+                self._crc = parse_mdl_image(image)["crc32"]
+                return {
+                    "name": name,
+                    "persisted": False,
+                    "image_bytes": len(image),
+                    "frame_bytes": len(image) + 13,
+                    "ack_code": proto.RESP_OK,
+                    "ack_received": True,
+                    "tx_timing_ms": {"send_ms": 1.0, "device_ack_ms": 2.0},
+                    "device_response": "OK",
+                }
+
+            def close(self) -> None:
+                pass
+
+        unk = _UnknownTransport()
+        h = MdlHarness(unk, dict_codec=self.codec)  # type: ignore[arg-type]
+
+        # 1. Synthetic rejected on unknown transport (zero push calls)
+        r_syn = h.push(K01_SOURCE, target="esp32s31", synthetic=True)
+        self.assertFalse(r_syn["ok"])
+        self.assertEqual(r_syn["error"]["code"], "synthetic_forbidden_on_serial")
+        self.assertEqual(unk.push_calls, 0)
+        with self.assertRaises(ValueError):
+            s2e.run_save_to_effective(
+                K01_SOURCE, harness=h, target="esp32s31", cycles=1, poll_ms=10.0, synthetic=True, simulate_saves=True
+            )
+
+        # 2. Non-synthetic run on unknown transport MUST NOT claim HIL or offline!
+        h.check = self._make_fake_real_check(h, run_real_mock=False)
+        rep = s2e.run_save_to_effective(
+            K01_SOURCE, harness=h, target="esp32s31", cycles=1, poll_ms=10.0, run_mock=True, simulate_saves=True
+        )
+        self.assertFalse(rep["ok"])
+        self.assertEqual(rep["verdict"], "UNVERIFIED_UNKNOWN_TRANSPORT")
+        self.assertEqual(rep["measurement_mode"], "UNKNOWN_TRANSPORT")
+        self.assertFalse(rep["hardware_e2e_verified"])
+        self.assertFalse(rep["real_2s_claim_allowed"])
+        self.assertEqual(rep["environment"]["transport_class"], "unknown")
+        self.assertIsNone(rep["environment"]["offline_only"])
+        self.assertIsNone(rep["environment"]["serial_port_opened"])
+        self.assertEqual(rep["samples"][0]["outcome_category"], "unverified_unknown_transport")
+
+    def test_10_real_open_event_telemetry_for_mock_fail_and_timeout(self) -> None:
+        # A. Physical SerialDeviceTransport with failing mock_host:
+        #    MUST report mock_failed, zero open, zero send, offline_only=False (not guessed offline!)
+        phys_dev = SerialDeviceTransport("NO_DEVICE", 921600, target="esp32s31", timeout=0.2)
+        h_phys = MdlHarness(phys_dev, dict_codec=self.codec)
+        h_phys.check = self._make_fake_real_check(h_phys, run_real_mock=True)
+
+        def write_bad(path: Path, _c: int) -> float:
+            path.write_text("int module_init(const void *h) { BROKEN_P31 }\n", encoding="utf-8")
+            return time.perf_counter()
+
+        with mock.patch.object(phys_dev, "_open", wraps=phys_dev._open) as spy_open:
+            rep_mf = s2e.run_save_to_effective(
+                K01_SOURCE,
+                harness=h_phys,
+                target="esp32s31",
+                cycles=1,
+                poll_ms=10.0,
+                run_mock=True,
+                save_trigger=write_bad,
+            )
+        spy_open.assert_not_called()
+        self.assertFalse(rep_mf["ok"])
+        self.assertEqual(rep_mf["samples"][0]["outcome_category"], "mock_failed")
+        self.assertFalse(rep_mf["samples"][0]["nodes"]["send"]["attempted"])
+        self.assertFalse(rep_mf["environment"]["serial_port_opened"])
+        self.assertFalse(rep_mf["environment"]["transport_opened"])
+        self.assertEqual(rep_mf["environment"]["serial_open_count"], 0)
+        self.assertFalse(rep_mf["environment"]["offline_only"])
+
+        # B. In-memory SerialDeviceTransport with ACK timeout:
+        #    transport_opened=True (factory opened once), serial_port_opened=False (no OS port!), timeout real
+        port_to = _ScriptedSerialPort(lambda raw: _make_s31_json_reply([]) if raw.startswith(b"json") else b"")
+        sim_dev = SerialDeviceTransport(
+            "COM_INMEM_P31_TO",
+            921600,
+            target="esp32s31",
+            timeout=0.12,
+            serial_factory=lambda *a, **kw: port_to,
+        )
+        orig_rf = sim_dev.request_frame
+        sim_dev.request_frame = lambda cmd, payload=b"", timeout=None: orig_rf(cmd, payload, timeout=0.12)
+        h_sim = MdlHarness(sim_dev, dict_codec=self.codec)
+        h_sim.check = self._make_fake_real_check(h_sim, run_real_mock=False)
+        rep_to = s2e.run_save_to_effective(
+            K01_SOURCE,
+            harness=h_sim,
+            target="esp32s31",
+            cycles=1,
+            poll_ms=10.0,
+            run_mock=True,
+            simulate_saves=True,
+        )
+        self.assertFalse(rep_to["ok"])
+        self.assertEqual(rep_to["samples"][0]["outcome_category"], "timeout")
+        self.assertEqual(rep_to["samples"][0]["error_code"], "timeout")
+        self.assertTrue(rep_to["samples"][0]["nodes"]["send"]["attempted"])
+        self.assertFalse(rep_to["samples"][0]["nodes"]["device_ack"]["ack_received"])
+        self.assertTrue(rep_to["environment"]["transport_opened"])
+        self.assertEqual(rep_to["environment"]["serial_open_count"], 1)
+        self.assertFalse(rep_to["environment"]["serial_port_opened"])
+        self.assertTrue(rep_to["environment"]["offline_only"])
 
 
 if __name__ == "__main__":

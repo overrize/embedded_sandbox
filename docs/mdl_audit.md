@@ -750,3 +750,20 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
 - **验证分级与未验证项**：
   - **离线回归（`MOCK_PASS`）**：新增 [test_p3_save_to_effective.py](../mdl/tools/harness/test_p3_save_to_effective.py)（6 组测试覆盖内存串口字节流 MDLC 7 节点闭环与默认 `CMD_LOAD` 非持久化、缺 `mock`/缺 `save`/`detect`/缺 `device_ack`/缺 `readback` 拒报通过、`mock` 失败 0 字节发往串口、ACK 超时/存盘等待超时/旧 CRC `0xDEADBEEF`/缺 CRC `outcome_unknown` 区分、真机 `< 2s` vs 超预算判定及 CLI `--mock`/`--port` 护栏）；全量 Harness Python 离线回归 **108/108 PASS**。
   - **未验证项**：`HIL_NOT_RUN`（未连接 `COM7`；真实 USB/UART 线上传输、`CMD_LOAD` 设备 ACK 与真机 `inspect()` 回读耗时未实测，真实“存盘到生效 `< 2 秒`”保持未验证）。
+
+---
+
+## 34. P3.1 模拟与真实串口传输边界加固（2026-12-18）
+
+- **关闭前轮 `52ed04c` REVIEW 问题**：
+  1. **全入口禁止 `synthetic` + 物理串口/未知传输组合（构造前拒绝）**：
+     - [cli.py](../mdl/tools/harness/cli.py) `watch-e2e` 与 `push` 子命令、以及 [save_to_effective.py](../mdl/tools/harness/save_to_effective.py) 独立 CLI `main()` 均在构造 `SerialDeviceTransport` 之前拒绝 `--port` + `--synthetic`（返回 `EXIT_ARG_ERROR`、`code=synthetic_forbidden_on_serial`，0 次构造串口对象）；
+     - [save_to_effective.py](../mdl/tools/harness/save_to_effective.py) `run_save_to_effective()` 与 [core.py](../mdl/tools/harness/core.py) `MdlHarness.push()` 均通过 [transport.py](../mdl/tools/harness/transport.py) 统一判别 `is_synthetic_allowed_transport(dev)`，仅允许 `mock` 与 `simulated_serial`（带 `serial_factory` 的内存串口），对 `physical_serial` 与 `unknown` 传输立即拒绝（`run_save_to_effective` 抛 `ValueError`、`MdlHarness.push` 返 `synthetic_forbidden_on_serial`，零开口、零发送），完整保留离线 `--mock --synthetic` 模拟能力。
+  2. **串口开口状态来自实际运行事件，禁止未知传输误计 HIL 或离线**：
+     - [transport.py](../mdl/tools/harness/transport.py) 新增 `classify_transport()`（严格四分：`mock` / `simulated_serial` / `physical_serial` / `unknown`）与 `transport_open_telemetry()`，并在 `SerialDeviceTransport._open()` 实际成功打开后记录 `_serial_opened`、`_physical_serial_opened`（仅 `serial_factory is None` 且 `ser.open()` 成功为 `True`）与 `_serial_open_count`；
+     - [save_to_effective.py](../mdl/tools/harness/save_to_effective.py) 修复原 `offline_only = transport_is_simulated or synthetic` 误算逻辑，改为在执行结束后按实际事件写入 `transport_class`/`offline_only`/`serial_port_opened`/`transport_opened`/`serial_open_count`：`unknown` 传输一律输出 `UNKNOWN_TRANSPORT`、`offline_only=null`、`serial_port_opened=null`、`ok=false`、`hardware_e2e_verified=false`、`verdict=UNVERIFIED_UNKNOWN_TRANSPORT`；`physical_serial` 未观测到真实物理开口（`serial_port_opened is not True`）时拒报 `hil_pass_under_2s`（`unverified_serial_open_state`）。
+- **离线回归与刷新证据**：
+  - [test_p3_save_to_effective.py](../mdl/tools/harness/test_p3_save_to_effective.py) 保留既有 6 项用例并新增 4 组边界反例（**10/10 PASS**）：patch `SerialDeviceTransport`/`run_save_to_effective` 验证两套 `watch-e2e` CLI 与普通 `push` CLI 拒绝 `--port NO_DEVICE --synthetic` 且零构造；Python API（`run_save_to_effective` + `MdlHarness.push`）拒绝物理串口 `synthetic` 且零 `_open`/零发送；自定义未知传输拒收 `synthetic` 且不得宣称 HIL 或离线；物理串口 `mock_failed` 零开口/零发送且 `offline_only=false`、内存串口超时真实记录 `transport_opened=true`/`serial_port_opened=false`/`outcome_category=timeout`；未开口物理串口拒报 HIL 通过。
+  - 全量 Harness Python 离线回归：**112/112 PASS**（`MOCK_PASS`）。
+  - 刷新离线模拟证据 [docs/evidence/p3_esp32s31_e2e_mock.json](evidence/p3_esp32s31_e2e_mock.json)（SHA256 `8633fec434c3a69159e5dc7d2035696fd8bbca0f9c7bbfb29050ccc1fe05ae63`，5/5 `simulated_all_nodes_ok`，`transport_class=mock`、`offline_only=true`、`serial_port_opened=false`、`transport_opened=false`、`serial_open_count=0`，`e2e p50=525.888 ms / p95=556.103 ms`，`hardware_e2e_verified=false`）。
+- **未验证项**：`HIL_NOT_RUN`（未连接 `COM7` 或任何物理设备，真实串口硬件 `< 2s` 保持未验证）。

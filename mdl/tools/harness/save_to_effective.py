@@ -60,6 +60,9 @@ from mdl.tools.harness.transport import (  # noqa: E402
     EXIT_OK,
     MockDeviceTransport,
     SerialDeviceTransport,
+    classify_transport,
+    is_synthetic_allowed_transport,
+    transport_open_telemetry,
 )
 
 REQUIRED_E2E_NODES: tuple[str, ...] = (
@@ -187,6 +190,10 @@ def _classify_error_category(error_code: str | None) -> str:
         "missing_completion_proof",
     ):
         return "readback_failed"
+    if error_code == "synthetic_forbidden_on_serial":
+        return "invalid_transport_combination"
+    if error_code in ("port_open_failed", "missing_dependency"):
+        return "port_open_failed"
     if error_code in (
         "device_error",
         "resource_conflict",
@@ -210,7 +217,9 @@ def evaluate_e2e_sample(
     verify_done_perf_s: float,
     run_mock: bool,
     synthetic: bool,
-    transport_is_simulated: bool,
+    transport_is_simulated: bool | None = None,
+    transport_class: str | None = None,
+    physical_serial_opened: bool | None = None,
     previous_crc32: str | None = None,
 ) -> dict[str, Any]:
     """Assemble and strictly validate all 7 save-to-effective milestones for one cycle."""
@@ -403,10 +412,32 @@ def evaluate_e2e_sample(
         elif detect_ms is not None and _opt("total") is not None:
             end_to_end_ms = round(detect_ms + float(_opt("total") or 0.0), 3)
 
-    is_simulated = bool(transport_is_simulated or data.get("transport_simulated", False) or synthetic)
-    if is_simulated:
+    # Resolve transport classification strictly (NEVER misclassify unknown as HIL or offline)
+    resolved_tclass = transport_class or data.get("transport_class")
+    if resolved_tclass is None:
+        if transport_is_simulated is True or data.get("transport_simulated") is True:
+            resolved_tclass = "mock"
+        elif transport_is_simulated is False and data.get("transport_simulated") is False:
+            resolved_tclass = "physical_serial"
+        else:
+            resolved_tclass = "unknown"
+
+    resolved_phys_opened = physical_serial_opened
+    if resolved_phys_opened is None:
+        tele_in_data = data.get("serial_open_telemetry")
+        if isinstance(tele_in_data, dict):
+            resolved_phys_opened = tele_in_data.get("serial_port_opened")
+        elif resolved_tclass in ("mock", "simulated_serial"):
+            resolved_phys_opened = False
+
+    if resolved_tclass == "unknown":
+        is_simulated: bool | None = None
+        measurement_mode = "UNKNOWN_TRANSPORT"
+    elif resolved_tclass in ("mock", "simulated_serial"):
+        is_simulated = True
         measurement_mode = "SIMULATED_SYNTHETIC" if synthetic else "SIMULATED_MOCK_TRANSPORT"
-    else:
+    else:  # physical_serial
+        is_simulated = False
         measurement_mode = "HARDWARE_HIL"
 
     if not ok:
@@ -415,10 +446,19 @@ def evaluate_e2e_sample(
     elif missing_nodes or failed_nodes:
         outcome_category = "incomplete_nodes"
         all_nodes_passed = False
+    elif resolved_tclass == "unknown":
+        outcome_category = "unverified_unknown_transport"
+        all_nodes_passed = False
+    elif resolved_tclass == "physical_serial" and synthetic:
+        outcome_category = "invalid_transport_combination"
+        all_nodes_passed = False
     else:
         all_nodes_passed = True
-        if is_simulated:
+        if resolved_tclass in ("mock", "simulated_serial"):
             outcome_category = "simulated_all_nodes_ok"
+        elif resolved_phys_opened is not True:
+            outcome_category = "unverified_serial_open_state"
+            all_nodes_passed = False
         else:
             outcome_category = (
                 "hil_pass_under_2s"
@@ -427,8 +467,14 @@ def evaluate_e2e_sample(
             )
 
     within_2s = bool(all_nodes_passed and end_to_end_ms is not None and end_to_end_ms < BUDGET_E2E_MS)
-    hardware_e2e_pass = bool(within_2s and not is_simulated and build_mode == "real_toolchain")
-    simulated_e2e_pass = bool(within_2s and is_simulated)
+    hardware_e2e_pass = bool(
+        within_2s
+        and resolved_tclass == "physical_serial"
+        and resolved_phys_opened is True
+        and not synthetic
+        and build_mode == "real_toolchain"
+    )
+    simulated_e2e_pass = bool(within_2s and resolved_tclass in ("mock", "simulated_serial"))
 
     timing_summary = {
         "detect_ms": detect_ms,
@@ -450,6 +496,8 @@ def evaluate_e2e_sample(
         "cycle": cycle,
         "module": module_name,
         "source": source_label,
+        "transport_class": resolved_tclass,
+        "serial_port_opened": resolved_phys_opened,
         "measurement_mode": measurement_mode,
         "is_simulated": is_simulated,
         "ok": all_nodes_passed,
@@ -558,18 +606,24 @@ def run_save_to_effective(
     mod_label = name or (resolved_src.parent.name if resolved_src.name == "module.c" else resolved_src.stem)
 
     dev = harness.transport
-    transport_is_simulated = (
-        isinstance(dev, MockDeviceTransport)
-        or getattr(dev, "_serial_factory", None) is not None
+    tclass = classify_transport(dev)
+    if synthetic and not is_synthetic_allowed_transport(dev):
+        raise ValueError(
+            f"Refusing synthetic=True on transport class '{tclass}'; "
+            f"synthetic images are restricted to offline mock or in-memory simulated serial."
+        )
+
+    transport_is_simulated: bool | None = (
+        True if tclass in ("mock", "simulated_serial") else (False if tclass == "physical_serial" else None)
     )
-    is_simulated_run = bool(transport_is_simulated or synthetic)
-    environment = env_info if env_info is not None else collect_environment_info(profile.name)
-    environment = {
-        **environment,
-        "offline_only": is_simulated_run,
-        "serial_port_opened": not is_simulated_run,
-        "transport_kind": type(dev).__name__ if dev is not None else "None",
-    }
+    if tclass == "unknown":
+        top_measurement_mode = "UNKNOWN_TRANSPORT"
+    elif tclass in ("mock", "simulated_serial"):
+        top_measurement_mode = "SIMULATED_SYNTHETIC" if synthetic else "SIMULATED_MOCK_TRANSPORT"
+    else:
+        top_measurement_mode = "HARDWARE_HIL"
+
+    base_env = env_info if env_info is not None else collect_environment_info(profile.name)
 
     samples: list[dict[str, Any]] = []
     poll_s = poll_ms / 1000.0
@@ -617,13 +671,16 @@ def run_save_to_effective(
                 )
 
             if save_ev is None:
+                tele_now = transport_open_telemetry(dev)
                 samples.append(
                     {
                         "cycle": cyc,
                         "module": mod_label,
                         "source": rel_src,
-                        "measurement_mode": "SIMULATED_MOCK_TRANSPORT" if is_simulated_run else "HARDWARE_HIL",
-                        "is_simulated": is_simulated_run,
+                        "transport_class": tclass,
+                        "serial_port_opened": tele_now["serial_port_opened"],
+                        "measurement_mode": top_measurement_mode,
+                        "is_simulated": transport_is_simulated,
                         "ok": False,
                         "outcome_category": "timeout",
                         "error_code": "save_wait_timeout",
@@ -650,6 +707,7 @@ def run_save_to_effective(
                 synthetic=synthetic,
             )
             verify_done_perf_s = time.perf_counter()
+            tele_after = transport_open_telemetry(dev)
             sample = evaluate_e2e_sample(
                 cycle=cyc,
                 module_name=mod_label,
@@ -660,6 +718,8 @@ def run_save_to_effective(
                 run_mock=run_mock,
                 synthetic=synthetic,
                 transport_is_simulated=transport_is_simulated,
+                transport_class=tclass,
+                physical_serial_opened=tele_after["serial_port_opened"],
                 previous_crc32=prev_crc,
             )
             rb_crc = sample["nodes"]["readback_verify"].get("reported_crc32")
@@ -676,6 +736,14 @@ def run_save_to_effective(
             _run_cycles_on(tmp_mod, use_trigger=True)
     else:
         _run_cycles_on(resolved_src, use_trigger=False)
+
+    # Capture ACTUAL observed serial-open telemetry AFTER execution (never guessed)
+    final_tele = transport_open_telemetry(dev)
+    environment = {
+        **base_env,
+        "transport_kind": type(dev).__name__ if dev is not None else "None",
+        **final_tele,
+    }
 
     # Aggregate statistics across valid (all-7-nodes-passed) samples only
     valid_samples = [s for s in samples if s["ok"]]
@@ -696,13 +764,20 @@ def run_save_to_effective(
     failed_samples = [s for s in samples if not s["ok"]]
     all_cycles_ok = len(failed_samples) == 0 and len(valid_samples) == cycles
     all_within_2s = all_cycles_ok and all(s["within_2s_budget"] for s in valid_samples)
-    hardware_e2e_verified = all_within_2s and all(s["hardware_e2e_pass"] for s in valid_samples)
+    hardware_e2e_verified = bool(
+        all_within_2s
+        and tclass == "physical_serial"
+        and final_tele["serial_port_opened"] is True
+        and all(s["hardware_e2e_pass"] for s in valid_samples)
+    )
 
-    if hardware_e2e_verified:
+    if tclass == "unknown":
+        verdict = "UNVERIFIED_UNKNOWN_TRANSPORT"
+    elif hardware_e2e_verified:
         verdict = "HIL_E2E_PASS_UNDER_2S"
-    elif all_cycles_ok and is_simulated_run:
+    elif all_cycles_ok and tclass in ("mock", "simulated_serial"):
         verdict = "SIMULATED_E2E_ALL_NODES_OK_NOT_HIL"
-    elif all_cycles_ok and not is_simulated_run:
+    elif all_cycles_ok and tclass == "physical_serial":
         verdict = "HIL_E2E_OVER_2S_BUDGET"
     else:
         verdict = "E2E_FAILED_OR_INCOMPLETE"
@@ -717,7 +792,7 @@ def run_save_to_effective(
         "schema_version": "mdl.p3.save_to_effective.v1",
         "ok": all_cycles_ok,
         "verdict": verdict,
-        "measurement_mode": "SIMULATED_SYNTHETIC" if synthetic else ("SIMULATED_MOCK_TRANSPORT" if is_simulated_run else "HARDWARE_HIL"),
+        "measurement_mode": top_measurement_mode,
         "hardware_e2e_verified": hardware_e2e_verified,
         "real_2s_claim_allowed": hardware_e2e_verified,
         "exit_code": exit_code,
@@ -826,6 +901,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         msg = "Specify exactly one transport: either --mock (offline simulation) or --port <PORT> (hardware HIL)."
         if args.json:
             sys.stdout.write(json.dumps({"ok": False, "error": {"code": "invalid_arguments", "message": msg}}, indent=2) + "\n")
+        else:
+            sys.stderr.write(f"[ERROR] {msg}\n")
+        return EXIT_ARG_ERROR
+
+    if bool(args.synthetic) and bool(args.port):
+        msg = "Refusing `--synthetic` with physical `--port`: synthetic images are restricted to offline `--mock`."
+        if args.json:
+            sys.stdout.write(
+                json.dumps({"ok": False, "error": {"code": "synthetic_forbidden_on_serial", "message": msg}}, indent=2)
+                + "\n"
+            )
         else:
             sys.stderr.write(f"[ERROR] {msg}\n")
         return EXIT_ARG_ERROR

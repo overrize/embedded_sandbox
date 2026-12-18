@@ -642,6 +642,11 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-18 antigravity（P3.1 模拟与真实串口传输边界加固）
+
+- **封堵 `synthetic` + 物理串口组合并实事件化串口开口遥测（关闭 `52ed04c` REVIEW 问题）**：在 `mdl/tools/harness/transport.py` 新增 `classify_transport()`（`mock`/`simulated_serial`/`physical_serial`/`unknown`）与 `transport_open_telemetry()`，在 `SerialDeviceTransport._open()` 实际成功打开后记录 `_serial_opened`/`_physical_serial_opened`/`_serial_open_count`；在 `cli.py`（`watch-e2e` 与 `push`）及 `save_to_effective.py` CLI 构造传输对象前拒绝 `--port` + `--synthetic`，在 `run_save_to_effective()` 与 `MdlHarness.push()` 同步拒收非模拟传输的 `synthetic`（零开口、零发送），保留 `--mock --synthetic` 离线模拟；修复 `save_to_effective.py` 按 `synthetic` 误计 `offline_only` 及未知传输误计 HIL/离线的问题（未知传输统一判 `UNVERIFIED_UNKNOWN_TRANSPORT`、`offline_only=null`、`serial_port_opened=null`，物理串口无实际开口事件不得报 HIL 通过）。
+- **离线反例回归与证据刷新**：扩充 `mdl/tools/harness/test_p3_save_to_effective.py` 至 **10/10 PASS**，全量 Harness Python 离线回归 **112/112 PASS**；刷新 `docs/evidence/p3_esp32s31_e2e_mock.json`（5/5 `simulated_all_nodes_ok`，`hardware_e2e_verified=false`，含真实开口计数遥测），详见 `docs/mdl_audit.md` §34。
+
 ### 2026-12-18 antigravity（P3 ESP32-S31 “存盘到生效 `<2s`”端到端测量路径与模拟回归）
 
 - **复用 `Harness.push` 补齐 7 节点端到端测量路径（零平行实现、不改既有默认策略）**：在 `mdl/tools/harness/transport.py` 分离记录 `send_ms`/`device_ack_ms`/`ack_code`/`simulated`；在 `mdl/tools/harness/core.py` 保证指定目标时本地 `check()`（含 `mock_host`）先于设备交互执行（`mock` 失败 0 字节发送），并透出全阶段耗时与 `readback_verified`；新增 `mdl/tools/harness/save_to_effective.py` 并接入 `python -m mdl.tools.harness watch-e2e`，强制校验 `save → detect → mock → compile_pack → send → device_ack → readback_verify(name+CRC+RUNNING)` 全部 7 节点，缺节点报 `incomplete_nodes`、明确区分 `mock_failed`/`timeout`/`stale_crc`/`outcome_unknown` 与模拟结果（`hardware_e2e_verified=false`），保留 `watch.py` 与默认 `persist=False` 不变。

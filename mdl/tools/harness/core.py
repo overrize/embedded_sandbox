@@ -45,7 +45,10 @@ from .transport import (
     RES_KIND_IDS,
     TransportError,
     build_synthetic_mdl_image,
+    classify_transport,
+    is_synthetic_allowed_transport,
     parse_mdl_image,
+    transport_open_telemetry,
 )
 
 HERE = Path(__file__).resolve().parent
@@ -895,6 +898,26 @@ class MdlHarness:
         if isinstance(dev, dict):
             return dev
 
+        # Strict boundary: synthetic images are NEVER permitted on physical serial or unknown transports.
+        if synthetic and not is_synthetic_allowed_transport(dev):
+            tele = transport_open_telemetry(dev)
+            return _err_resp(
+                "push",
+                code="synthetic_forbidden_on_serial",
+                message=(
+                    f"Refusing to push synthetic .mdl image over transport class "
+                    f"'{tele['transport_class']}'; synthetic images are restricted to offline "
+                    f"mock or in-memory simulated transports."
+                ),
+                next_action="Remove --synthetic to build with the real target toolchain, or use --mock.",
+                exit_code=EXIT_ARG_ERROR,
+                timing_ms={"total": _ms(time.perf_counter() - t0)},
+                details={
+                    "device_send_attempted": False,
+                    **tele,
+                },
+            )
+
         # Determine target & pre-push baseline.
         # When `target` is explicitly supplied, run local pre-flight check() (including
         # mock_host & compile/pack) FIRST so mock/build failures NEVER touch the device.
@@ -1271,6 +1294,13 @@ class MdlHarness:
             if (not one_shot and verified_mod is not None)
             else None
         )
+        tele = transport_open_telemetry(dev)
+        tclass = tele["transport_class"]
+        transport_simulated: bool | None = (
+            True
+            if tclass in ("mock", "simulated_serial")
+            else (False if tclass == "physical_serial" else None)
+        )
         return _ok_resp(
             "push",
             {
@@ -1283,7 +1313,9 @@ class MdlHarness:
                 "ack_received": bool(tx_res.get("ack_received", True)),
                 "ack_code": tx_res.get("ack_code"),
                 "frame_bytes": int(tx_res.get("frame_bytes", len(image_bytes) + 13)),
-                "transport_simulated": bool(tx_res.get("simulated", isinstance(dev, MockDeviceTransport))),
+                "transport_class": tclass,
+                "transport_simulated": transport_simulated,
+                "serial_open_telemetry": tele,
                 "image_bytes": len(image_bytes),
                 "dict_meta_size_bytes": len(dict_meta_bytes),
                 "manifest": chk["data"]["manifest"],

@@ -526,6 +526,18 @@ class MockDeviceTransport(DeviceTransport):
 
     # ---- DeviceTransport methods ----
 
+    @property
+    def serial_opened(self) -> bool:
+        return False
+
+    @property
+    def physical_serial_opened(self) -> bool:
+        return False
+
+    @property
+    def serial_open_count(self) -> int:
+        return 0
+
     def inspect(self) -> dict[str, Any]:
         fault = self._consume_fault("inspect")
         if fault and fault["kind"] in ("timeout", "disconnect"):
@@ -1058,12 +1070,29 @@ class SerialDeviceTransport(DeviceTransport):
         self._log_max = log_lines
         self._last_inspect_raw: dict[str, Any] | None = None
         self._last_frame_timing: dict[str, Any] = {}
+        self._serial_opened: bool = False
+        self._physical_serial_opened: bool = False
+        self._serial_open_count: int = 0
+
+    @property
+    def serial_opened(self) -> bool:
+        return self._serial_opened
+
+    @property
+    def physical_serial_opened(self) -> bool:
+        return self._physical_serial_opened
+
+    @property
+    def serial_open_count(self) -> int:
+        return self._serial_open_count
 
     def _open(self) -> None:
         if self._ser is not None:
             return
         if self._serial_factory is not None:
             self._ser = self._serial_factory(self.port, self.baud, timeout=0.002)
+            self._serial_opened = True
+            self._serial_open_count += 1
             return
         try:
             import serial  # type: ignore[import-not-found]
@@ -1083,6 +1112,9 @@ class SerialDeviceTransport(DeviceTransport):
             ser.rts = False
             ser.open()
             self._ser = ser
+            self._serial_opened = True
+            self._physical_serial_opened = True
+            self._serial_open_count += 1
         except Exception as exc:  # noqa: BLE001
             raise TransportError(
                 f"Could not open serial port {self.port}: {exc}",
@@ -1548,3 +1580,58 @@ class SerialDeviceTransport(DeviceTransport):
             if self._ser is not None:
                 self._pump(0.1, stop_on_frame=False)
             return list(self._log[-max(1, int(max_lines)) :])
+
+
+def classify_transport(dev: Any) -> str:
+    """Strictly classify transport into 'mock', 'simulated_serial', 'physical_serial', or 'unknown'.
+
+    Unknown transports are NEVER treated as hardware HIL or offline mock.
+    """
+    if isinstance(dev, MockDeviceTransport):
+        return "mock"
+    if isinstance(dev, SerialDeviceTransport):
+        if getattr(dev, "_serial_factory", None) is not None:
+            return "simulated_serial"
+        return "physical_serial"
+    return "unknown"
+
+
+def is_synthetic_allowed_transport(dev: Any) -> bool:
+    """Allow synthetic .mdl images ONLY on offline mock or in-memory simulated serial."""
+    return classify_transport(dev) in ("mock", "simulated_serial")
+
+
+def transport_open_telemetry(dev: Any) -> dict[str, Any]:
+    """Read actual serial-open telemetry from runtime events (never guessed for unknown transports)."""
+    tclass = classify_transport(dev)
+    if tclass == "mock":
+        return {
+            "transport_class": "mock",
+            "offline_only": True,
+            "serial_port_opened": False,
+            "transport_opened": False,
+            "serial_open_count": 0,
+        }
+    if tclass == "simulated_serial":
+        return {
+            "transport_class": "simulated_serial",
+            "offline_only": True,
+            "serial_port_opened": False,
+            "transport_opened": bool(dev.serial_opened),
+            "serial_open_count": int(dev.serial_open_count),
+        }
+    if tclass == "physical_serial":
+        return {
+            "transport_class": "physical_serial",
+            "offline_only": False,
+            "serial_port_opened": bool(dev.physical_serial_opened),
+            "transport_opened": bool(dev.serial_opened),
+            "serial_open_count": int(dev.serial_open_count),
+        }
+    return {
+        "transport_class": "unknown",
+        "offline_only": None,
+        "serial_port_opened": None,
+        "transport_opened": None,
+        "serial_open_count": None,
+    }

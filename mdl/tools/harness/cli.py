@@ -538,6 +538,21 @@ def main(argv: list[str] | None = None) -> int:
                 },
                 as_json,
             )
+        if bool(args.synthetic) and bool(use_port):
+            return _emit(
+                {
+                    "ok": False,
+                    "action": "watch_e2e",
+                    "timing_ms": {"total": 0.0},
+                    "error": {
+                        "code": "synthetic_forbidden_on_serial",
+                        "exit_code": EXIT_ARG_ERROR,
+                        "message": "Refusing `--synthetic` with physical `--port`: synthetic images are restricted to offline `--mock`.",
+                        "next_action": "Use `--mock --synthetic` for offline simulation, or omit `--synthetic` for hardware HIL.",
+                    },
+                },
+                as_json,
+            )
         w_transport: Any = None
         try:
             if use_mock:
@@ -587,6 +602,22 @@ def main(argv: list[str] | None = None) -> int:
         else:
             sys.stdout.write(format_e2e_human(report) + "\n")
         return int(report["exit_code"])
+
+    if args.command == "push" and bool(getattr(args, "synthetic", False)) and bool(getattr(args, "port", None)):
+        return _emit(
+            {
+                "ok": False,
+                "action": "push",
+                "timing_ms": {"total": 0.0},
+                "error": {
+                    "code": "synthetic_forbidden_on_serial",
+                    "exit_code": EXIT_ARG_ERROR,
+                    "message": "Refusing `push --synthetic` with physical `--port`: synthetic images are restricted to offline `--mock`.",
+                    "next_action": "Use `--mock --synthetic` for offline testing, or omit `--synthetic` to push a real build.",
+                },
+            },
+            as_json,
+        )
 
     transport = None
     state_path = None
