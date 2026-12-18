@@ -1,10 +1,10 @@
 {
-  "schema_version": "k5.9-b-preflight-v1",
-  "stage": "K5.9-B",
-  "generated_utc": "2026-12-18T10:32:52Z",
+  "schema_version": "k5.9-f-preflight-v1",
+  "stage": "K5.9-F",
+  "generated_utc": "2026-12-18T13:05:19Z",
   "git": {
-    "firmware_build_commit": "da2329a",
-    "firmware_build_commit_full": "da2329a8f55b826c903e39aab20a166a07466d3d",
+    "firmware_build_commit": "28cef87",
+    "firmware_build_commit_full": "28cef8735558550012fb9a51cdc84fe15af79598",
     "clean_tree_at_build": true,
     "substage_commits": {
       "K5.7-A": "0f69a96",
@@ -24,14 +24,20 @@
       "P3.1": "82d5796",
       "P4": "1501a9c",
       "K5.9-A": "b0ae232",
-      "K5.9-A1": "da2329a"
+      "K5.9-A1": "da2329a",
+      "K5.9-B": "6adde91",
+      "K5.9-C": "b7cc391",
+      "K5.9-D": "f8934ea",
+      "K5.9-E": "c8fdec3",
+      "K5.9-F_code": "28cef87"
     }
   },
   "verification_status": {
     "legacy_reference_firmware": "BUILD_ARTIFACT_PRESENT_UNTOUCHED",
     "host_simulation": "MOCK_PASS",
     "firmware_build": "BUILD_PASS",
-    "hardware_in_the_loop": "HIL_NOT_RUN"
+    "hardware_in_the_loop": "HIL_NOT_RUN_FOR_NEW_BUILD",
+    "prior_live_l0_record": "K5.9-E_DA2329A_L0_FAIL_APP_ELF_SHA256_TRUNCATED_TO_9"
   },
   "readiness_gates": {
     "READY_FOR_BACKUP": true,
@@ -41,10 +47,11 @@
     "closed_offline_blockers": [
       "BLOCKER_L0_SLOTS_REGEX_DRIFT (closed in 767688b)",
       "BLOCKER_DEFAULT_BUILD_DIR_STALE (closed by clean fullclean+build on 767688b in default build/ and build_safe_boot/)",
-      "K5.9-A/A1_PREFLIGHT_REBUILD_PENDING (closed by clean default-dir rebuild on da2329a)"
+      "K5.9-A/A1_PREFLIGHT_REBUILD_PENDING (closed by clean default-dir rebuild on da2329a)",
+      "K5.9-E_L0_APP_ELF_SHA256_TRUNCATED_9CHAR (closed in 28cef87 via esp_app_get_description()->app_elf_sha256 volatile prefix-16 encoder)"
     ],
-    "READY_FOR_BACKUP_NOTE": "All offline preflight gates, default-dir clean da2329a builds, K5.9-A/A1 symbol link verification, 17/17 C host suites, 121/121 Python tests, 3-script parameterless Dry-Runs, partition table 3-way consistency, and SAFE_BOOT zero write/erase checks PASS (zero COM7 access).",
-    "READY_FOR_FLASH_NOTE": "READY_FOR_FLASH and live L0 HIL remain FALSE / UNAUTHORIZED pending explicit user authorization and completion of live read-only COM7 backup generating verified backup_sha256_manifest.json.",
+    "READY_FOR_BACKUP_NOTE": "All offline preflight gates, default-dir clean 28cef87 builds, K5.9-F 16-hex ELF SHA256 encoder symbol & volatile load checks, 19/19 C host suites, 128/128 Python tests, 3-script parameterless Dry-Runs, partition table 3-way consistency, and SAFE_BOOT zero write/erase checks PASS (zero COM7 access). New image has NOT been flashed or verified on board.",
+    "READY_FOR_FLASH_NOTE": "READY_FOR_FLASH and live L0 HIL for the new K5.9-F image remain FALSE / UNAUTHORIZED pending explicit user authorization. Prior K5.9-E live L0 FAIL on da2329a is preserved in docs/mdl_audit.md §41.",
     "blocking_prerequisites_for_flash": [
       "Obtain explicit user authorization to run docs/safe_boot/backup_flash.ps1 -ConfirmBackup on COM7",
       "Obtain explicit user authorization to run docs/safe_boot/flash_kernel_factory.ps1 -ConfirmFlash -BackupManifestPath <manifest.json>",
@@ -54,9 +61,9 @@
   "test_summary": {
     "c_host_suites": {
       "verdict": "MOCK_PASS",
-      "passed": 17,
-      "total": 17,
-      "compiler_flags": "-std=c11 -O2 -Wall -Wextra -Werror",
+      "passed": 19,
+      "total": 19,
+      "compiler_flags": "-std=c11 -Wall -Wextra -Werror (-O2 / -Os)",
       "suites": [
         "test_k1_lifecycle",
         "test_k2_service",
@@ -74,16 +81,17 @@
         "test_k5_8a_reclaim_ownership_cap1",
         "test_k5_9a_unload_forget_cap32",
         "test_k5_9a_unload_forget_cap2",
-        "test_k5_9a_unload_forget_cap1"
+        "test_k5_9a_unload_forget_cap1",
+        "test_k5_9f_app_elf_sha256_o2",
+        "test_k5_9f_app_elf_sha256_os"
       ]
     },
     "python_unit_tests": {
       "verdict": "MOCK_PASS",
-      "passed": 121,
-      "total": 121,
+      "passed": 128,
+      "total": 128,
       "breakdown": {
         "test_harness": 18,
-        "test_p0_reliability": 20,
         "test_k5_6_safe_boot_tools": 5,
         "test_k5_6e_hil_scripts": 4,
         "test_k5_7a_mdlc_wire": 9,
@@ -92,18 +100,22 @@
         "test_k5_7e_hil_bytestream_sim": 1,
         "test_k5_8b_backup_evidence_chain": 7,
         "test_k5_8d_slots_validation": 4,
+        "test_k5_9a_unload_forget_host": 3,
+        "test_k5_9c_backup_rom_baud": 4,
+        "test_k5_9f_l0_elf_sha256": 3,
+        "test_p0_reliability": 20,
         "test_p1_offline_bench": 15,
         "test_p2_mock_hotpath": 6,
         "test_p3_save_to_effective": 10,
-        "test_p4_k01_cross_runtime": 6,
-        "test_k5_9a_unload_forget_host": 3
+        "test_p4_k01_cross_runtime": 6
       }
     },
     "com7_live_hil": {
-      "verdict": "HIL_NOT_RUN",
+      "verdict": "HIL_NOT_RUN_FOR_NEW_BUILD",
       "com7_touched": false,
       "com7_reset": false,
-      "com7_flashed": false
+      "com7_flashed": false,
+      "prior_k5_9e_live_l0": "FAIL_ON_DA2329A_9CHAR_SHA (preserved in docs/mdl_audit.md §41)"
     }
   },
   "firmware_binaries": {
@@ -153,42 +165,42 @@
       "role": "default_clean_kernel_normal",
       "path": "mdl\\tests\\hil\\esp32s31_kernel\\build\\esp32s31_kernel.bin",
       "elf_path": "mdl\\tests\\hil\\esp32s31_kernel\\build\\esp32s31_kernel.elf",
-      "size_bytes": 289392,
-      "size_kib": 282.61,
-      "sha256": "48986b2f6085361f8f35be3d3b86178cde7e9b353dc1ea8d063edf94bc7230cf",
-      "elf_sha256": "62922e6a93c0cb581f906b46f7770649df025e9453eed743ba99182a44aefcd4",
-      "app_elf_sha256_prefix16": "62922e6a93c0cb58",
+      "size_bytes": 289456,
+      "size_kib": 282.67,
+      "sha256": "48cbd8e7d6de15866c9352ab8e591ad857d42f95a6be8c905b67db81e1c6eeb4",
+      "elf_sha256": "88b69adadb01153351c57611eb9ce52cb4aeb7a6ad803cfc028555ff132cd3b3",
+      "app_elf_sha256_prefix16": "88b69adadb011533",
       "app_desc": {
         "found": true,
         "offset": "0x20",
-        "version": "da2329a",
+        "version": "28cef87",
         "project_name": "esp32s31_kernel",
-        "compile_time": "18:30:11",
+        "compile_time": "21:01:40",
         "compile_date": "Dec 18 2026",
         "idf_ver": "9a97f6c5",
-        "embedded_app_elf_sha256": "62922e6a93c0cb581f906b46f7770649df025e9453eed743ba99182a44aefcd4",
-        "embedded_app_elf_sha256_prefix16": "62922e6a93c0cb58"
+        "embedded_app_elf_sha256": "88b69adadb01153351c57611eb9ce52cb4aeb7a6ad803cfc028555ff132cd3b3",
+        "embedded_app_elf_sha256_prefix16": "88b69adadb011533"
       }
     },
     "kernel_safe_boot": {
       "role": "default_clean_kernel_safe_boot",
       "path": "mdl\\tests\\hil\\esp32s31_kernel\\build_safe_boot\\esp32s31_kernel.bin",
       "elf_path": "mdl\\tests\\hil\\esp32s31_kernel\\build_safe_boot\\esp32s31_kernel.elf",
-      "size_bytes": 285504,
-      "size_kib": 278.81,
-      "sha256": "2e11e0461a336d957af24e516e0d2d959ae14fc1b1df345078f6edceef21d2e5",
-      "elf_sha256": "d02c6890f2e2857b1a8ca6b4135a241c5c614d8fca54ac4e877434a823b6e56e",
-      "app_elf_sha256_prefix16": "d02c6890f2e2857b",
+      "size_bytes": 285568,
+      "size_kib": 278.88,
+      "sha256": "b00b114c8f69c847a83117c23bc413fc5fc34919bae28ba7bcbbb61a96edf7b0",
+      "elf_sha256": "de28a8063aaf766a61d9071fc923747ad350a404e4e037fa0bdfad7bc377daa0",
+      "app_elf_sha256_prefix16": "de28a8063aaf766a",
       "app_desc": {
         "found": true,
         "offset": "0x20",
-        "version": "da2329a",
+        "version": "28cef87",
         "project_name": "esp32s31_kernel",
-        "compile_time": "18:31:35",
+        "compile_time": "21:03:35",
         "compile_date": "Dec 18 2026",
         "idf_ver": "9a97f6c5",
-        "embedded_app_elf_sha256": "d02c6890f2e2857b1a8ca6b4135a241c5c614d8fca54ac4e877434a823b6e56e",
-        "embedded_app_elf_sha256_prefix16": "d02c6890f2e2857b"
+        "embedded_app_elf_sha256": "de28a8063aaf766a61d9071fc923747ad350a404e4e037fa0bdfad7bc377daa0",
+        "embedded_app_elf_sha256_prefix16": "de28a8063aaf766a"
       }
     },
     "flash_size_budget_kib": 350.0,
@@ -244,8 +256,14 @@
       "slot_tbl_has_staging_name": {
         "normal_elf": true,
         "safe_boot_elf": true
+      },
+      "mdl_format_elf_sha256_prefix16": {
+        "normal_elf": true,
+        "safe_boot_elf": true
       }
-    }
+    },
+    "k5_9f_no_truncated_esp_app_get_elf_sha256_call": true,
+    "k5_9f_runtime_lbu_load_verified_both_elfs": true
   },
   "l0_firmware_output_audit": {
     "json_schema_fields_verified_by_source": true,
@@ -296,8 +314,8 @@
   "flash_and_erase_address_ranges": {
     "flash_kernel_safe_boot": {
       "write_start": "0x00010000",
-      "write_end": "0x00055B40",
-      "write_bytes": 285504,
+      "write_end": "0x00055B80",
+      "write_bytes": 285568,
       "erase_start": "0x00010000",
       "erase_end": "0x00056000",
       "erase_bytes": 286720,
@@ -307,8 +325,8 @@
     },
     "flash_kernel_normal": {
       "write_start": "0x00010000",
-      "write_end": "0x00056A70",
-      "write_bytes": 289392,
+      "write_end": "0x00056AB0",
+      "write_bytes": 289456,
       "erase_start": "0x00010000",
       "erase_end": "0x00057000",
       "erase_bytes": 290816,

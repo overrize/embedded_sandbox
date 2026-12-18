@@ -901,3 +901,20 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
 - 授权后先比对现场 3 个应用及备份，COM7 115200 仅刷 factory，0x10000 写入 285504 B，擦除范围 [0x10000,0x56000)，verify-flash 摘要一致。使用 da2329a 构建的 SAFE_BOOT，BIN SHA256 2e11e0461a336d957af24e516e0d2d959ae14fc1b1df345078f6edceef21d2e5。
 - HIL L0 **FAIL**，运行 hil-20261218T125305Z-9be55c22。备份验证通过，第二项 json_schema_strict_valid 失败。实机报 d02c6890f，预期 d02c6890f2e2857b。ESP-IDF 配置 CONFIG_APP_RETRIEVE_LEN_ELF_SHA=9 限制 esp_app_get_elf_sha256 的返回长度。不得降低 HIL 校验标准。
 - 另行只读诊断，非 L0 通过。esp32s31-kernel-v1 报 safe_boot=true、auto_restore=false、persist_write=false，五个指令 mem/slots/services/irqs/hb 均通过语义检查。0 个运行实例，Bank 0 seq 3 三个应用名称、大小及 CRC 与刷前一致。心跳 38669 → 39984，未执行 L1–L3、未加载应用。日志保存在本机 .agents/hil/k59_20261218_205154/。
+
+---
+
+## 42. K5.9-F 离线修复 `app_elf_sha256` 9 位截断与 `28cef87` 双配置预检重建（2026-12-18）
+
+- **代码与回归测试独立提交（`28cef87`，保留 §41 首次上板 L0 FAIL 原始证据不改写）**：
+  - **根因**：ESP-IDF 默认 `CONFIG_APP_RETRIEVE_LEN_ELF_SHA=9`，[mdl_kernel_rt.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_kernel_rt.c) 原调用 `esp_app_get_elf_sha256(sha_hex, 17)` 在设备侧仍被截断为 9 位（K5.9-E 实机报 `d02c6890f` 而非 `d02c6890f2e2857b`）。
+  - **生产修复**：新增 [mdl_app_id.h](../mdl/tests/hil/esp32s31_kernel/main/mdl_app_id.h) / [mdl_app_id.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_app_id.c)（注册入 [CMakeLists.txt](../mdl/tests/hil/esp32s31_kernel/main/CMakeLists.txt)）实现 `mdl_format_elf_sha256_prefix16()`：经 `const volatile uint8_t *` 读取 `esp_app_get_description()->app_elf_sha256` 前 8 字节（防 `-O2`/`-Os` 对 `.rodata_desc` 编译期零值常量折叠），按小写 `0-9a-f` 查表保留前导零编码为严格 16 位十六进制 + NUL；遇空指针、短输入（`<8B`）或短缓冲（`<17B`）一律失败关闭写入 `""` 返回 `false`（不补零、不截短、不伪造）。[mdl_kernel_rt.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_kernel_rt.c) 移除 `esp_app_get_elf_sha256()` 调用，改为直接读取 `esp_app_get_description()->app_elf_sha256` 经生产编码器输出；HIL L0 严格 16 位一致性校验零放宽。
+  - **离线回归**：新增 [test_k5_9f_app_elf_sha256.c](../mdl/tests/hil/esp32s31_kernel/host_tests/test_k5_9f_app_elf_sha256.c)（链接生产 `mdl_app_id.c`，覆盖 K5.9-E 实机摘要 `d02c6890f2e2857b`、前导零 `00050a00010f0009`、`-O2`/`-Os` 易变读取、失败关闭与越界守卫）及 [test_k5_9f_l0_elf_sha256.py](../mdl/tools/harness/test_k5_9f_l0_elf_sha256.py)（验证生产路径已去除 `esp_app_get_elf_sha256`、L0 严格拒收 9 位截断/补零/空串并通过前导零 16 位匹配）。
+- **干净源码 `28cef87` 默认目录双配置重建与预检复核（`BUILD_PASS` + `MOCK_PASS`）**：
+  - **标准版** `mdl/tests/hil/esp32s31_kernel/build/esp32s31_kernel.bin`（`app_desc.version = "28cef87"`）：`289,456 B`（`282.67 KiB <= 350 KiB`），BIN SHA256 `48cbd8e7d6de15866c9352ab8e591ad857d42f95a6be8c905b67db81e1c6eeb4`，ELF prefix16 `88b69adadb011533`（与嵌入 `app_desc` 32B 摘要逐字节一致）。
+  - **SAFE_BOOT 版** `mdl/tests/hil/esp32s31_kernel/build_safe_boot/esp32s31_kernel.bin`（`app_desc.version = "28cef87"`）：`285,568 B`（`278.88 KiB <= 350 KiB`），BIN SHA256 `b00b114c8f69c847a83117c23bc413fc5fc34919bae28ba7bcbbb61a96edf7b0`，ELF prefix16 `de28a8063aaf766a`（与嵌入 `app_desc` 32B 摘要逐字节一致）。
+  - **符号/反汇编与安全门控**：两版 ELF 均链接 `mdl_format_elf_sha256_prefix16` 且经 `riscv32-esp-elf-objdump -d` 确认生成真实 `lbu` 运行期加载指令；两版 `mdl_kernel_rt.c.obj` 对 `esp_app_get_elf_sha256` 引用均为 0；14 项静态器件依赖 0 命中；`SAFE_BOOT` `mdl_persist_esp.c.obj` 与 `mdl_kernel_rt.c.obj` 写/擦引用均为 0；三方分区表（`reference` / `build` / `build_safe_boot`）逐字节一致（SHA256 `55aa485f09df5a8a2ff26ff318f32246dfd993ae3cd2d7f004344b37d0517d39`），旧参考固件 `esp32s31_mdl.bin` 原样保留。
+  - **全量主机回归与无参三脚本 Dry-Run**：C 主机测试 **19/19 PASS**（含 `test_k5_9f_app_elf_sha256` `-O2` 与 `-Os`）；Python 离线回归 **128/128 PASS**（17 套件）；`backup_flash.ps1`、`flash_kernel_factory.ps1`（自动验过新 `28cef87` SAFE_BOOT SHA256 `b00b114c...`）、`restore_reference_factory.ps1` 无参 Dry-Run 全部 `exit 0 / [DRY-RUN PASS]`。
+  - **预检证据刷新**：同步更新 [docs/evidence/preflight_report.json](evidence/preflight_report.json) 与 [docs/evidence/k5_6_safe_boot_audit.json](evidence/k5_6_safe_boot_audit.json)（SHA256 `854331b1ebdf76e219e169df66d2072f0bcb0225b05eca55900ac3b692b6b6c9`，`READY_FOR_BACKUP=true`、`READY_FOR_FLASH=false`、`READY_FOR_L0_HIL=false`）。
+- **未验证项**：
+  - **`HIL_NOT_RUN_FOR_NEW_BUILD`**：新构建的 `28cef87` 镜像**尚未刷写上板，未在实机 `COM7` 执行 L0–L3 验证**；旧板 K5.9-E（`da2329a`）首次上板 L0 失败证据完整保留于 §41，本轮未接触设备、未读备份、未再次刷写。
