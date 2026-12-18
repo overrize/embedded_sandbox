@@ -895,3 +895,9 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
 - 分区表前 3072 字节与参考一致，factory 前 814848 字节与参考 SpringBoard BIN 一致。HIL 证据加载器复核设备身份、文件长度和哈希、分区表与 MDB1 通过。备份仅存于本机 .agents/backups/s31_20261218_194113/rom115200，包含 NVS，不入 Git。
 - 复位前后各 3 次 json 查询，旧宿主 ELF 前缀 fd12acd7f，Bank 0、seq 3。app_handwrite C7CE2CE1、app_rgb_lab 9E50EB8B、smart_pad F9C058DA 的运行状态均为 RUNNING，CRC 与备份一致，复位后心跳从 100757 增至 101954。未验证触屏等业务行为。
 - 用实际清单执行 factory 刷写与恢复脚本的 Dry-Run 均退出 0。未执行写入、擦除或真实恢复。新内核 HIL_NOT_RUN，端到端性能目标仍未验证。
+
+## 41. K5.9-E 首次 SAFE_BOOT 实机刷写及 L0（2026-12-18）
+
+- 授权后先比对现场 3 个应用及备份，COM7 115200 仅刷 factory，0x10000 写入 285504 B，擦除范围 [0x10000,0x56000)，verify-flash 摘要一致。使用 da2329a 构建的 SAFE_BOOT，BIN SHA256 2e11e0461a336d957af24e516e0d2d959ae14fc1b1df345078f6edceef21d2e5。
+- HIL L0 **FAIL**，运行 hil-20261218T125305Z-9be55c22。备份验证通过，第二项 json_schema_strict_valid 失败。实机报 d02c6890f，预期 d02c6890f2e2857b。ESP-IDF 配置 CONFIG_APP_RETRIEVE_LEN_ELF_SHA=9 限制 esp_app_get_elf_sha256 的返回长度。不得降低 HIL 校验标准。
+- 另行只读诊断，非 L0 通过。esp32s31-kernel-v1 报 safe_boot=true、auto_restore=false、persist_write=false，五个指令 mem/slots/services/irqs/hb 均通过语义检查。0 个运行实例，Bank 0 seq 3 三个应用名称、大小及 CRC 与刷前一致。心跳 38669 → 39984，未执行 L1–L3、未加载应用。日志保存在本机 .agents/hil/k59_20261218_205154/。

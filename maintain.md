@@ -642,6 +642,10 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-18 Codex（K5.9-E 首次 SAFE_BOOT 上板）
+
+- factory 刷写校验成功，三个应用保留且暂停。L0 因 ELF 前缀只返回 9 位失败，详见 docs/mdl_audit.md §41。
+
 ### 2026-12-18 Codex（K5.9-D 真机备份）
 
 - COM7 以 115200 读取五段并核验，复位后三个应用均 RUNNING，详见 docs/mdl_audit.md §40。板载仍是旧 SpringBoard，未刷写新内核。
