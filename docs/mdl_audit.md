@@ -480,3 +480,20 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
 - **验证分级**：
   - **主机模拟（`MOCK_PASS`）**：[test_k5_7b_hil_anti_false_pass.py](../mdl/tools/harness/test_k5_7b_hil_anti_false_pass.py) **6/6 PASS** + [test_k5_6e_hil_scripts.py](../mdl/tools/harness/test_k5_6e_hil_scripts.py) **4/4 PASS**。
   - **真机验证**：`HIL_NOT_RUN`（禁止触碰 `COM7`）。
+
+---
+
+## 23. K5.7-C 统一延迟资源回收 `DEFERRED_RECLAIM`（2026-12-18）
+
+- **P0 内存安全缺陷根因**：此前 [mdl_kernel_rt.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_kernel_rt.c) 中 7 处调用点在 `stop_worker_task()` 返回 `false`（worker 仍持有宿主锁或工作队列在途发送者未排空）时，仍无条件调用 `reclaim_slot_resources()` 释放 `exec_block`、`allocs[]` 等活跃资源，造成存活任务代码/堆 UAF。
+- **修复实现**：
+  - 新增宿主托管延迟回收管理器 [mdl_reclaim_mgr.h](../mdl/tests/hil/esp32s31_kernel/main/mdl_reclaim_mgr.h) / [mdl_reclaim_mgr.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_reclaim_mgr.c)，实现 `MDL_RECLAIM_DONE_NOW` / `MDL_RECLAIM_DEFERRED_PENDING` / `MDL_RECLAIM_TABLE_FULL` 状态机与 Supervisor 周期重试 `mdl_reclaim_supervisor_tick()`。
+  - 统一改造 `mdl_kernel_rt.c` 全部 7 处运行期回收路径（watchdog 强杀、fault 回收、`init_fail` 回滚、`persist_fail` 回滚、热替换 `RETIRE_OLD`、全量卸载、具名卸载）全部经由 `retire_slot_unified()`：
+    - `stop_worker_task()` 返回 `false` 时保留 trap 绑定、`exec_block`、`allocs[]`、栈、`work_q`、`done_sem` 与活跃 RPC，绝不提前释放；
+    - `mdl_kernel_unload()` 遇到任何延迟回收实例时**严禁提前报成功**，写入明确诊断并返回 `false`；
+    - Supervisor 每个 tick 调用 `mdl_reclaim_supervisor_tick()`，待锁释放且在途发送者排空后一次性安全销毁队列、回收资源并释放槽位对象；
+    - `json` 与 `slots` 命令显式暴露 `deferred_reclaim` 统计与挂起项，表满时递增 `overflows` 绝不静默遗忘。
+- **验证分级**：
+  - **主机模拟（`MOCK_PASS`）**：[test_k5_7c_deferred_reclaim.c](../mdl/tests/hil/esp32s31_kernel/host_tests/test_k5_7c_deferred_reclaim.c)（`-std=c11 -Wall -Wextra -Werror`，真实多线程）**4/4 PASS**（覆盖宿主锁持有 >250ms 7 步真实调用序、Watchdog→热替换 `free_obj` 所有权升级、在途发送者未排空延迟、诊断快照与表满可见性，最终内存基线 100% 归零）。
+  - **实际固件编译（`BUILD_PASS`）**：标准版 `esp32s31_kernel.bin`（`285,696 B / 279.00 KiB <= 350 KiB`）与 SAFE_BOOT 版 `build_safe_boot/esp32s31_kernel.bin`（`282,000 B / 275.39 KiB <= 350 KiB`）均在 ESP-IDF v6.1 下 0 错误通过。
+  - **真机验证**：`HIL_NOT_RUN`（禁止触碰 `COM7`）。
