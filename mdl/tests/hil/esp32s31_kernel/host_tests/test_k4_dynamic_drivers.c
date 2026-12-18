@@ -112,7 +112,7 @@ static const mdl_service_api_t s_svc_api = {
     b_reg, b_unreg, b_query, b_acq, b_rel, b_call, b_dep, b_sub, b_unsub, b_pub, b_poll
 };
 static const mdl_irq_api_t s_irq_api = {
-    NULL, i_attach_timer, NULL, i_detach, i_stats
+    NULL, i_attach_timer, NULL, i_detach, i_stats, NULL
 };
 static const mdl_bus_api_t s_bus_api = { mock_pulse_tx };
 

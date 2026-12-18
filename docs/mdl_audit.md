@@ -434,3 +434,24 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
 - **验证分级**：
   - **主机模拟（`MOCK_PASS`）**：离线单元测试 [test_k5_6_safe_boot_tools.py](../mdl/tools/harness/test_k5_6_safe_boot_tools.py) **5/5 PASS**（双 Bank 选优、坏 Bank 自动回退、缺应用非零退出、内部 MDL CRC 篡改拒绝、以及 PowerShell 全部 fail-closed 拦截，全程零触碰 `COM7`）。
   - **真机验证（`BLOCKED`）**：未执行任何 `COM7` 复位或刷写。
+
+---
+
+## 20. K5.6-E 独立分阶段 HIL 验收脚本与 L0 上板准入评估（2026-12-18）
+
+- **交付物（全部位于 `mdl/tests/hil/esp32s31_kernel/hil_verify/`）**：
+  - 共享传输、前置门控与原始证据记录：[hil_common.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/hil_common.py)（强门控 `require_prior_stage`，缺失或前一级失败立即中止；每阶段自动校验 `mdl_store` 3 个持久化应用零变化并落盘完整原始 JSON 证据）。
+  - **L0 只读安全启动验收**：[run_hil_l0.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_l0.py)（内核标识、`safe_boot/auto_restore/persist_write` 三标志、UART 控制台、3 个持久化应用可读未执行、空槽、1 kHz 心跳、内存基线、拒绝持久化写入）。
+  - **L1 RAM-only 原生模块与动态驱动热替换验收**：[run_hil_l1.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_l1.py)（前置 `L0=PASS`；`k01_bench` → `ws2812_drv` V1 + `gt1151_touch` + `app_touch_led` → V2 热替换与句柄刷新 → V3 初始化失败回滚 → 全部卸载归零与 `mdl_store` 零变化）。
+  - **L2 硬件中断、RPC 压力与看门狗验收**：[run_hil_l2.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_l2.py)（前置 `L1=PASS`；GPTimer / RMT TX-Done `hw_isr > 0` 且 GDMA 严格独立不串账、连续 RPC 压力与 `rpc_pool.in_use == 0`、`k1_hang_init` / `k1_hang_cmd` 看门狗强杀与全资源回收）。
+  - **L3 同步异常恢复验收**：[run_hil_l3.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_l3.py)（双门控：前置 `L2=PASS` **且**显式 `--authorize-l3-fault-injection`；`k1_fault_null` (`k1_null`) 与 `k1_fault_illegal` (`k1_ill`) 记录 `uptime_ms` 复位检测、`mcause`/`mepc`/`mtval`/`text_offset`/模块身份与免复位恢复结果）。
+  - **分阶段总编排器**：[run_hil_suite.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_suite.py)（默认 `--max-stage L0`，前一级失败立即停机，绝不自动推进）。
+- **验证分级（严格区分）**：
+  - **主机模拟（`MOCK_PASS`）**：
+    - 全量 **11 套 C 主机测试套件**（K1, K2, K3, K4, K5.1, K5.2, K5.3, K5.4, K5.6-A 真实 4 线程并发, K5.6-B 有状态 HAL 事务回滚, K5.6-C RMT/GDMA 分离与超时硬中止）`-std=c11 -Wall -Wextra -Werror` **11/11 ALL PASS**。
+    - 全量 **47/47 项 Python 单元测试**（Harness 18 + P0 可靠性 20 + K5.6-D 安全门控 5 + [test_k5_6e_hil_scripts.py](../mdl/tools/harness/test_k5_6e_hil_scripts.py) 4）**ALL PASS**。
+  - **实际固件编译（`BUILD_PASS`）**：
+    - 标准版 `esp32s31_kernel.bin`：`283,664 B (277.02 KiB <= 350 KiB)`，SHA256 `3ca4e89dacffce7aea417259270f737bfb01d6c8b4269a1d913add4047a7e0af`。
+    - 安全启动版 `build_safe_boot/esp32s31_kernel.bin`：`280,016 B (273.45 KiB <= 350 KiB)`，SHA256 `79f54f6cf4e0e06eba310393d90165d1af09cdc7890dff648e5262f756cc4d19`（`mdl_persist_esp.c.obj` 编译期 0 处 Flash 写/擦引用，ELF 14 项禁止模式 0 命中，分区表 3 份逐字节一致）。
+  - **真机验证（`BLOCKED`）**：尚未执行任何 `COM7` 备份、复位或刷写。
+- **准入结论**：**已具备“仅执行全分区只读备份 + 刷写安全启动版 `factory` + 执行 L0 只读验收（随后按需恢复原固件）”的全部前置条件**；L1 / L2 / L3 将严格等待 L0 真机证据落盘及用户逐级放行后再执行。
