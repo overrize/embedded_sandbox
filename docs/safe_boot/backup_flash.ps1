@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    K5.7-D Hardened Read-Only Flash Backup & MDB1 Verification Script (COM7).
+    K5.7-D / K5.9-C Hardened Read-Only Flash Backup & MDB1 Verification Script (COM7).
     Default mode is DRY-RUN (zero serial access). Live read-only backup requires `-ConfirmBackup`.
 
 .DESCRIPTION
@@ -9,9 +9,17 @@
       download mode, interrupting any currently running firmware until backup
       finishes (then `--after hard-reset` on the final region resumes normal boot).
 
+    ROM baudrate reliability invariant (K5.9-C):
+      ESP32-S31 uses `--no-stub` (ROM bootloader). In cross-process backup, Step 1
+      (`read-mac --before default-reset --after no-reset`) leaves the ROM bootloader
+      running for Step 2 (`read-flash --before no-reset`). Switching ROM baud away from
+      its initial 115200 bps in Step 1 causes subsequent cross-process `--before no-reset`
+      sync attempts (which always probe at 115200 bps) to fail with "No serial data received".
+      Therefore default `-Baud` is 115200 and non-115200 baud is rejected before serial access.
+
     Verification steps (any failure emits `ERR_CODE=<CODE>` on stderr and exits non-zero):
-      1. Require a trusted local reference `partition-table.bin`; refuse to approve
-         or emit a flash-usable verified manifest when missing (`ERR_MISSING_REF_PART_TABLE`).
+      1. Require a trusted local reference `partition-table.bin` and valid ROM baud (115200);
+         refuse invalid config before opening serial (`ERR_MISSING_REF_PART_TABLE` / `ERR_UNSAFE_NO_RESET_BAUD`).
       2. Probe chip identity (`read-mac`) and verify chip is ESP32-S31 + capture MAC.
       3. Read-only backup of 5 fixed authorized regions (bootloader, partition_table, nvs, factory, mdl_store).
       4. Verify exact byte length and SHA256 (pure .NET SHA256, zero module autoload) of every region.
@@ -22,7 +30,7 @@
 [CmdletBinding()]
 param(
     [string]$Port = "COM7",
-    [int]$Baud = 460800,
+    [int]$Baud = 115200,
     [string]$OutDir = "",
     [string]$ExpectModules = "app_handwrite,app_rgb_lab,smart_pad",
     [int]$MinModuleCount = 3,
@@ -33,6 +41,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$RomInitialBaud = 115200
 
 function Fail-Gate {
     param(
@@ -66,6 +75,20 @@ if ([string]::IsNullOrWhiteSpace($RefPartitionTablePath)) {
     $RefPartitionTablePath = Join-Path $repoRoot "mdl\tests\hil\esp32s31_mdl\build\partition_table\partition-table.bin"
 }
 
+# K5.9-C Pre-Serial Config Gates: fail closed with clear diagnostics before touching any serial port.
+if ([string]::IsNullOrWhiteSpace($Port)) {
+    Fail-Gate "ERR_INVALID_PORT" 9 "Port must not be empty (e.g. -Port COM7)."
+}
+if ($MinModuleCount -lt 1) {
+    Fail-Gate "ERR_INVALID_MIN_MODULES" 9 "MinModuleCount must be >= 1 (got $MinModuleCount)."
+}
+if ($Baud -le 0) {
+    Fail-Gate "ERR_INVALID_BAUD" 9 ("Invalid -Baud '{0}': must be a positive integer; ESP32-S31 cross-process --no-stub/--before no-reset backup requires ROM initial baud {1}." -f $Baud, $RomInitialBaud)
+}
+if ($Baud -ne $RomInitialBaud) {
+    Fail-Gate "ERR_UNSAFE_NO_RESET_BAUD" 9 ("Unsupported -Baud {0} for cross-process --no-stub/--before no-reset ROM backup: switching ESP32-S31 ROM away from initial {1} bps in Step 1 (read-mac --after no-reset) causes subsequent cross-process --before no-reset read-flash sync to fail (No serial data received). Use -Baud {1} (default)." -f $Baud, $RomInitialBaud)
+}
+
 if (-not (Test-Path $mdb1Script)) {
     Fail-Gate "ERR_MISSING_MDB1_SCRIPT" 1 "Missing MDB1 verifier script: $mdb1Script"
 }
@@ -96,8 +119,8 @@ $regions = @(
 # Default to DRY-RUN unless -ConfirmBackup is explicitly supplied (and -DryRun is not set).
 $isLive = ($ConfirmBackup.IsPresent -and (-not $DryRun.IsPresent))
 
-Write-Host "=== K5.7-D ESP32-S31 Hardened Read-Only Flash Backup ==="
-Write-Host "Port           : $Port ($Baud bps)"
+Write-Host "=== K5.9-C ESP32-S31 Hardened Read-Only Flash Backup ==="
+Write-Host "Port           : $Port ($Baud bps; ROM initial baud locked for cross-process --no-stub/--before no-reset)"
 Write-Host "OutDir         : $OutDir"
 Write-Host "Ref PartTable  : $RefPartitionTablePath (sha256=$refPtSha)"
 Write-Host "Expect Modules : $ExpectModules (min=$MinModuleCount)"
@@ -109,7 +132,7 @@ $macArgs = @(
     "-m", "esptool",
     "--chip", "esp32s31",
     "-p", $Port,
-    "-b", "$Baud",
+    "-b", "$RomInitialBaud",
     "--before", "default-reset",
     "--after", "no-reset",
     "--no-stub",
@@ -123,7 +146,7 @@ if (-not $isLive) {
         $endHex  = ("0x{0:X}" -f ($r.offset + $r.size))
         $dstPath = Join-Path $OutDir $r.file
         $afterMode = if ($r.name -eq "mdl_store") { "hard-reset" } else { "no-reset" }
-        Write-Host ("[STEP 2] [{0}] {1}..{2} ({3}B) -> {4} (after={5})" -f $r.name, $offHex, $endHex, $r.size, $dstPath, $afterMode)
+        Write-Host ("[STEP 2] [{0}] {1}..{2} ({3}B) -> {4} (before=no-reset after={5} baud={6} --no-stub)" -f $r.name, $offHex, $endHex, $r.size, $dstPath, $afterMode, $RomInitialBaud)
     }
     Write-Host ("[STEP 3] Verify partition table against reference sha256={0}" -f $refPtSha)
     Write-Host ("[STEP 4] Verify MDB1 dual-bank: {0} {1} <mdl_store_0x190000.bin> --expect-modules {2} --min-count {3}" -f $PythonExe, $mdb1Script, $ExpectModules, $MinModuleCount)
@@ -165,7 +188,7 @@ for ($idx = 0; $idx -lt $regions.Count; $idx++) {
         "-m", "esptool",
         "--chip", "esp32s31",
         "-p", $Port,
-        "-b", "$Baud",
+        "-b", "$RomInitialBaud",
         "--before", "no-reset",
         "--after", $afterMode,
         "--no-stub",

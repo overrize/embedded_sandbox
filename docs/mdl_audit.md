@@ -867,3 +867,24 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   - **预检证据刷新（保持看板兼容）**：同步更新 [docs/evidence/preflight_report.json](evidence/preflight_report.json) 与 [docs/evidence/k5_6_safe_boot_audit.json](evidence/k5_6_safe_boot_audit.json)（双文件一致 SHA256 `4a78f917ff90940f45ff9115f6160135b6ab1e71f7cc6c9311df5e33f52951d9`，`offline_blockers=[]`、`READY_FOR_BACKUP=true`、`READY_FOR_FLASH=false`、`READY_FOR_L0_HIL=false`、`com7_flashed=false`）。
 - **未验证项与旧应用保护边界**：
   - **`HIL_NOT_RUN`**：未连接或操作 `COM7`、未复位板卡、未执行真机备份/刷写/恢复/L0–L3；板端实机行为仍保持未验证，既有 3 个持久化用户应用（`app_handwrite`、`app_rgb_lab`、`smart_pad`）保护边界未变更。
+
+---
+
+## 39. K5.9-C 离线修复 `backup_flash.ps1` 跨进程 `--no-stub`/`--before no-reset` ROM 波特率可靠性（2026-12-18）
+
+- **实物现场证据与边界（来源于现场记录，本轮未读取实机备份、未干预 Codex 监护中的运行进程、未触碰 `COM7`）**：
+  - 现场原脚本默认 `-Baud 460800` 执行 Step 1（`read-mac --before default-reset --after no-reset --no-stub`）成功读取 MAC，但随后跨进程 Step 2 首区（`read-flash --before no-reset --no-stub`）同步失败报 `No serial data received`。
+  - 根因：ESP32-S31 无 stub（`--no-stub`）走 ROM bootloader，Step 1 请求 `-b 460800` 会向 ROM 下发 `CHANGE_BAUDRATE` 将 ROM UART 切至 `460800` bps 并以 `--after no-reset` 退出；Step 2 新进程以 `--before no-reset` 连接时 `esptool` 始终先按 ROM 初始波特率 `115200` 发送 SYNC 探针，导致波特率失配无应答。
+  - 现场改以显式 `-Baud 115200` 运行旧脚本时，已连续读完前三段（`bootloader`、`partition_table`、`nvs`），正在读取 `factory`（由 Codex 监护，本轮零干预、零读取其输出目录）。
+- **离线脚本修复**：
+  - [docs/safe_boot/backup_flash.ps1](safe_boot/backup_flash.ps1)：
+    - 将默认 `-Baud` 从 `460800` 调整为 ESP32-S31 ROM 初始波特率 `115200`（`$RomInitialBaud = 115200`）；
+    - 在串口与创建 `$OutDir` 之前增加前置参数门控：非 `115200` 波特率一律拒绝并输出稳定错误码 `ERR_CODE=ERR_UNSAFE_NO_RESET_BAUD`（exit 9）与清晰根因/修复提示；非正波特率、空端口、`MinModuleCount < 1` 分别以 `ERR_INVALID_BAUD`、`ERR_INVALID_PORT`、`ERR_INVALID_MIN_MODULES`（exit 9）前置阻断；
+    - Step 1（`read-mac`）与 Step 2（5 次跨进程 `--before no-reset --no-stub read-flash`）全程锁定 `-b $RomInitialBaud`（`115200`），严禁跨进程 `no-reset` 路径切换到非初始波特率；
+    - 完整保留默认 Dry-Run、`-ConfirmBackup` 用户确认、纯 .NET SHA256（零 `Get-FileHash`）、5 分区定长/哈希校验、分区表逐字节校验与 `mdb1_verify.py` 三应用校验及原 `k5.7-d-v1` manifest 格式。
+- **离线验证结果（`MOCK_PASS`，零 `COM7` 访问、零固件与预检文件改动）**：
+  - 新增 [test_k5_9c_backup_rom_baud.py](../mdl/tools/harness/test_k5_9c_backup_rom_baud.py)（**4/4 PASS**）：覆盖默认 Dry-Run 锁定 `115200`、非法/非初始波特率（`460800`/`921600`/`230400`/`57600`/`0`/`-115200`）与空端口/`MinModuleCount=0` 在创建目录与调用 Python/串口前阻断、基于跨进程假 `esptool` ROM 状态机复现 `460800` 现场失步并端到端跑通 `backup_flash.ps1 -ConfirmBackup` + 真实 `mdb1_verify.py`（6 次调用全 `115200`/`--no-stub`、`PSModulePath=""`、5 区哈希与 manifest 校验通过），以及分区表失配/MDB1 缺应用门控回归。
+  - 无参 `docs/safe_boot/backup_flash.ps1` 纯 Dry-Run：`exit 0 / [DRY-RUN PASS]`（`115200 bps`，零串口访问）。
+  - 全量 Harness Python 离线回归：**125/125 PASS**（16 套件）。
+- **未验证项**：
+  - **`HIL_NOT_RUN`**：新版 `backup_flash.ps1` 尚未在真实 `COM7` 设备上执行实机全量备份与实机 `factory`/`mdl_store` 读取收尾验证（现场运行中的旧脚本由 Codex 监护，其最终结果不在本离线提交中采集或声明）；固件与 `docs/evidence/preflight_report.json` / `k5_6_safe_boot_audit.json` 按约束保持未改动。

@@ -642,6 +642,11 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-18 antigravity（K5.9-C 离线修复 `backup_flash.ps1` 跨进程 ROM 连接波特率可靠性）
+
+- **关闭跨进程 `--no-stub`/`--before no-reset` 波特率失步根因**：基于实物现场证据（默认 `460800` 读 MAC 成功、后续跨进程 `no-reset read-flash` 报 `No serial data received`，显式 `-Baud 115200` 连续读完前三段并正在读 `factory`），修改 `docs/safe_boot/backup_flash.ps1` 默认 `-Baud` 为 `115200`，并在串口/建目录前增加 `ERR_UNSAFE_NO_RESET_BAUD`/`ERR_INVALID_BAUD`/`ERR_INVALID_PORT`/`ERR_INVALID_MIN_MODULES` 门控（全程锁定 `-b 115200`，完整保留 `-ConfirmBackup`、分区表与 SHA256/MDB1 校验）。
+- **离线验证与边界**：新增 `mdl/tools/harness/test_k5_9c_backup_rom_baud.py`（**4/4 PASS**，含跨进程 ROM 状态机仿真复现 `460800` 失步与 `115200` 全链路 + 真实 `mdb1_verify.py`），`backup_flash.ps1` 无参 Dry-Run `exit 0 / [DRY-RUN PASS]`，全量 Python 回归 **125/125 PASS**；严格离线，未碰 `COM7`、未读运行中备份、未干预 Codex 监护进程、未改固件或预检报告（`HIL_NOT_RUN`），详见 `docs/mdl_audit.md` §39。
+
 ### 2026-12-18 antigravity（K5.9-B 干净 `da2329a` 默认目录双配置重建与上板前最终离线复验）
 
 - **默认目录从零干净双配置重建与符号复查（`BUILD_PASS`）**：在干净提交 `da2329a`（零产品源码修改，保留 `esp32s31_mdl/build/` 未动）重建 `build/`（标准版 `289,392 B / 282.61 KiB`，BIN SHA256 `48986b2f...`，ELF16 `62922e6a93c0cb58`）与 `build_safe_boot/`（SAFE_BOOT 版 `285,504 B / 278.81 KiB`，BIN SHA256 `2e11e046...`，ELF16 `d02c6890f2e2857b`），嵌入版本均为干净 `da2329a`；确认 `mdl_persist_has_name`/`mdl_reclaim_unload_and_forget`/`mdl_kernel_unload_ex`/`slot_tbl_has_staging_name` 在两版 ELF 均已链接，三方分区表逐字节一致（`55aa485f...`），14 项静态器件依赖 0 命中，SAFE_BOOT `mdl_persist_esp.c.obj` 与 `mdl_kernel_rt.c.obj` 写/擦符号引用均为 0。
