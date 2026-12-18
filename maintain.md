@@ -642,6 +642,11 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-18 antigravity（K5.9-B 干净 `da2329a` 默认目录双配置重建与上板前最终离线复验）
+
+- **默认目录从零干净双配置重建与符号复查（`BUILD_PASS`）**：在干净提交 `da2329a`（零产品源码修改，保留 `esp32s31_mdl/build/` 未动）重建 `build/`（标准版 `289,392 B / 282.61 KiB`，BIN SHA256 `48986b2f...`，ELF16 `62922e6a93c0cb58`）与 `build_safe_boot/`（SAFE_BOOT 版 `285,504 B / 278.81 KiB`，BIN SHA256 `2e11e046...`，ELF16 `d02c6890f2e2857b`），嵌入版本均为干净 `da2329a`；确认 `mdl_persist_has_name`/`mdl_reclaim_unload_and_forget`/`mdl_kernel_unload_ex`/`slot_tbl_has_staging_name` 在两版 ELF 均已链接，三方分区表逐字节一致（`55aa485f...`），14 项静态器件依赖 0 命中，SAFE_BOOT `mdl_persist_esp.c.obj` 与 `mdl_kernel_rt.c.obj` 写/擦符号引用均为 0。
+- **全量回归、无参三脚本 Dry-Run 与预检证据刷新（`MOCK_PASS` + `BUILD_PASS` + `HIL_NOT_RUN`）**：C 主机回归 **17/17 PASS**、Python 离线回归 **121/121 PASS**、`backup_flash.ps1`/`flash_kernel_factory.ps1`/`restore_reference_factory.ps1` 无参纯 Dry-Run 全部 `exit 0 / [DRY-RUN PASS]`；同步刷新 `docs/evidence/preflight_report.json` 与 `docs/evidence/k5_6_safe_boot_audit.json`（SHA256 `4a78f917...`，保持看板兼容，`READY_FOR_BACKUP=true`、`READY_FOR_FLASH=false`、`READY_FOR_L0_HIL=false`、`HIL_NOT_RUN`，保留既有旧应用保护边界），详见 `docs/mdl_audit.md` §38。
+
 ### 2026-12-18 antigravity（K5.9-A1 修复双代同名组合卸载误删持久化副本反例）
 
 - **关闭 `b0ae232` REVIEW 双代同名反例**：修复 `mdl_reclaim_unload_named()` 扫描首个同名槽即提前返回而跳过 `DEFERRED_RECLAIM` 旧代或其他同名槽/在途 `staging` 槽的问题（`mdl_reclaim_mgr.h/.c` + `mdl_kernel_rt.c` 接入 `slot_tbl_has_staging_name`），并在 `mdl_reclaim_unload_and_forget()` 写前入口增加同名未回收实例纵深检查；保证只要同名仍有未回收实例绝不报完成或触发 `remove_named`，异名邻居卸载遗忘不阻塞，监督回收完成后重试只删除一次。

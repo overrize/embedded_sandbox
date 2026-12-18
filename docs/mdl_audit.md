@@ -847,3 +847,23 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
 - **未验证项**：
   - **`PREFLIGHT_REBUILD_PENDING`**：本轮按约束未刷新整包预检固件与 `docs/evidence/preflight_report.json` / `k5_6_safe_boot_audit.json` 哈希，旧 `767688b` 哈希不代表 K5.9-A1 修改后的固件。
   - **`HIL_NOT_RUN`**：严格离线执行，未接触串口或物理板卡。
+
+---
+
+## 38. K5.9-B 干净 `da2329a` 默认目录双配置重建与上板前最终离线复验（2026-12-18）
+
+- **构建基线与边界**：
+  - 在干净工作树 `da2329a`（`da2329a8f55b826c903e39aab20a166a07466d3d`，零产品源码改动、零触碰 `.agents/`、零触碰 `COM7`）复用 K5.8-D 流程，于默认目录 `mdl/tests/hil/esp32s31_kernel/build/` 与 `build_safe_boot/` 完成标准版与 `SAFE_BOOT` 从零干净重建；既有参考固件 `mdl/tests/hil/esp32s31_mdl/build/` 完整保留未改动。
+- **双配置固件、符号链接与安全门控复查（`BUILD_PASS`）**：
+  - **标准版** `mdl/tests/hil/esp32s31_kernel/build/esp32s31_kernel.bin`（嵌入 `app_desc.version = "da2329a"`）：`289,392 B`（`282.61 KiB <= 350 KiB`），BIN SHA256 `48986b2f6085361f8f35be3d3b86178cde7e9b353dc1ea8d063edf94bc7230cf`，ELF SHA256 `62922e6a93c0cb58...`（与嵌入式 `app_desc` 逐字节一致），擦写范围 `0x00010000..0x00057000`（71 扇区，距 `mdl_store` 保留 `1,282,048 B`），14 项静态器件/UI 依赖 0 命中。
+  - **SAFE_BOOT 版** `mdl/tests/hil/esp32s31_kernel/build_safe_boot/esp32s31_kernel.bin`（嵌入 `app_desc.version = "da2329a"`）：`285,504 B`（`278.81 KiB <= 350 KiB`），BIN SHA256 `2e11e0461a336d957af24e516e0d2d959ae14fc1b1df345078f6edceef21d2e5`，ELF SHA256 `d02c6890f2e2857b...`（与嵌入式 `app_desc` 逐字节一致），擦写范围 `0x00010000..0x00056000`（70 扇区，距 `mdl_store` 保留 `1,286,144 B`），14 项静态器件/UI 依赖 0 命中。
+  - **新增 C 符号双版可链接核验**：`riscv32-esp-elf-nm` 确认 `mdl_persist_has_name`、`mdl_reclaim_unload_and_forget`、`mdl_kernel_unload_ex`、`slot_tbl_has_staging_name` 均已在标准版与 `SAFE_BOOT` 两版 ELF 中编译并链接。
+  - **SAFE_BOOT 禁用写擦核验**：`build_safe_boot/sdkconfig` 确认 `CONFIG_MDL_SAFE_BOOT=y`、`# CONFIG_MDL_AUTO_RESTORE is not set`、`# CONFIG_MDL_PERSIST_WRITE is not set`；`riscv32-esp-elf-nm -u` 确认 `build_safe_boot/.../mdl_persist_esp.c.obj` 对 Flash 写/擦符号引用为 **0**，且 `mdl_kernel_rt.c.obj` 对 `mdl_persist_save`/`remove`/`forget` 及写/擦符号引用为 **0**。
+  - **三方分区表与旧参考固件一致**：`reference` / `kernel_normal` / `kernel_safe_boot` 三份 `partition-table.bin`（`3,072 B`）逐字节一致，SHA256 均为 `55aa485f09df5a8a2ff26ff318f32246dfd993ae3cd2d7f004344b37d0517d39`；旧参考固件 `esp32s31_mdl.bin`（`814,848 B`，BIN SHA256 `8debf0d157749ea41df1b95325cf750e6f00c5d106cdee924c49b97e0b74ad92`，ELF prefix16 `fd12acd7f3c1e5d4`）原样保留。
+- **全量主机回归、无参三脚本 Dry-Run 与预检证据刷新（`MOCK_PASS` + `BUILD_PASS` + `HIL_NOT_RUN`）**：
+  - **C 主机回归**：全部 **17/17 PASS**（`-std=c11 -O2 -Wall -Wextra -Werror`，含 K1–K5.8 全部 14 组 + `test_k5_9a_unload_forget` `CAP=32`/`2`/`1`）。
+  - **Python 离线回归**：全部 **121/121 PASS**（15 套件，基于刷新后的预检证据全量通过）。
+  - **三脚本无参纯 Dry-Run**：`docs/safe_boot/backup_flash.ps1`、`docs/safe_boot/flash_kernel_factory.ps1`（自动校验新 `da2329a` SAFE_BOOT SHA256 `2e11e046...` 与三项安全开关）、`docs/safe_boot/restore_reference_factory.ps1`（自动校验旧参考固件 SHA256 `8debf0d1...`）全部 `exit 0 / [DRY-RUN PASS]`、零 stderr、零串口访问。
+  - **预检证据刷新（保持看板兼容）**：同步更新 [docs/evidence/preflight_report.json](evidence/preflight_report.json) 与 [docs/evidence/k5_6_safe_boot_audit.json](evidence/k5_6_safe_boot_audit.json)（双文件一致 SHA256 `4a78f917ff90940f45ff9115f6160135b6ab1e71f7cc6c9311df5e33f52951d9`，`offline_blockers=[]`、`READY_FOR_BACKUP=true`、`READY_FOR_FLASH=false`、`READY_FOR_L0_HIL=false`、`com7_flashed=false`）。
+- **未验证项与旧应用保护边界**：
+  - **`HIL_NOT_RUN`**：未连接或操作 `COM7`、未复位板卡、未执行真机备份/刷写/恢复/L0–L3；板端实机行为仍保持未验证，既有 3 个持久化用户应用（`app_handwrite`、`app_rgb_lab`、`smart_pad`）保护边界未变更。
