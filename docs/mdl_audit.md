@@ -623,3 +623,20 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   1. **`BLOCKER_L0_SLOTS_REGEX_DRIFT`**：真实固件 [mdl_kernel_rt.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_kernel_rt.c#L2380-L2382) `slots` 输出为 `0 active modules | deferred_reclaim=0/32 (in_slot_retiring=0) | Flash: ...`，被 [hil_common.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/hil_common.py) `validate_console_command_output("slots")` 旧正则拒判（`json` 及 `mem`/`services`/`irqs`/`hb` 全部兼容），真机 L0 将在 `uart_cmd_slots_semantic_ok` 必败。
   2. **`BLOCKER_DEFAULT_BUILD_DIR_STALE`**：默认脚本引用的 `mdl/tests/hil/esp32s31_kernel/build_safe_boot/esp32s31_kernel.bin` 仍为前轮 `1c6938d-dirty` 构建（`c92733f6...`），无参 Dry-Run `flash_kernel_factory.ps1` 报 `exit 6 / ERR_CODE=ERR_FW_SHA256_MISMATCH`；显式指定独立新目录 `-FirmwarePath`/`-SdkconfigPath` 的 Dry-Run 及 `backup_flash.ps1`、`restore_reference_factory.ps1` 无参 Dry-Run 均 `exit 0 / [DRY-RUN PASS]`。
 - **未验证项**：`HIL_NOT_RUN`（未实连 `COM7`、未执行真机备份/刷写/恢复/L0–L3）。
+
+---
+
+## 30. K5.8-D 关闭两项离线阻塞与默认目录干净重建预检（2026-12-18）
+
+- **代码与测试独立提交（`767688b`，关闭 `BLOCKER_L0_SLOTS_REGEX_DRIFT`）**：
+  - [hil_common.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/hil_common.py)：按真实固件 [mdl_kernel_rt.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_kernel_rt.c#L2358-L2382) 输出精确更新 `SLOTS_SUMMARY_RE` / `SLOTS_ENTRY_RE` 与 `parse_slots_summary()`，严检 `deferred_cap > 0`、`deferred_pending <= deferred_cap`、`flash_total > 0`、`flash_used <= flash_total`、`slot[i]` 明细行数 `== active`（不放宽任何既有错误/截断拦截），并在 `validate_kernel_json_schema()` 中强制校验 `deferred_reclaim` 计数合法性。
+  - [run_hil_l0.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_l0.py)：L0 在 `empty_slots_no_auto_exec` 中同时校验控制台 `slots`（`active == 0`、`deferred_pending == 0`、`in_slot_retiring == 0`、`persisted == len(persisted_modules)`）与 JSON `deferred_reclaim`（`pending == reserved == in_slot_retiring == overflows == 0`、`items == []`），严拒 L0 非空或回收未净。
+  - 同步对齐 [test_k5_6e_hil_scripts.py](../mdl/tools/harness/test_k5_6e_hil_scripts.py) 模拟器，新增 [test_k5_8d_slots_validation.py](../mdl/tools/harness/test_k5_8d_slots_validation.py)（4 组 25+ 子用例覆盖真实行、旧格式、截断、错误拦截、非法计数与 L0 非空/回收未净反例）。
+- **干净源码 `767688b` 默认目录从零重建（`BUILD_PASS`，关闭 `BLOCKER_DEFAULT_BUILD_DIR_STALE`）**：
+  - 标准版 `mdl/tests/hil/esp32s31_kernel/build/esp32s31_kernel.bin`（嵌入版本 `767688b`）：`288,224 B`（`281.47 KiB <= 350 KiB`），BIN SHA256 `1f1babafecbe562e01f0e979ce1775834cdd5a17f66890acde0c60169b0292a9`，ELF prefix16 `65bf63d22be838a2`，14 项静态器件依赖 0 命中。
+  - SAFE_BOOT 版 `mdl/tests/hil/esp32s31_kernel/build_safe_boot/esp32s31_kernel.bin`（嵌入版本 `767688b`）：`284,448 B`（`277.78 KiB <= 350 KiB`），BIN SHA256 `0dae35b99f44ca72e88984e1415006cede724ae717393408f779920364d314a4`，ELF prefix16 `05cd16e3f4b52386`；`mdl_persist_esp.c.obj` 经 `riscv32-esp-elf-nm -u`（`WRITE_ERASE_HITS=0`）与 ELF 符号表双重确认 0 处 Flash 写/擦引用，14 项静态器件依赖 0 命中。
+  - 3 份分区表（`reference` / `build` / `build_safe_boot`）逐字节一致，SHA256 均为 `55aa485f09df5a8a2ff26ff318f32246dfd993ae3cd2d7f004344b37d0517d39`。
+- **全量离线验证与门控状态（`MOCK_PASS` + `BUILD_PASS` + `HIL_NOT_RUN`）**：
+  - C 主机测试：**14/14 PASS**（`-std=c11 -Wall -Wextra -Werror`）；Python 离线回归：**81/81 PASS**（10 套件）；
+  - 无参 3 脚本纯 Dry-Run（`backup_flash.ps1`、`flash_kernel_factory.ps1`、`restore_reference_factory.ps1`）全部 `exit 0 / [DRY-RUN PASS]`；
+  - 刷新 [docs/evidence/preflight_report.json](evidence/preflight_report.json)（同步 [k5_6_safe_boot_audit.json](evidence/k5_6_safe_boot_audit.json)）：`offline_blockers=[]`、`READY_FOR_BACKUP=true`、`READY_FOR_FLASH=false`、`READY_FOR_L0_HIL=false`（实机备份、刷写与 L0 仍保持未授权、未运行）。

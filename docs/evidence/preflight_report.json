@@ -1,10 +1,10 @@
 {
-  "schema_version": "k5.8-c-preflight-v1",
-  "stage": "K5.8-C",
-  "generated_utc": "2026-12-18T08:31:15Z",
+  "schema_version": "k5.8-d-preflight-v1",
+  "stage": "K5.8-D",
+  "generated_utc": "2026-12-18T08:48:07Z",
   "git": {
-    "firmware_build_commit": "02b79cb",
-    "firmware_build_commit_full": "02b79cb0a73bbace48a792aac9ef7b10e8759f90",
+    "firmware_build_commit": "767688b",
+    "firmware_build_commit_full": "767688b2e2f4fc29e67bdf340bbcb4ac81a0f213",
     "clean_tree_at_build": true,
     "substage_commits": {
       "K5.7-A": "0f69a96",
@@ -14,7 +14,9 @@
       "K5.7-E": "1c6938d",
       "K5.8-A": "ad1b903",
       "K5.8-B": "9a6087c",
-      "K5.8-B1": "02b79cb"
+      "K5.8-B1": "02b79cb",
+      "K5.8-C": "fb15cec",
+      "K5.8-D_code": "767688b"
     }
   },
   "verification_status": {
@@ -27,33 +29,17 @@
     "READY_FOR_BACKUP": true,
     "READY_FOR_FLASH": false,
     "READY_FOR_L0_HIL": false,
-    "READY_FOR_BACKUP_NOTE": "Read-only COM7 backup script Dry-Run, trusted 3072B reference partition table, and esptool v5.4.0 CLI compatibility are verified offline (zero COM7 access performed).",
-    "READY_FOR_FLASH_NOTE": "READY_FOR_FLASH is strictly false: blocked by (1) live COM7 backup not yet executed and no user flash authorization, (2) BLOCKER_L0_SLOTS_REGEX_DRIFT (real firmware 'slots' output fails hil_common.py regex), and (3) BLOCKER_DEFAULT_BUILD_DIR_STALE (default build_safe_boot/ holds older 1c6938d-dirty binary).",
-    "blockers": [
-      {
-        "id": "BLOCKER_L0_SLOTS_REGEX_DRIFT",
-        "severity": "P0_L0_HIL_BLOCKER",
-        "affects": [
-          "HIL_L0",
-          "READY_FOR_FLASH"
-        ],
-        "summary": "Real firmware mdl_kernel_rt.c:2381 prints '%d active modules | deferred_reclaim=%u/%u (in_slot_retiring=%u) | Flash: %u/%uB (%u persisted)', which FAILS hil_common.py validate_console_command_output('slots') regex r'\\d+\\s+active\\s+modules\\s*\\|\\s*Flash:\\s*\\d+/\\d+B\\s*\\(\\d+\\s+persisted\\)'."
-      },
-      {
-        "id": "BLOCKER_DEFAULT_BUILD_DIR_STALE",
-        "severity": "P0_DEFAULT_SCRIPT_PATH_MISMATCH",
-        "affects": [
-          "flash_kernel_factory.ps1_default_path",
-          "READY_FOR_FLASH"
-        ],
-        "summary": "Default script path mdl/tests/hil/esp32s31_kernel/build_safe_boot/esp32s31_kernel.bin (version=1c6938d-dirty, sha256=c92733f62471554a27c99d677beb6e055acb22807474e54405bf82bb8e720491) does NOT match the clean isolated 02b79cb build (version=02b79cb, sha256=bb7c19710be187c916dac10ca8a8ddc27a3c78865432ea92fae42e4325c80796). Unparameterized flash_kernel_factory.ps1 fails closed with ERR_CODE=ERR_FW_SHA256_MISMATCH until build_safe_boot/ is cleanly rebuilt or -FirmwarePath/-SdkconfigPath explicitly points to the clean 02b79cb build."
-      }
+    "offline_blockers": [],
+    "closed_offline_blockers": [
+      "BLOCKER_L0_SLOTS_REGEX_DRIFT (closed in 767688b)",
+      "BLOCKER_DEFAULT_BUILD_DIR_STALE (closed by clean fullclean+build on 767688b in default build/ and build_safe_boot/)"
     ],
+    "READY_FOR_BACKUP_NOTE": "All offline preflight gates, default-dir clean 767688b builds, 3-script parameterless Dry-Runs, partition table 3-way consistency, and esptool v5.4.0 CLI compatibility PASS (zero COM7 access).",
+    "READY_FOR_FLASH_NOTE": "READY_FOR_FLASH and live L0 HIL remain FALSE / UNAUTHORIZED pending explicit user authorization and completion of live read-only COM7 backup generating verified backup_sha256_manifest.json.",
     "blocking_prerequisites_for_flash": [
-      "Resolve BLOCKER_L0_SLOTS_REGEX_DRIFT in hil_common.py (and align MockKernelSession) before live L0 HIL",
-      "Resolve BLOCKER_DEFAULT_BUILD_DIR_STALE by cleanly rebuilding default build_safe_boot/ on target commit or passing explicit -FirmwarePath/-SdkconfigPath",
-      "Run docs/safe_boot/backup_flash.ps1 -ConfirmBackup on COM7 (with user authorization) to produce verified backup_sha256_manifest.json",
-      "Obtain explicit user authorization to execute docs/safe_boot/flash_kernel_factory.ps1 -ConfirmFlash -BackupManifestPath <manifest.json>"
+      "Obtain explicit user authorization to run docs/safe_boot/backup_flash.ps1 -ConfirmBackup on COM7",
+      "Obtain explicit user authorization to run docs/safe_boot/flash_kernel_factory.ps1 -ConfirmFlash -BackupManifestPath <manifest.json>",
+      "Obtain explicit user authorization to run live L0 HIL verification against COM7"
     ]
   },
   "test_summary": {
@@ -81,8 +67,8 @@
     },
     "python_unit_tests": {
       "verdict": "MOCK_PASS",
-      "passed": 77,
-      "total": 77,
+      "passed": 81,
+      "total": 81,
       "breakdown": {
         "test_harness": 18,
         "test_p0_reliability": 20,
@@ -92,7 +78,8 @@
         "test_k5_7b_hil_anti_false_pass": 6,
         "test_k5_7d_flash_guards": 7,
         "test_k5_7e_hil_bytestream_sim": 1,
-        "test_k5_8b_backup_evidence_chain": 7
+        "test_k5_8b_backup_evidence_chain": 7,
+        "test_k5_8d_slots_validation": 4
       }
     },
     "com7_live_hil": {
@@ -146,91 +133,46 @@
       }
     },
     "kernel_normal": {
-      "role": "clean_isolated_kernel_normal",
-      "path": "C:\\Users\\51771\\.gemini\\antigravity-cli\\brain\\4670fbab-c22c-46f6-93d6-010eb0550adf\\scratch\\k58c_build_normal\\esp32s31_kernel.bin",
-      "elf_path": "C:\\Users\\51771\\.gemini\\antigravity-cli\\brain\\4670fbab-c22c-46f6-93d6-010eb0550adf\\scratch\\k58c_build_normal\\esp32s31_kernel.elf",
+      "role": "default_clean_kernel_normal",
+      "path": "mdl\\tests\\hil\\esp32s31_kernel\\build\\esp32s31_kernel.bin",
+      "elf_path": "mdl\\tests\\hil\\esp32s31_kernel\\build\\esp32s31_kernel.elf",
       "size_bytes": 288224,
       "size_kib": 281.47,
-      "sha256": "78b1bc89bf26f329af62351c26aa381e2a3023c1837c500578d3201cf59df203",
-      "elf_sha256": "fa72673f3cb05f9a1ea56a6c37d343d63e63aedf5e2666f7bdc45155c3fb6069",
-      "app_elf_sha256_prefix16": "fa72673f3cb05f9a",
+      "sha256": "1f1babafecbe562e01f0e979ce1775834cdd5a17f66890acde0c60169b0292a9",
+      "elf_sha256": "65bf63d22be838a2918e88d69467a5eeb66f431218ce85ce7772696d891f864a",
+      "app_elf_sha256_prefix16": "65bf63d22be838a2",
       "app_desc": {
         "found": true,
         "offset": "0x20",
-        "version": "02b79cb",
+        "version": "767688b",
         "project_name": "esp32s31_kernel",
-        "compile_time": "16:24:41",
+        "compile_time": "16:43:01",
         "compile_date": "Dec 18 2026",
         "idf_ver": "9a97f6c5",
-        "embedded_app_elf_sha256": "fa72673f3cb05f9a1ea56a6c37d343d63e63aedf5e2666f7bdc45155c3fb6069",
-        "embedded_app_elf_sha256_prefix16": "fa72673f3cb05f9a"
+        "embedded_app_elf_sha256": "65bf63d22be838a2918e88d69467a5eeb66f431218ce85ce7772696d891f864a",
+        "embedded_app_elf_sha256_prefix16": "65bf63d22be838a2"
       }
     },
     "kernel_safe_boot": {
-      "role": "clean_isolated_kernel_safe_boot",
-      "path": "C:\\Users\\51771\\AppData\\Local\\Temp\\k58c_sb\\esp32s31_kernel.bin",
-      "elf_path": "C:\\Users\\51771\\AppData\\Local\\Temp\\k58c_sb\\esp32s31_kernel.elf",
+      "role": "default_clean_kernel_safe_boot",
+      "path": "mdl\\tests\\hil\\esp32s31_kernel\\build_safe_boot\\esp32s31_kernel.bin",
+      "elf_path": "mdl\\tests\\hil\\esp32s31_kernel\\build_safe_boot\\esp32s31_kernel.elf",
       "size_bytes": 284448,
       "size_kib": 277.78,
-      "sha256": "bb7c19710be187c916dac10ca8a8ddc27a3c78865432ea92fae42e4325c80796",
-      "elf_sha256": "a2cbdc80320e47aef043207d102f799a14b11091a6928b823fe39a231e05b9c7",
-      "app_elf_sha256_prefix16": "a2cbdc80320e47ae",
+      "sha256": "0dae35b99f44ca72e88984e1415006cede724ae717393408f779920364d314a4",
+      "elf_sha256": "05cd16e3f4b52386de8c2fcb5f5d291909ce41f1552832cc2136b71929c3890e",
+      "app_elf_sha256_prefix16": "05cd16e3f4b52386",
       "app_desc": {
         "found": true,
         "offset": "0x20",
-        "version": "02b79cb",
+        "version": "767688b",
         "project_name": "esp32s31_kernel",
-        "compile_time": "16:28:56",
+        "compile_time": "16:46:01",
         "compile_date": "Dec 18 2026",
         "idf_ver": "9a97f6c5",
-        "embedded_app_elf_sha256": "a2cbdc80320e47aef043207d102f799a14b11091a6928b823fe39a231e05b9c7",
-        "embedded_app_elf_sha256_prefix16": "a2cbdc80320e47ae"
+        "embedded_app_elf_sha256": "05cd16e3f4b52386de8c2fcb5f5d291909ce41f1552832cc2136b71929c3890e",
+        "embedded_app_elf_sha256_prefix16": "05cd16e3f4b52386"
       }
-    },
-    "default_workspace_dirs_comparison": {
-      "default_kernel_normal": {
-        "role": "default_workspace_build_dir_normal",
-        "path": "mdl\\tests\\hil\\esp32s31_kernel\\build\\esp32s31_kernel.bin",
-        "elf_path": "mdl\\tests\\hil\\esp32s31_kernel\\build\\esp32s31_kernel.elf",
-        "size_bytes": 288224,
-        "size_kib": 281.47,
-        "sha256": "b46ecec3fa3728a7f6bee00145e7b0bc2677464da9bffebd116054bc1dfafbaa",
-        "elf_sha256": "3e10e5a921b5738eb958e0df0cd1fb3fe4ab3cd8793e6209fe7b44d3c3dfbf1a",
-        "app_elf_sha256_prefix16": "3e10e5a921b5738e",
-        "app_desc": {
-          "found": true,
-          "offset": "0x20",
-          "version": "1c6938d-dirty",
-          "project_name": "esp32s31_kernel",
-          "compile_time": "15:42:52",
-          "compile_date": "Dec 18 2026",
-          "idf_ver": "9a97f6c5",
-          "embedded_app_elf_sha256": "3e10e5a921b5738eb958e0df0cd1fb3fe4ab3cd8793e6209fe7b44d3c3dfbf1a",
-          "embedded_app_elf_sha256_prefix16": "3e10e5a921b5738e"
-        }
-      },
-      "default_kernel_safe_boot": {
-        "role": "default_workspace_build_dir_safe_boot",
-        "path": "mdl\\tests\\hil\\esp32s31_kernel\\build_safe_boot\\esp32s31_kernel.bin",
-        "elf_path": "mdl\\tests\\hil\\esp32s31_kernel\\build_safe_boot\\esp32s31_kernel.elf",
-        "size_bytes": 284448,
-        "size_kib": 277.78,
-        "sha256": "c92733f62471554a27c99d677beb6e055acb22807474e54405bf82bb8e720491",
-        "elf_sha256": "5a22e78baea18f7ed5e6bdafa1ef25fb1640e6612721966a4aa1fbbebd1932af",
-        "app_elf_sha256_prefix16": "5a22e78baea18f7e",
-        "app_desc": {
-          "found": true,
-          "offset": "0x20",
-          "version": "1c6938d-dirty",
-          "project_name": "esp32s31_kernel",
-          "compile_time": "15:48:07",
-          "compile_date": "Dec 18 2026",
-          "idf_ver": "9a97f6c5",
-          "embedded_app_elf_sha256": "5a22e78baea18f7ed5e6bdafa1ef25fb1640e6612721966a4aa1fbbebd1932af",
-          "embedded_app_elf_sha256_prefix16": "5a22e78baea18f7e"
-        }
-      },
-      "default_safe_boot_matches_clean_build": false
     },
     "flash_size_budget_kib": 350.0,
     "kernel_normal_within_budget": true,
@@ -244,24 +186,12 @@
       "sha256": "55aa485f09df5a8a2ff26ff318f32246dfd993ae3cd2d7f004344b37d0517d39"
     },
     "kernel_normal": {
-      "path": "C:\\Users\\51771\\.gemini\\antigravity-cli\\brain\\4670fbab-c22c-46f6-93d6-010eb0550adf\\scratch\\k58c_build_normal\\partition_table\\partition-table.bin",
-      "size_bytes": 3072,
-      "size_kib": 3.0,
-      "sha256": "55aa485f09df5a8a2ff26ff318f32246dfd993ae3cd2d7f004344b37d0517d39"
-    },
-    "kernel_safe_boot": {
-      "path": "C:\\Users\\51771\\AppData\\Local\\Temp\\k58c_sb\\partition_table\\partition-table.bin",
-      "size_bytes": 3072,
-      "size_kib": 3.0,
-      "sha256": "55aa485f09df5a8a2ff26ff318f32246dfd993ae3cd2d7f004344b37d0517d39"
-    },
-    "default_build_normal": {
       "path": "mdl\\tests\\hil\\esp32s31_kernel\\build\\partition_table\\partition-table.bin",
       "size_bytes": 3072,
       "size_kib": 3.0,
       "sha256": "55aa485f09df5a8a2ff26ff318f32246dfd993ae3cd2d7f004344b37d0517d39"
     },
-    "default_build_safe_boot": {
+    "kernel_safe_boot": {
       "path": "mdl\\tests\\hil\\esp32s31_kernel\\build_safe_boot\\partition_table\\partition-table.bin",
       "size_bytes": 3072,
       "size_kib": 3.0,
@@ -290,8 +220,8 @@
         "firmware_sample": "iram_exec: free=180000B largest=140000B total=300000B (boot_free=180000B boot_largest=140000B)\r\ndram: free=200000B largest=150000B total=350000B | dma: free=150000B largest=120000B\r\npsram: free=16677216B largest=16000000B total=16777216B | flash_persist: free=96372B used=34700B total=131072B\r\n>"
       },
       "slots": {
-        "compatible": false,
-        "reason": "'slots' output missing summary line '<N> active modules | Flash: ...'",
+        "compatible": true,
+        "reason": "ok",
         "firmware_sample": "0 active modules | deferred_reclaim=0/32 (in_slot_retiring=0) | Flash: 34700/131072B (3 persisted)\r\n>"
       },
       "services": {
@@ -310,7 +240,7 @@
         "firmware_sample": "hb_1khz: ticks=1000 min=998us max=1004us over_1100us=0\r\n>"
       }
     },
-    "all_console_commands_compatible": false
+    "all_console_commands_compatible": true
   },
   "esptool_compatibility_audit": {
     "esptool_version": "5.4.0",
@@ -325,11 +255,7 @@
       "write-flash": true,
       "verify-flash": true
     },
-    "read_mac_regex_compatible": true,
-    "operational_notes": [
-      "ESP32S31StubLoader has no STUB_CODE in esptool v5.4.0; --no-stub is required and uses ROM read_flash_slow (64B blocks), so reading ~1.85 MiB across 5 partitions will be slow.",
-      "backup_flash.ps1 read-flash relies on default --flash-size keep (auto-detect via ROM); esptool advises setting explicit --flash-size if ROM auto-detect fails."
-    ]
+    "read_mac_regex_compatible": true
   },
   "flash_and_erase_address_ranges": {
     "flash_kernel_safe_boot": {
@@ -367,35 +293,23 @@
     }
   },
   "script_dry_runs": {
-    "backup_flash_default": {
+    "backup_flash": {
       "script": "docs/safe_boot/backup_flash.ps1",
       "args": [],
       "exit_code": 0,
       "passed": true,
       "stderr": ""
     },
-    "restore_reference_factory_default": {
-      "script": "docs/safe_boot/restore_reference_factory.ps1",
+    "flash_kernel_factory": {
+      "script": "docs/safe_boot/flash_kernel_factory.ps1",
       "args": [],
       "exit_code": 0,
       "passed": true,
       "stderr": ""
     },
-    "flash_kernel_factory_default_path": {
-      "script": "docs/safe_boot/flash_kernel_factory.ps1",
+    "restore_reference_factory": {
+      "script": "docs/safe_boot/restore_reference_factory.ps1",
       "args": [],
-      "exit_code": 6,
-      "passed": false,
-      "stderr": "ERR_CODE=ERR_FW_SHA256_MISMATCH | Firmware SHA256 mismatch: expected=bb7c19710be187c916dac10ca8a8ddc27a3c78865432ea92fae42e4325c80796 actual=c92733f62471554a27c99d677beb6e055acb22807474e54405bf82bb8e720491"
-    },
-    "flash_kernel_factory_clean_isolated_path": {
-      "script": "docs/safe_boot/flash_kernel_factory.ps1",
-      "args": [
-        "-FirmwarePath",
-        "C:\\Users\\51771\\AppData\\Local\\Temp\\k58c_sb\\esp32s31_kernel.bin",
-        "-SdkconfigPath",
-        "C:\\Users\\51771\\AppData\\Local\\Temp\\k58c_sb\\sdkconfig"
-      ],
       "exit_code": 0,
       "passed": true,
       "stderr": ""

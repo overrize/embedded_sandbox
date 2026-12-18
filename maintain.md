@@ -642,6 +642,11 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-18 antigravity（K5.8-D 关闭两项离线阻塞与默认目录干净重建预检）
+
+- **关闭 `BLOCKER_L0_SLOTS_REGEX_DRIFT`（代码与测试提交 `767688b`）**：按 `mdl_kernel_rt.c:2358-2382` 实际输出更新 `hil_common.py` `slots` 解析与 `deferred_reclaim` schema 校验（严检非法计数、不放宽错误/截断拦截），在 `run_hil_l0.py` 强制校验 L0 控制台与 JSON 槽位为空且延迟回收净空，同步更新模拟器并新增 `test_k5_8d_slots_validation.py`（4/4 PASS）；全量 Python 回归 **81/81 PASS**、C 主机回归 **14/14 PASS**。
+- **关闭 `BLOCKER_DEFAULT_BUILD_DIR_STALE` 并刷新预检证据**：在干净源码 `767688b` 上对默认 `build/`（标准版 `288,224 B` / BIN `1f1babaf...` / ELF prefix16 `65bf63d22be838a2`）与 `build_safe_boot/`（SAFE_BOOT `284,448 B` / BIN `0dae35b9...` / ELF prefix16 `05cd16e3f4b52386`，`nm -u` 写/擦 0 命中）执行 `fullclean + build`，3 份分区表逐字节一致，无参 3 脚本纯 Dry-Run 全部 `exit 0 / [DRY-RUN PASS]`；刷新 `docs/evidence/preflight_report.json`（`offline_blockers=[]`、`READY_FOR_BACKUP=true`、`READY_FOR_FLASH=false`、`READY_FOR_L0_HIL=false`，`HIL_NOT_RUN`），详见 `docs/mdl_audit.md` §30。
+
 ### 2026-12-18 antigravity（K5.8-C 干净基线 `02b79cb` 首次上板前离线预检）
 
 - **离线预检与独立新目录干净构建（未改产品代码、未触板）**：在干净基线 `02b79cb` 独立新目录从零构建标准版（`288,224 B` / `281.47 KiB`，BIN SHA256 `78b1bc89...`，ELF prefix16 `fa72673f3cb05f9a`）与 SAFE_BOOT 版（`284,448 B` / `277.78 KiB`，BIN SHA256 `bb7c1971...`，ELF prefix16 `a2cbdc80320e47ae`），两者嵌入版本均为干净 `02b79cb`、14 项静态器件依赖 0 命中、SAFE_BOOT `mdl_persist_esp.c.obj` 写/擦符号 0 命中、5 份分区表逐字节一致；重跑全量 **14/14 组 C 主机测试**与 **77/77 项 Python 离线测试**全过；离线核验本机 `esptool v5.4.0` 全部参数兼容。
