@@ -455,3 +455,15 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
     - 安全启动版 `build_safe_boot/esp32s31_kernel.bin`：`280,016 B (273.45 KiB <= 350 KiB)`，SHA256 `79f54f6cf4e0e06eba310393d90165d1af09cdc7890dff648e5262f756cc4d19`（`mdl_persist_esp.c.obj` 编译期 0 处 Flash 写/擦引用，ELF 14 项禁止模式 0 命中，分区表 3 份逐字节一致）。
   - **真机验证（`BLOCKED`）**：尚未执行任何 `COM7` 备份、复位或刷写。
 - **准入结论**：**已具备“仅执行全分区只读备份 + 刷写安全启动版 `factory` + 执行 L0 只读验收（随后按需恢复原固件）”的全部前置条件**；L1 / L2 / L3 将严格等待 L0 真机证据落盘及用户逐级放行后再执行。
+
+---
+
+## 21. K5.7-A MDLC 协议统一复用与真实字节流帧测试（2026-12-18）
+
+- **缺陷根因**：`hil_common.py` 原先重复手写了 `MDL_RESP_OK=0x80 / ERROR=0x81 / STATUS=0x82`，与固件 [protocol.h](../mdl/transport/protocol.h) 及 [mdl_proto.py](../mdl/tools/mdl_proto.py) 定义（`RESP_OK=0x81 / RESP_ERROR=0x82 / RESP_STATUS=0x83`）错位 1，导致真机返回 `0x81` 时 `mdlc_load()` 误判失败。
+- **修复实现**：
+  - 彻底删除 `hil_common.py` 中所有重复协议常量与手写帧编解码，统一导入 `mdl/tools/mdl_proto.py`（`build_frame`, `parse_frame`, `FrameCrcError`, `decode_status`, `CMD_*`, `RESP_*`）。
+  - 抽象 `ByteStreamKernelSession`，持久缓冲 `_rx_buf` 正确处理粘包、分包、文本日志与二进制帧混合、CRC 校验失败与未知响应码拒收；`SerialKernelSession` 在 `open()` 前显式置 `dtr=False, rts=False` 防止打开串口触发板级复位。
+- **验证分级**：
+  - **主机模拟（`MOCK_PASS`）**：[test_k5_7a_mdlc_wire.py](../mdl/tools/harness/test_k5_7a_mdlc_wire.py) **9/9 PASS**（直接比对 `protocol.h` 常量、正常 LOAD/UNLOAD `0x81`、ERROR `0x82`、STATUS `0x83`、CRC 错抛 `FrameCrcError`、2B 分包、连续粘包、日志混二进制帧、未知响应码 `0x80/0x99/0x00` 抛 `ProtocolError`）。
+  - **真机验证**：`HIL_NOT_RUN`（本阶段禁止触碰 `COM7`）。

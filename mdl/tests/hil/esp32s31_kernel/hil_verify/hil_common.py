@@ -1,37 +1,35 @@
 #!/usr/bin/env python3
-"""K5.6-E Shared HIL Verification Infrastructure (Transport + Stage Gate + Evidence).
+"""K5.6-E / K5.7-A Shared HIL Verification Infrastructure (Unified mdl_proto Wire Layer).
 
-Supports both real ESP32-S31 UART0 (921600 bps, MDLC binary frames + text console)
-and an offline MockKernelSession for deterministic CI verification without COM7.
+All MDLC wire constants, framing, CRC32 verification, and status decoding are
+imported directly from the single source of truth `mdl/tools/mdl_proto.py`
+(matching `mdl/transport/protocol.h`: RESP_OK=0x81, RESP_ERROR=0x82, RESP_STATUS=0x83).
+Zero duplicate protocol constants live in HIL code.
 """
 
 from __future__ import annotations
 
 import json
-import struct
 import subprocess
+import sys
 import time
-import zlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
-MDL_PROTO_MAGIC = b"MDLC"
-MDL_CMD_LOAD = 0x01
-MDL_CMD_UNLOAD = 0x02
-MDL_CMD_STATUS = 0x03
-MDL_CMD_LOAD_PERSIST = 0x04
+REPO_ROOT_DEFAULT = Path(__file__).resolve().parents[5]
+MDL_TOOLS_DIR = REPO_ROOT_DEFAULT / "mdl" / "tools"
+if str(MDL_TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(MDL_TOOLS_DIR))
 
-MDL_RESP_OK = 0x80
-MDL_RESP_ERROR = 0x81
-MDL_RESP_STATUS = 0x82
+import mdl_proto  # noqa: E402
 
 REQUIRED_USER_APPS = ["app_handwrite", "app_rgb_lab", "smart_pad"]
 
 
-def crc32_ieee(data: bytes) -> int:
-    return zlib.crc32(data) & 0xFFFFFFFF
+class ProtocolError(RuntimeError):
+    """Raised on malformed or unexpected MDLC wire responses."""
 
 
 def git_head_info(repo_root: Path) -> dict[str, Any]:
@@ -49,44 +47,61 @@ def git_head_info(repo_root: Path) -> dict[str, Any]:
         return {"commit": "unknown", "dirty": None}
 
 
+class ByteStream(Protocol):
+    """Minimal byte-stream abstraction shared by real pyserial and wire-level tests."""
+
+    def read(self, size: int = 4096) -> bytes: ...
+    def write(self, data: bytes) -> int: ...
+    def flush(self) -> None: ...
+    def reset_input_buffer(self) -> None: ...
+    def close(self) -> None: ...
+
+
 class KernelSession(Protocol):
     def console_cmd(self, cmd: str, timeout_s: float = 3.0) -> str: ...
     def query_json(self, timeout_s: float = 3.0) -> dict[str, Any]: ...
     def mdlc_load(self, image: bytes, persist: bool = False, timeout_s: float = 10.0) -> tuple[bool, str]: ...
     def mdlc_unload(self, name: str, timeout_s: float = 5.0) -> tuple[bool, str]: ...
+    def mdlc_status(self, timeout_s: float = 5.0) -> dict[str, Any]: ...
     def close(self) -> None: ...
 
 
-class SerialKernelSession:
-    """Real UART0 session speaking both text console and MDLC binary protocol."""
+class ByteStreamKernelSession:
+    """Real byte-stream session speaking both text console and mdl_proto MDLC frames.
 
-    def __init__(self, port: str = "COM7", baud: int = 921600) -> None:
-        import serial  # type: ignore
+    Preserves unconsumed bytes across calls so sticky frames (粘包), fragmented
+    reads (分包), and interleaved console logs + binary frames are all decoded
+    faithfully using `mdl_proto.build_frame` / `mdl_proto.parse_frame`.
+    """
 
-        self.port = port
-        self.baud = baud
-        self._ser = serial.Serial(port, baud, timeout=0.2)
-        time.sleep(0.1)
-        self._ser.reset_input_buffer()
+    def __init__(self, stream: ByteStream) -> None:
+        self._stream = stream
+        self._rx_buf = bytearray()
+        self.last_leading_text: bytes = b""
 
     def close(self) -> None:
-        if self._ser is not None and self._ser.is_open:
-            self._ser.close()
+        self._stream.close()
+
+    def clear_rx(self) -> None:
+        self._rx_buf.clear()
+        self._stream.reset_input_buffer()
 
     def console_cmd(self, cmd: str, timeout_s: float = 3.0) -> str:
-        self._ser.reset_input_buffer()
-        self._ser.write((cmd.strip() + "\r\n").encode("utf-8"))
-        self._ser.flush()
+        self.clear_rx()
+        self._stream.write((cmd.strip() + "\r\n").encode("utf-8"))
+        self._stream.flush()
         chunks: list[str] = []
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
-            data = self._ser.read(4096)
+            data = self._stream.read(4096)
             if data:
                 txt = data.decode("utf-8", errors="replace")
                 chunks.append(txt)
                 joined = "".join(chunks)
                 if "\n> " in joined or joined.rstrip().endswith(">"):
                     break
+            else:
+                time.sleep(0.002)
         return "".join(chunks)
 
     def query_json(self, timeout_s: float = 3.0) -> dict[str, Any]:
@@ -97,46 +112,90 @@ class SerialKernelSession:
                 return json.loads(s)
         raise RuntimeError(f"No valid JSON object returned from 'json' command. Raw={raw!r}")
 
-    def _mdlc_exchange(self, cmd: int, payload: bytes, timeout_s: float) -> tuple[int, bytes]:
-        self._ser.reset_input_buffer()
-        body = struct.pack("<BI", cmd, len(payload)) + payload
-        crc = crc32_ieee(body)
-        frame = MDL_PROTO_MAGIC + body + struct.pack("<I", crc)
-        self._ser.write(frame)
-        self._ser.flush()
-
-        buf = bytearray()
+    def _read_next_mdlc_frame(self, timeout_s: float) -> tuple[int, bytes, bytes]:
         deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
-            chunk = self._ser.read(4096)
+        while True:
+            # First check buffered bytes (handles sticky frames without extra read!)
+            parsed = mdl_proto.parse_frame(bytes(self._rx_buf))
+            if parsed is not None:
+                resp_code, payload, consumed, leading_text = parsed
+                del self._rx_buf[:consumed]
+                self.last_leading_text = leading_text
+                return resp_code, payload, leading_text
+
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Timed out waiting for MDLC response frame after {timeout_s}s "
+                    f"(buffered={len(self._rx_buf)}B)"
+                )
+
+            chunk = self._stream.read(4096)
             if chunk:
-                buf.extend(chunk)
-                idx = buf.find(MDL_PROTO_MAGIC)
-                if idx >= 0 and len(buf) >= idx + 9:
-                    resp_code = buf[idx + 4]
-                    resp_len = struct.unpack_from("<I", buf, idx + 5)[0]
-                    total = idx + 9 + resp_len + 4
-                    if len(buf) >= total:
-                        resp_payload = bytes(buf[idx + 9 : idx + 9 + resp_len])
-                        got_crc = struct.unpack_from("<I", buf, idx + 9 + resp_len)[0]
-                        calc_crc = crc32_ieee(bytes(buf[idx + 4 : idx + 9 + resp_len]))
-                        if got_crc != calc_crc:
-                            raise RuntimeError(
-                                f"MDLC response CRC mismatch: got=0x{got_crc:08X} calc=0x{calc_crc:08X}"
-                            )
-                        return resp_code, resp_payload
-        raise TimeoutError(f"MDLC cmd 0x{cmd:02X} timed out after {timeout_s}s")
+                self._rx_buf.extend(chunk)
+            else:
+                time.sleep(0.002)
+
+    def mdlc_exchange(self, cmd: int, payload: bytes, timeout_s: float = 10.0) -> tuple[int, bytes]:
+        frame = mdl_proto.build_frame(cmd, payload)
+        self._stream.write(frame)
+        self._stream.flush()
+        resp_code, resp_payload, _ = self._read_next_mdlc_frame(timeout_s=timeout_s)
+        if resp_code not in (mdl_proto.RESP_OK, mdl_proto.RESP_ERROR, mdl_proto.RESP_STATUS):
+            raise ProtocolError(
+                f"Unknown MDLC response code 0x{resp_code:02X} for cmd 0x{cmd:02X} "
+                f"(expected 0x81/0x82/0x83)"
+            )
+        return resp_code, resp_payload
 
     def mdlc_load(self, image: bytes, persist: bool = False, timeout_s: float = 10.0) -> tuple[bool, str]:
-        cmd = MDL_CMD_LOAD_PERSIST if persist else MDL_CMD_LOAD
-        code, pay = self._mdlc_exchange(cmd, image, timeout_s=timeout_s)
-        msg = pay.decode("utf-8", errors="replace")
-        return (code == MDL_RESP_OK), msg
+        cmd = mdl_proto.CMD_LOAD_PERSIST if persist else mdl_proto.CMD_LOAD
+        code, pay = self.mdlc_exchange(cmd, image, timeout_s=timeout_s)
+        msg = pay.decode("utf-8", errors="replace").rstrip("\x00")
+        if code == mdl_proto.RESP_OK:
+            return True, msg
+        if code == mdl_proto.RESP_ERROR:
+            return False, msg
+        raise ProtocolError(f"Unexpected MDLC response {mdl_proto.resp_name(code)} (0x{code:02X}) to LOAD")
 
     def mdlc_unload(self, name: str, timeout_s: float = 5.0) -> tuple[bool, str]:
-        code, pay = self._mdlc_exchange(MDL_CMD_UNLOAD, name.encode("ascii"), timeout_s=timeout_s)
-        msg = pay.decode("utf-8", errors="replace")
-        return (code == MDL_RESP_OK), msg
+        code, pay = self.mdlc_exchange(mdl_proto.CMD_UNLOAD, name.encode("ascii"), timeout_s=timeout_s)
+        msg = pay.decode("utf-8", errors="replace").rstrip("\x00")
+        if code == mdl_proto.RESP_OK:
+            return True, msg
+        if code == mdl_proto.RESP_ERROR:
+            return False, msg
+        raise ProtocolError(f"Unexpected MDLC response {mdl_proto.resp_name(code)} (0x{code:02X}) to UNLOAD")
+
+    def mdlc_status(self, timeout_s: float = 5.0) -> dict[str, Any]:
+        code, pay = self.mdlc_exchange(mdl_proto.CMD_STATUS, b"", timeout_s=timeout_s)
+        if code != mdl_proto.RESP_STATUS:
+            raise ProtocolError(
+                f"Expected RESP_STATUS (0x{mdl_proto.RESP_STATUS:02X}), got 0x{code:02X}"
+            )
+        decoded = mdl_proto.decode_status(pay)
+        if not decoded:
+            raise ProtocolError(f"Truncated RESP_STATUS payload ({len(pay)}B, expected >=12B)")
+        return decoded
+
+
+class SerialKernelSession(ByteStreamKernelSession):
+    """Real UART0 session; sets DTR=False & RTS=False BEFORE opening port to prevent board reset."""
+
+    def __init__(self, port: str = "COM7", baud: int = 921600) -> None:
+        import serial  # type: ignore
+
+        self.port = port
+        self.baud = baud
+        ser = serial.Serial()
+        ser.port = port
+        ser.baudrate = baud
+        ser.timeout = 0.2
+        ser.dtr = False
+        ser.rts = False
+        ser.open()
+        time.sleep(0.1)
+        ser.reset_input_buffer()
+        super().__init__(ser)
 
 
 @dataclass
