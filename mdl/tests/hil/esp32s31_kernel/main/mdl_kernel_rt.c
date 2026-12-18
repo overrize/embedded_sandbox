@@ -19,6 +19,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "host_api.h"
+#include "mdl_app_id.h"
 #include "mdl_dict_v1.h"
 #include "mdl_k1_lifecycle.h"
 #include "mdl_k1_trap.h"
@@ -2255,8 +2256,14 @@ void mdl_kernel_print_json(const mdl_hb_snapshot_t *hb)
     mdl_mem_snapshot_t m;
     mdl_kernel_get_mem_snapshot(&m);
 
-    char sha_hex[17] = {0};
-    esp_app_get_elf_sha256(sha_hex, sizeof(sha_hex));
+    const esp_app_desc_t *app_desc = esp_app_get_description();
+    char sha_hex[MDL_APP_ELF_SHA256_BUF_SIZE] = {0};
+    if (app_desc != NULL) {
+        (void)mdl_format_elf_sha256_prefix16(
+            (const volatile uint8_t *)app_desc->app_elf_sha256,
+            sizeof(app_desc->app_elf_sha256),
+            sha_hex, sizeof(sha_hex));
+    }
 
     snprintf(buf, sizeof(buf),
              "{\"abi\":%u,\"arch\":%u,\"board\":%u,\"build\":\"esp32s31-kernel-v1\","

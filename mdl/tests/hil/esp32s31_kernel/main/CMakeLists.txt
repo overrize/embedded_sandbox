@@ -3,6 +3,7 @@ get_filename_component(MDL_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../../.." ABSOLUTE
 idf_component_register(
     SRCS
         "app_main.c"
+        "mdl_app_id.c"
         "mdl_kernel_rt.c"
         "mdl_k1_lifecycle.c"
         "mdl_k1_trap.c"
