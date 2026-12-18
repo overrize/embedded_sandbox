@@ -497,3 +497,18 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   - **主机模拟（`MOCK_PASS`）**：[test_k5_7c_deferred_reclaim.c](../mdl/tests/hil/esp32s31_kernel/host_tests/test_k5_7c_deferred_reclaim.c)（`-std=c11 -Wall -Wextra -Werror`，真实多线程）**4/4 PASS**（覆盖宿主锁持有 >250ms 7 步真实调用序、Watchdog→热替换 `free_obj` 所有权升级、在途发送者未排空延迟、诊断快照与表满可见性，最终内存基线 100% 归零）。
   - **实际固件编译（`BUILD_PASS`）**：标准版 `esp32s31_kernel.bin`（`285,696 B / 279.00 KiB <= 350 KiB`）与 SAFE_BOOT 版 `build_safe_boot/esp32s31_kernel.bin`（`282,000 B / 275.39 KiB <= 350 KiB`）均在 ESP-IDF v6.1 下 0 错误通过。
   - **真机验证**：`HIL_NOT_RUN`（禁止触碰 `COM7`）。
+
+---
+
+## 24. K5.7-D 刷写保护强化与跨环境测试（2026-12-18）
+
+- **已关闭的门控漏洞**：
+  1. **强制期望哈希 (`ERR_MISSING_EXPECTED_SHA256`)**：[flash_kernel_factory.ps1](safe_boot/flash_kernel_factory.ps1)（安全启动刷写）与 [restore_reference_factory.ps1](safe_boot/restore_reference_factory.ps1)（传统/恢复刷写）在 `-ExpectedSha256` 缺失且无法从审计报告或备份 manifest 读取有效 64 位 SHA256 时，一律 fail-closed 拒绝刷写；
+  2. **强制可信参考分区表 (`ERR_MISSING_REF_PART_TABLE`)**：[backup_flash.ps1](safe_boot/backup_flash.ps1) 缺失可信参考 `partition-table.bin` 时拒绝通过 Dry-Run 或生成 verified manifest，并在成功校验后写入 `partition_table_verified=true`；
+  3. **固定授权布局逐项对照 (`ERR_BACKUP_LAYOUT_MISMATCH`)**：`flash_kernel_factory.ps1` 与 `restore_reference_factory.ps1` 严格对照 5 分区名称、偏移、长度、结束地址与纯 .NET SHA256（`bootloader 0x2000/0x6000`、`partition_table 0x8000/0x1000`、`nvs 0x9000/0x6000`、`factory 0x10000/0x180000`、`mdl_store 0x190000/0x40000`）；
+  4. **稳定错误码（免折行抖动）**：3 个脚本统一使用 `[Console]::Error.WriteLine("ERR_CODE=<CODE> | <detail>")`，彻底消除 `Write-Error` 80 列折行导致的测试断言脆弱性；
+  5. **纯 .NET SHA256（零 `Get-FileHash` 模块依赖）**：全部移除 `Get-FileHash`，改用 `[System.Security.Cryptography.SHA256]::Create()`，经实测即使在 `PSModulePath=""` 的最小默认 Windows 环境下也稳定通过；
+  6. **全脚本默认只读 Dry-Run + 串口 `DTR=False/RTS=False`**：`backup_flash.ps1` 改为默认 Dry-Run（实机需 `-ConfirmBackup`），3 个脚本无参均零设备写入/复位；`SerialKernelSession` 与 `restore_reference_factory.ps1` 后置探测均在 `open()` 之前显式设置 `dtr=False, rts=False`。
+- **验证分级**：
+  - **主机模拟（`MOCK_PASS`）**：[test_k5_6_safe_boot_tools.py](../mdl/tools/harness/test_k5_6_safe_boot_tools.py) **5/5 PASS** + [test_k5_7d_flash_guards.py](../mdl/tools/harness/test_k5_7d_flash_guards.py) **7/7 PASS**（含空 `PSModulePath` 与 mock `serial.Serial` `DTR/RTS` 顺序断言）。
+  - **真机验证**：`HIL_NOT_RUN`（禁止触碰 `COM7`）。
