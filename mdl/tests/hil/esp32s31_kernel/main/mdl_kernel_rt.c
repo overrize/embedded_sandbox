@@ -86,8 +86,9 @@ typedef struct {
 } work_msg_t;
 
 typedef struct {
-    mdl_inst_id_t        inst;       /* Global unique instance identity: slot_id + generation */
-    bool                 is_staging; /* True during PREPARE/INITIALIZE before COMMIT */
+    mdl_inst_id_t        inst;           /* Global unique instance identity: slot_id + generation */
+    bool                 is_staging;     /* True during PREPARE/INITIALIZE before COMMIT */
+    bool                 retire_pending; /* K5.8-A: Retained in s_slots[] when deferred table is full */
     module_t             core;
     void                *exec_block;
     size_t               exec_block_size;
@@ -283,6 +284,15 @@ static bool find_and_acquire_inst_wq(mdl_inst_id_t inst, kernel_slot_t **out_slo
     }
     portEXIT_CRITICAL(&s_wq_mux);
     return ok;
+}
+
+static void close_slot_gate_only(kernel_slot_t *s)
+{
+    portENTER_CRITICAL(&s_wq_mux);
+    if (s != NULL && s->wq_gate.state == MDL_WQ_STATE_OPEN) {
+        s->wq_gate.state = MDL_WQ_STATE_CLOSING;
+    }
+    portEXIT_CRITICAL(&s_wq_mux);
 }
 
 static void detach_slot_and_close_gate(int idx, kernel_slot_t *s, bool is_staging)
@@ -970,21 +980,96 @@ static void reclaim_op_free_slot(void *slot_obj, void *ctx)
     free(slot_obj);
 }
 
+static mdl_reclaim_outcome_t retire_slot_with_ticket(kernel_slot_t *s,
+                                                     mdl_reclaim_ticket_t ticket,
+                                                     bool force_kill,
+                                                     bool keep_fault_state,
+                                                     bool free_obj)
+{
+    if (s == NULL) {
+        mdl_reclaim_cancel_reserve(&s_reclaim_mgr, ticket);
+        return MDL_RECLAIM_DONE_NOW;
+    }
+    return mdl_reclaim_retire_with_ticket(&s_reclaim_mgr,
+                                          ticket,
+                                          (void *)s,
+                                          s->inst,
+                                          s->core.name,
+                                          force_kill,
+                                          keep_fault_state,
+                                          free_obj,
+                                          now_uptime_ms());
+}
+
 static mdl_reclaim_outcome_t retire_slot_unified(kernel_slot_t *s,
                                                  bool force_kill,
                                                  bool keep_fault_state,
                                                  bool free_obj)
 {
-    if (s == NULL) return MDL_RECLAIM_DONE_NOW;
-    return mdl_reclaim_retire(&s_reclaim_mgr,
-                              (void *)s,
-                              s->inst,
-                              s->core.name,
-                              force_kill,
-                              keep_fault_state,
-                              free_obj,
-                              now_uptime_ms());
+    return retire_slot_with_ticket(s, MDL_RECLAIM_TICKET_INVALID,
+                                   force_kill, keep_fault_state, free_obj);
 }
+
+static void *slot_tbl_get_slot(uint32_t idx, void *ctx)
+{
+    (void)ctx;
+    return (idx < MDL_KERNEL_MAX_SLOTS) ? (void *)s_slots[idx] : NULL;
+}
+
+static mdl_inst_id_t slot_tbl_get_inst(void *slot_obj, void *ctx)
+{
+    (void)ctx;
+    return ((const kernel_slot_t *)slot_obj)->inst;
+}
+
+static const char *slot_tbl_get_name(void *slot_obj, void *ctx)
+{
+    (void)ctx;
+    return ((const kernel_slot_t *)slot_obj)->core.name;
+}
+
+static bool slot_tbl_is_empty(void *slot_obj, void *ctx)
+{
+    (void)ctx;
+    return ((const kernel_slot_t *)slot_obj)->core.state == MDL_SLOT_EMPTY;
+}
+
+static bool slot_tbl_is_retire_pending(void *slot_obj, void *ctx)
+{
+    (void)ctx;
+    return ((const kernel_slot_t *)slot_obj)->retire_pending;
+}
+
+static void slot_tbl_set_retire_pending(void *slot_obj, bool pending, void *ctx)
+{
+    (void)ctx;
+    ((kernel_slot_t *)slot_obj)->retire_pending = pending;
+}
+
+static void slot_tbl_close_gate_only(void *slot_obj, void *ctx)
+{
+    (void)ctx;
+    close_slot_gate_only((kernel_slot_t *)slot_obj);
+}
+
+static void slot_tbl_detach_slot(uint32_t idx, void *slot_obj, bool is_staging, void *ctx)
+{
+    (void)ctx;
+    detach_slot_and_close_gate((int)idx, (kernel_slot_t *)slot_obj, is_staging);
+}
+
+static const mdl_slot_table_ops_t s_slot_table_ops = {
+    .max_slots          = MDL_KERNEL_MAX_SLOTS,
+    .get_slot           = slot_tbl_get_slot,
+    .get_inst           = slot_tbl_get_inst,
+    .get_name           = slot_tbl_get_name,
+    .is_empty           = slot_tbl_is_empty,
+    .is_retire_pending  = slot_tbl_is_retire_pending,
+    .set_retire_pending = slot_tbl_set_retire_pending,
+    .close_gate_only    = slot_tbl_close_gate_only,
+    .detach_slot        = slot_tbl_detach_slot,
+    .ctx                = NULL,
+};
 
 static void reclaim_slot_resources(kernel_slot_t *s, bool keep_fault_state)
 {
@@ -1203,19 +1288,25 @@ static void supervisor_watchdog_task(void *arg)
         vTaskDelay(pdMS_TO_TICKS(MDL_K1_SUPERVISOR_TICK_MS));
         uint32_t now = now_uptime_ms();
         rt_lock();
-        /* K5.7-C: Retry all DEFERRED_RECLAIM instances before evaluating active slots. */
+        /* K5.7-C / K5.8-A: Retry DEFERRED_RECLAIM entries first (may free capacity),
+         * then retry any table-full in-slot retire_pending instances before watchdog checks. */
         uint32_t rec_n = mdl_reclaim_supervisor_tick(&s_reclaim_mgr, now);
-        if (rec_n > 0u) {
-            char msg[96];
+        uint32_t in_slot_promoted = 0u;
+        uint32_t in_slot_retained = 0u;
+        uint32_t in_slot_done = mdl_reclaim_supervisor_retry_in_slot(
+            &s_reclaim_mgr, &s_slot_table_ops, now, &in_slot_promoted, &in_slot_retained);
+        if (rec_n > 0u || in_slot_done > 0u || in_slot_promoted > 0u) {
+            char msg[128];
             snprintf(msg, sizeof(msg),
-                     "[supervisor] completed deferred reclaim for %" PRIu32 " instance(s)\r\n",
-                     rec_n);
+                     "[supervisor] deferred_reclaim: recovered=%" PRIu32
+                     " in_slot_done=%" PRIu32 " promoted=%" PRIu32 " retained=%" PRIu32 "\r\n",
+                     rec_n, in_slot_done, in_slot_promoted, in_slot_retained);
             mdl_kernel_puts(msg);
         }
 
         for (int i = 0; i < MDL_KERNEL_MAX_SLOTS; i++) {
             kernel_slot_t *s = s_slots[i];
-            if (s == NULL || s->core.state == MDL_SLOT_EMPTY) continue;
+            if (s == NULL || s->core.state == MDL_SLOT_EMPTY || s->retire_pending) continue;
             if (mdl_reclaim_is_deferred(&s_reclaim_mgr, s->inst)) continue;
             mdl_k1_action_t act = mdl_k1_supervisor_evaluate(&s->guard, now);
             if (act == MDL_K1_ACT_KILL_WATCHDOG) {
@@ -1225,13 +1316,17 @@ static void supervisor_watchdog_task(void *arg)
                 s->last_rc = -129;
                 if (s->done_sem != NULL) xSemaphoreGive(s->done_sem);
                 mdl_reclaim_outcome_t ro = retire_slot_unified(s, true, true, false);
-                char msg[128];
+                char msg[144];
                 if (ro == MDL_RECLAIM_DONE_NOW) {
                     snprintf(msg, sizeof(msg), "[supervisor] killed slot[%d] `%s` (watchdog_timeout)\r\n",
                              i, s->core.name);
-                } else {
+                } else if (ro == MDL_RECLAIM_DEFERRED_PENDING) {
                     snprintf(msg, sizeof(msg),
                              "[supervisor] DEFERRED_RECLAIM slot[%d] `%s` (watchdog_timeout; worker alive)\r\n",
+                             i, s->core.name);
+                } else {
+                    snprintf(msg, sizeof(msg),
+                             "[supervisor] TABLE_FULL slot[%d] `%s` (watchdog_timeout; retained in slot for retry)\r\n",
                              i, s->core.name);
                 }
                 mdl_kernel_puts(msg);
@@ -1239,14 +1334,18 @@ static void supervisor_watchdog_task(void *arg)
                 record_fault_locked(i, s, s->guard.fault_mcause, s->guard.fault_mepc,
                                     s->guard.fault_mtval, s->guard.fault_reason);
                 mdl_reclaim_outcome_t ro = retire_slot_unified(s, true, true, false);
-                char msg[144];
+                char msg[160];
                 if (ro == MDL_RECLAIM_DONE_NOW) {
                     snprintf(msg, sizeof(msg),
                              "[supervisor] reclaimed faulted slot[%d] `%s` (%s mepc=0x%08" PRIX32 ")\r\n",
                              i, s->core.name, s->guard.fault_reason, s->guard.fault_mepc);
-                } else {
+                } else if (ro == MDL_RECLAIM_DEFERRED_PENDING) {
                     snprintf(msg, sizeof(msg),
                              "[supervisor] DEFERRED_RECLAIM faulted slot[%d] `%s` (%s mepc=0x%08" PRIX32 ")\r\n",
+                             i, s->core.name, s->guard.fault_reason, s->guard.fault_mepc);
+                } else {
+                    snprintf(msg, sizeof(msg),
+                             "[supervisor] TABLE_FULL faulted slot[%d] `%s` (%s mepc=0x%08" PRIX32 "; retained in slot)\r\n",
                              i, s->core.name, s->guard.fault_reason, s->guard.fault_mepc);
                 }
                 mdl_kernel_puts(msg);
@@ -1491,6 +1590,13 @@ bool mdl_kernel_load_image(const uint8_t *image, size_t len, bool persist,
     for (int i = 0; i < MDL_KERNEL_MAX_SLOTS; i++) {
         if (s_slots[i] != NULL && s_slots[i]->core.state != MDL_SLOT_EMPTY &&
             strncmp(s_slots[i]->core.name, hdr->name, MDL_NAME_MAX) == 0) {
+            if (s_slots[i]->retire_pending) {
+                snprintf(err_buf, err_cap,
+                         "module `%s` is currently unloading (retire_pending); retry later",
+                         hdr->name);
+                rt_unlock();
+                return false;
+            }
             target_idx = i;
             replacing = true;
             break;
@@ -1498,7 +1604,7 @@ bool mdl_kernel_load_image(const uint8_t *image, size_t len, bool persist,
     }
     if (target_idx < 0) {
         for (int i = 0; i < MDL_KERNEL_MAX_SLOTS; i++) {
-            if (s_slots[i] == NULL || s_slots[i]->core.state == MDL_SLOT_EMPTY) {
+            if (s_slots[i] == NULL && s_staging_slots[i] == NULL) {
                 target_idx = i;
                 break;
             }
@@ -1548,12 +1654,35 @@ bool mdl_kernel_load_image(const uint8_t *image, size_t len, bool persist,
         return false;
     }
 
+    if (s_staging_slots[target_idx] != NULL) {
+        rt_unlock();
+        set_err(err_buf, err_cap, "slot hot-swap already in progress");
+        return false;
+    }
+
+    /*
+     * K5.8-A Ownership Gate: Pre-reserve 1 DEFERRED_RECLAIM entry BEFORE any
+     * irreversible state transition (worker creation, flash write, or commit).
+     * Guarantees bounded, retryable ownership for staging (init_fail/persist_fail)
+     * OR old_inst (hot-swap RETIRE_OLD) even if other slots fill the table while
+     * module_init() runs with rt_lock released.
+     */
+    mdl_reclaim_ticket_t reclaim_ticket = MDL_RECLAIM_TICKET_INVALID;
+    if (!mdl_reclaim_reserve(&s_reclaim_mgr, &reclaim_ticket)) {
+        mdl_reclaim_note_overflow(&s_reclaim_mgr);
+        rt_unlock();
+        set_err(err_buf, err_cap,
+                "load rejected (DEFERRED_RECLAIM table full): cannot guarantee rollback/retire ownership");
+        return false;
+    }
+
     size_t total_mem = (size_t)hdr->text_size + data_region_needed;
     size_t alloc_sz = (total_mem + 63u) & ~(size_t)63u;
     if (alloc_sz < 64u) alloc_sz = 64u;
 
     void *new_block = heap_caps_aligned_alloc(64, alloc_sz, MALLOC_CAP_EXEC | MALLOC_CAP_INTERNAL);
     if (new_block == NULL) {
+        mdl_reclaim_cancel_reserve(&s_reclaim_mgr, reclaim_ticket);
         snprintf(err_buf, err_cap, "OOM: need %uB exec SRAM (largest=%uB)",
                  (unsigned)alloc_sz,
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_EXEC | MALLOC_CAP_INTERNAL));
@@ -1564,6 +1693,7 @@ bool mdl_kernel_load_image(const uint8_t *image, size_t len, bool persist,
     kernel_slot_t *staging = alloc_slot_obj();
     if (staging == NULL) {
         heap_caps_free(new_block);
+        mdl_reclaim_cancel_reserve(&s_reclaim_mgr, reclaim_ticket);
         rt_unlock();
         set_err(err_buf, err_cap, "OOM allocating descriptor");
         return false;
@@ -1623,17 +1753,10 @@ bool mdl_kernel_load_image(const uint8_t *image, size_t len, bool persist,
         }
     }
 
-    if (s_staging_slots[target_idx] != NULL) {
-        reclaim_slot_resources(staging, false);
-        free(staging);
-        rt_unlock();
-        set_err(err_buf, err_cap, "slot hot-swap already in progress");
-        return false;
-    }
-
     if (!start_worker_task(staging)) {
         reclaim_slot_resources(staging, false);
         free(staging);
+        mdl_reclaim_cancel_reserve(&s_reclaim_mgr, reclaim_ticket);
         rt_unlock();
         set_err(err_buf, err_cap, "failed to create module worker task");
         return false;
@@ -1641,7 +1764,6 @@ bool mdl_kernel_load_image(const uint8_t *image, size_t len, bool persist,
 
     /* ---- TX Phase 2: INITIALIZE (keep old instance LIVE in s_slots[target_idx]!) ---- */
     kernel_slot_t *backup = replacing ? s_slots[target_idx] : NULL;
-    mdl_inst_id_t old_inst = (backup != NULL) ? backup->inst : MDL_INST_INVALID;
     s_staging_slots[target_idx] = staging;
     staging->core.state = MDL_SLOT_RUNNING;
     staging->core.last_active_tick = now_uptime_ms();
@@ -1654,6 +1776,12 @@ bool mdl_kernel_load_image(const uint8_t *image, size_t len, bool persist,
     BaseType_t got_done = xSemaphoreTake(staging->done_sem, pdMS_TO_TICKS(MDL_K1_INIT_TIMEOUT_MS));
 
     rt_lock();
+    /* Re-validate backup after reacquiring rt_lock (guard against concurrent unload). */
+    kernel_slot_t *cur_backup = (replacing && backup != NULL && s_slots[target_idx] == backup)
+                                    ? backup
+                                    : NULL;
+    mdl_inst_id_t cur_old_inst = (cur_backup != NULL) ? cur_backup->inst : MDL_INST_INVALID;
+
     bool init_failed = (got_done != pdTRUE) || staging->guard.faulted || (staging->last_rc < 0);
     if (init_failed) {
         /* ---- TX ROLLBACK: tear down ONLY staging (new_inst); old_inst untouched! ---- */
@@ -1667,16 +1795,18 @@ bool mdl_kernel_load_image(const uint8_t *image, size_t len, bool persist,
                                 staging->guard.fault_reason);
             snprintf(err_buf, err_cap, "module_init() faulted (%s mepc=0x%08" PRIX32 "); rolled back",
                      staging->guard.fault_reason, staging->guard.fault_mepc);
-        } else if (replacing && backup != NULL) {
+        } else if (cur_backup != NULL) {
             snprintf(err_buf, err_cap, "module_init() returned %d; rolled back to `%s`",
-                     staging->last_rc, backup->core.name);
+                     staging->last_rc, cur_backup->core.name);
         } else {
             snprintf(err_buf, err_cap, "module_init() returned %d; load aborted", staging->last_rc);
         }
         detach_slot_and_close_gate(target_idx, staging, true);
-        mdl_reclaim_outcome_t ro = retire_slot_unified(staging, true, false, true);
-        if (ro != MDL_RECLAIM_DONE_NOW) {
+        mdl_reclaim_outcome_t ro = retire_slot_with_ticket(staging, reclaim_ticket, true, false, true);
+        if (ro == MDL_RECLAIM_DEFERRED_PENDING) {
             mdl_kernel_puts("[kernel][DEFERRED_RECLAIM] init_fail staging queued for supervisor reclaim\r\n");
+        } else if (ro == MDL_RECLAIM_TABLE_FULL) {
+            mdl_kernel_puts("[kernel][TABLE_FULL] unexpected init_fail reclaim overflow\r\n");
         }
         rt_unlock();
         return false;
@@ -1686,12 +1816,14 @@ bool mdl_kernel_load_image(const uint8_t *image, size_t len, bool persist,
         if (!mdl_persist_save(image, (uint32_t)len)) {
             /* ---- TX ROLLBACK on persist failure: old_inst stays 100% live! ---- */
             detach_slot_and_close_gate(target_idx, staging, true);
-            mdl_reclaim_outcome_t ro = retire_slot_unified(staging, false, false, true);
+            mdl_reclaim_outcome_t ro = retire_slot_with_ticket(staging, reclaim_ticket, false, false, true);
             rt_unlock();
             if (ro == MDL_RECLAIM_DONE_NOW) {
                 set_err(err_buf, err_cap, "flash persist save failed; rolled back");
-            } else {
+            } else if (ro == MDL_RECLAIM_DEFERRED_PENDING) {
                 set_err(err_buf, err_cap, "flash persist save failed; staging in DEFERRED_RECLAIM");
+            } else {
+                set_err(err_buf, err_cap, "flash persist save failed; staging reclaim TABLE_FULL");
             }
             return false;
         }
@@ -1703,23 +1835,27 @@ bool mdl_kernel_load_image(const uint8_t *image, size_t len, bool persist,
     s_slots[target_idx] = staging;
     s_staging_slots[target_idx] = NULL;
     staging->is_staging = false;
-    if (replacing && backup != NULL && backup->wq_gate.state == MDL_WQ_STATE_OPEN) {
-        backup->wq_gate.state = MDL_WQ_STATE_CLOSING;
+    if (cur_backup != NULL && cur_backup->wq_gate.state == MDL_WQ_STATE_OPEN) {
+        cur_backup->wq_gate.state = MDL_WQ_STATE_CLOSING;
     }
     portEXIT_CRITICAL(&s_wq_mux);
 
-    mdl_bus_esp_commit(old_inst, staging->inst);
+    mdl_bus_esp_commit(cur_old_inst, staging->inst);
 
     svc_lock();
-    mdl_svc_broker_commit_instance(old_inst, staging->inst);
+    mdl_svc_broker_commit_instance(cur_old_inst, staging->inst);
     svc_unlock();
 
     /* ---- TX Phase 4: RETIRE_OLD (strictly scoped to old_inst; NEVER touches new_inst!) ---- */
-    if (replacing && backup != NULL) {
-        mdl_reclaim_outcome_t ro = retire_slot_unified(backup, false, false, true);
-        if (ro != MDL_RECLAIM_DONE_NOW) {
+    if (cur_backup != NULL) {
+        mdl_reclaim_outcome_t ro = retire_slot_with_ticket(cur_backup, reclaim_ticket, false, false, true);
+        if (ro == MDL_RECLAIM_DEFERRED_PENDING) {
             mdl_kernel_puts("[kernel][DEFERRED_RECLAIM] hot-swap old instance queued for supervisor reclaim\r\n");
+        } else if (ro == MDL_RECLAIM_TABLE_FULL) {
+            mdl_kernel_puts("[kernel][TABLE_FULL] unexpected hot-swap old instance reclaim overflow\r\n");
         }
+    } else {
+        mdl_reclaim_cancel_reserve(&s_reclaim_mgr, reclaim_ticket);
     }
 
     staging->load_us = (uint32_t)(esp_timer_get_time() - t0);
@@ -1730,52 +1866,46 @@ bool mdl_kernel_load_image(const uint8_t *image, size_t len, bool persist,
 bool mdl_kernel_unload(const char *name, char *err_buf, size_t err_cap)
 {
     rt_lock();
+    uint32_t now = now_uptime_ms();
     if (name == NULL || name[0] == '\0') {
-        uint32_t deferred_cnt = 0u;
-        uint32_t overflow_cnt = 0u;
-        for (int i = 0; i < MDL_KERNEL_MAX_SLOTS; i++) {
-            if (s_slots[i] != NULL) {
-                kernel_slot_t *s = s_slots[i];
-                detach_slot_and_close_gate(i, s, false);
-                mdl_reclaim_outcome_t ro = retire_slot_unified(s, false, false, true);
-                if (ro == MDL_RECLAIM_DEFERRED_PENDING) deferred_cnt++;
-                else if (ro == MDL_RECLAIM_TABLE_FULL) overflow_cnt++;
-            }
-        }
+        mdl_unload_all_report_t rep;
+        bool all_clear = mdl_reclaim_unload_all(&s_reclaim_mgr, &s_slot_table_ops, now, &rep);
         rt_unlock();
-        if (deferred_cnt > 0u || overflow_cnt > 0u) {
+        if (!all_clear) {
             snprintf(err_buf, err_cap,
-                     "unload incomplete: %" PRIu32 " deferred (DEFERRED_RECLAIM), %" PRIu32 " table_full",
-                     deferred_cnt, overflow_cnt);
+                     "unload incomplete: %" PRIu32 " pending in DEFERRED_RECLAIM, %" PRIu32
+                     " retained in slot (table_full)",
+                     rep.total_pending, rep.total_retained);
             return false;
         }
         return true;
     }
-    for (int i = 0; i < MDL_KERNEL_MAX_SLOTS; i++) {
-        if (s_slots[i] != NULL && s_slots[i]->core.state != MDL_SLOT_EMPTY &&
-            strncmp(s_slots[i]->core.name, name, MDL_NAME_MAX) == 0) {
-            kernel_slot_t *s = s_slots[i];
-            detach_slot_and_close_gate(i, s, false);
-            mdl_reclaim_outcome_t ro = retire_slot_unified(s, false, false, true);
-            rt_unlock();
-            if (ro == MDL_RECLAIM_DONE_NOW) {
-                return true;
-            }
-            if (ro == MDL_RECLAIM_DEFERRED_PENDING) {
-                snprintf(err_buf, err_cap,
-                         "unload deferred (DEFERRED_RECLAIM): `%s` worker still active; queued for supervisor",
-                         name);
-            } else {
-                snprintf(err_buf, err_cap,
-                         "unload failed (DEFERRED_RECLAIM table full): `%s` worker still active",
-                         name);
-            }
-            return false;
-        }
-    }
+
+    mdl_unload_result_t res = mdl_reclaim_unload_named(&s_reclaim_mgr, &s_slot_table_ops, name, now);
     rt_unlock();
-    snprintf(err_buf, err_cap, "no loaded module named `%s`", name);
-    return false;
+    switch (res) {
+    case MDL_UNLOAD_OK:
+        return true;
+    case MDL_UNLOAD_DEFERRED_PENDING:
+        snprintf(err_buf, err_cap,
+                 "unload deferred (DEFERRED_RECLAIM): `%s` worker still active; queued for supervisor",
+                 name);
+        return false;
+    case MDL_UNLOAD_RETAINED_TABLE_FULL:
+        snprintf(err_buf, err_cap,
+                 "unload deferred in-slot (DEFERRED_RECLAIM table full): `%s` worker still active; retained in slot for supervisor retry",
+                 name);
+        return false;
+    case MDL_UNLOAD_ALREADY_DEFERRED:
+        snprintf(err_buf, err_cap,
+                 "unload still pending (DEFERRED_RECLAIM): `%s` worker still active",
+                 name);
+        return false;
+    case MDL_UNLOAD_NOT_FOUND:
+    default:
+        snprintf(err_buf, err_cap, "no loaded module named `%s`", name);
+        return false;
+    }
 }
 
 bool mdl_kernel_forget(const char *name)
@@ -1938,7 +2068,7 @@ bool mdl_kernel_param_get(const char *mod_name, uint16_t key_id, int32_t *out_va
     rt_lock();
     for (int i = 0; i < MDL_KERNEL_MAX_SLOTS; i++) {
         kernel_slot_t *s = s_slots[i];
-        if (s != NULL && s->core.state != MDL_SLOT_EMPTY &&
+        if (s != NULL && s->core.state != MDL_SLOT_EMPTY && !s->retire_pending &&
             strncmp(s->core.name, mod_name, MDL_NAME_MAX) == 0) {
             for (uint8_t p = 0; p < s->param_count; p++) {
                 if (s->params[p].key_id == key_id) {
@@ -1963,7 +2093,7 @@ bool mdl_kernel_param_set(const char *mod_name, uint16_t key_id, int32_t val,
     rt_lock();
     for (int i = 0; i < MDL_KERNEL_MAX_SLOTS; i++) {
         kernel_slot_t *s = s_slots[i];
-        if (s != NULL && s->core.state != MDL_SLOT_EMPTY &&
+        if (s != NULL && s->core.state != MDL_SLOT_EMPTY && !s->retire_pending &&
             strncmp(s->core.name, mod_name, MDL_NAME_MAX) == 0) {
             for (uint8_t p = 0; p < s->param_count; p++) {
                 if (s->params[p].key_id == key_id) {
@@ -2098,11 +2228,12 @@ void mdl_kernel_print_json(const mdl_hb_snapshot_t *hb)
         snprintf(buf, sizeof(buf),
                  "{\"i\":%d,\"state\":\"%s\",\"name\":\"%s\",\"cmd\":\"%s\",\"text\":%" PRIu32
                  ",\"alloc_bytes\":%u,\"crc32\":\"0x%08" PRIX32 "\",\"persisted\":%s,\"load_us\":%" PRIu32
-                 ",\"claims\":%u,\"task_active\":%s,\"events\":{\"delivered\":%" PRIu32 ",\"lost\":%" PRIu32 "}",
+                 ",\"claims\":%u,\"task_active\":%s,\"retire_pending\":%s,\"events\":{\"delivered\":%" PRIu32 ",\"lost\":%" PRIu32 "}",
                  i, state_str(s->core.state), s->core.name, s->core.cmd_name,
                  (uint32_t)s->core.text_lo, (unsigned)s->exec_block_size, s->image_crc32,
                  s->persisted ? "true" : "false", s->load_us, (unsigned)s->core.res_count,
                  (s->worker_task != NULL) ? "true" : "false",
+                 s->retire_pending ? "true" : "false",
                  s->events_delivered, s->events_dropped);
         mdl_kernel_puts(buf);
         if (s->dict_meta_len > 0) {
@@ -2174,14 +2305,22 @@ void mdl_kernel_print_json(const mdl_hb_snapshot_t *hb)
 
     mdl_reclaim_stats_t dstats;
     mdl_deferred_entry_t ditems[4];
+    uint32_t in_slot_retiring = 0u;
     rt_lock();
     mdl_reclaim_get_stats(&s_reclaim_mgr, &dstats);
     uint32_t dn = mdl_reclaim_list_deferred(&s_reclaim_mgr, ditems, 4u);
+    for (int i = 0; i < MDL_KERNEL_MAX_SLOTS; i++) {
+        if (s_slots[i] != NULL && s_slots[i]->retire_pending) {
+            in_slot_retiring++;
+        }
+    }
     rt_unlock();
     snprintf(buf, sizeof(buf),
-             ",\"deferred_reclaim\":{\"pending\":%" PRIu32 ",\"total\":%" PRIu32
-             ",\"recovered\":%" PRIu32 ",\"overflows\":%" PRIu32 ",\"items\":[",
-             dstats.pending, dstats.total_deferred, dstats.total_recovered, dstats.table_overflows);
+             ",\"deferred_reclaim\":{\"cap\":%" PRIu32 ",\"pending\":%" PRIu32
+             ",\"reserved\":%" PRIu32 ",\"in_slot_retiring\":%" PRIu32
+             ",\"total\":%" PRIu32 ",\"recovered\":%" PRIu32 ",\"overflows\":%" PRIu32 ",\"items\":[",
+             dstats.capacity, dstats.pending, dstats.reserved, in_slot_retiring,
+             dstats.total_deferred, dstats.total_recovered, dstats.table_overflows);
     mdl_kernel_puts(buf);
     for (uint32_t i = 0; i < dn; i++) {
         if (i != 0u) mdl_kernel_puts(",");
@@ -2209,7 +2348,7 @@ void mdl_kernel_print_json(const mdl_hb_snapshot_t *hb)
 
 void mdl_kernel_print_slots(void)
 {
-    char line[128];
+    char line[192];
     int used = 0;
     rt_lock();
     for (int i = 0; i < MDL_KERNEL_MAX_SLOTS; i++) {
@@ -2227,14 +2366,20 @@ void mdl_kernel_print_slots(void)
     }
     rt_unlock();
     mdl_reclaim_stats_t dstats;
+    uint32_t in_slot_retiring = 0u;
     rt_lock();
     mdl_reclaim_get_stats(&s_reclaim_mgr, &dstats);
+    for (int i = 0; i < MDL_KERNEL_MAX_SLOTS; i++) {
+        if (s_slots[i] != NULL && s_slots[i]->retire_pending) {
+            in_slot_retiring++;
+        }
+    }
     rt_unlock();
     uint32_t fp_tot = 0, fp_used = 0;
     mdl_persist_stats(&fp_tot, &fp_used);
     snprintf(line, sizeof(line),
-             "%d active modules | deferred_reclaim=%" PRIu32 " | Flash: %" PRIu32 "/%" PRIu32 "B (%" PRIu32 " persisted)\r\n",
-             used, dstats.pending, fp_used, fp_tot, mdl_persist_count());
+             "%d active modules | deferred_reclaim=%" PRIu32 "/%" PRIu32 " (in_slot_retiring=%" PRIu32 ") | Flash: %" PRIu32 "/%" PRIu32 "B (%" PRIu32 " persisted)\r\n",
+             used, dstats.pending, dstats.capacity, in_slot_retiring, fp_used, fp_tot, mdl_persist_count());
     mdl_kernel_puts(line);
 }
 

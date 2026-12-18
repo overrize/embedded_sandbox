@@ -10,30 +10,105 @@ void mdl_reclaim_mgr_init(mdl_reclaim_mgr_t *mgr, const mdl_reclaim_ops_t *ops)
     if (ops != NULL) {
         mgr->ops = *ops;
     }
+    mgr->stats.capacity = MDL_DEFERRED_RECLAIM_CAP;
     for (uint32_t i = 0; i < MDL_DEFERRED_RECLAIM_CAP; i++) {
         mgr->entries[i].inst = MDL_INST_INVALID;
     }
 }
 
-mdl_reclaim_outcome_t mdl_reclaim_retire(mdl_reclaim_mgr_t *mgr,
-                                         void *slot_obj,
-                                         mdl_inst_id_t inst,
-                                         const char *mod_name,
-                                         bool force_kill,
-                                         bool keep_fault_state,
-                                         bool free_obj,
-                                         uint32_t now_ms)
+bool mdl_reclaim_reserve(mdl_reclaim_mgr_t *mgr, mdl_reclaim_ticket_t *out_ticket)
 {
-    if (mgr == NULL || slot_obj == NULL) return MDL_RECLAIM_DONE_NOW;
+    if (out_ticket != NULL) *out_ticket = MDL_RECLAIM_TICKET_INVALID;
+    if (mgr == NULL || out_ticket == NULL) return false;
+
+    for (uint32_t i = 0; i < MDL_DEFERRED_RECLAIM_CAP; i++) {
+        if (!mgr->entries[i].active && !mgr->entries[i].reserved) {
+            mdl_deferred_entry_t *e = &mgr->entries[i];
+            memset(e, 0, sizeof(*e));
+            e->reserved = true;
+            e->inst = MDL_INST_INVALID;
+            mgr->stats.reserved++;
+            *out_ticket = (mdl_reclaim_ticket_t)i;
+            return true;
+        }
+    }
+    return false;
+}
+
+void mdl_reclaim_cancel_reserve(mdl_reclaim_mgr_t *mgr, mdl_reclaim_ticket_t ticket)
+{
+    if (mgr == NULL) return;
+    if (ticket < 0 || (uint32_t)ticket >= MDL_DEFERRED_RECLAIM_CAP) return;
+    mdl_deferred_entry_t *e = &mgr->entries[ticket];
+    if (e->reserved && !e->active) {
+        e->reserved = false;
+        e->slot_obj = NULL;
+        e->inst = MDL_INST_INVALID;
+        if (mgr->stats.reserved > 0u) mgr->stats.reserved--;
+    }
+}
+
+void mdl_reclaim_note_overflow(mdl_reclaim_mgr_t *mgr)
+{
+    if (mgr == NULL) return;
+    mgr->stats.table_overflows++;
+}
+
+static void populate_active_entry(mdl_reclaim_mgr_t *mgr,
+                                  mdl_deferred_entry_t *e,
+                                  bool was_reserved,
+                                  void *slot_obj,
+                                  mdl_inst_id_t inst,
+                                  const char *mod_name,
+                                  bool keep_fault_state,
+                                  bool free_obj,
+                                  uint32_t now_ms)
+{
+    if (was_reserved && mgr->stats.reserved > 0u) {
+        mgr->stats.reserved--;
+    }
+    memset(e, 0, sizeof(*e));
+    e->active            = true;
+    e->reserved          = false;
+    e->slot_obj          = slot_obj;
+    e->inst              = inst;
+    e->keep_fault_state  = keep_fault_state;
+    e->free_obj          = free_obj;
+    e->first_deferred_ms = now_ms;
+    e->last_retry_ms     = now_ms;
+    e->retry_count       = 0u;
+    if (mod_name != NULL) {
+        snprintf(e->mod_name, sizeof(e->mod_name), "%.15s", mod_name);
+    }
+    mgr->stats.pending++;
+    mgr->stats.total_deferred++;
+}
+
+mdl_reclaim_outcome_t mdl_reclaim_retire_with_ticket(mdl_reclaim_mgr_t *mgr,
+                                                     mdl_reclaim_ticket_t ticket,
+                                                     void *slot_obj,
+                                                     mdl_inst_id_t inst,
+                                                     const char *mod_name,
+                                                     bool force_kill,
+                                                     bool keep_fault_state,
+                                                     bool free_obj,
+                                                     uint32_t now_ms)
+{
+    if (mgr == NULL || slot_obj == NULL) {
+        mdl_reclaim_cancel_reserve(mgr, ticket);
+        return MDL_RECLAIM_DONE_NOW;
+    }
 
     /* Check if already tracked in DEFERRED_RECLAIM to avoid duplicate entries. */
     for (uint32_t i = 0; i < MDL_DEFERRED_RECLAIM_CAP; i++) {
         if (mgr->entries[i].active && mgr->entries[i].slot_obj == slot_obj) {
-            /* If the caller detached this slot from s_slots[], upgrade ownership to free_obj. */
+            /* Caller detached this slot from s_slots[]: upgrade ownership to free_obj. */
             if (free_obj) {
                 mgr->entries[i].free_obj = true;
                 mgr->entries[i].keep_fault_state = false;
             }
+            /* Release any redundant pre-reserved ticket back to FREE. */
+            mdl_reclaim_cancel_reserve(mgr, ticket);
             return MDL_RECLAIM_DEFERRED_PENDING;
         }
     }
@@ -44,7 +119,8 @@ mdl_reclaim_outcome_t mdl_reclaim_retire(mdl_reclaim_mgr_t *mgr,
     }
 
     if (stopped_cleanly) {
-        /* Worker is guaranteed stopped AND queue drained/destroyed: safe to reclaim! */
+        /* Worker is guaranteed stopped AND queue drained/destroyed: release ticket & reclaim! */
+        mdl_reclaim_cancel_reserve(mgr, ticket);
         if (mgr->ops.reclaim_resources != NULL) {
             mgr->ops.reclaim_resources(slot_obj, keep_fault_state, mgr->ops.ctx);
         }
@@ -59,29 +135,192 @@ mdl_reclaim_outcome_t mdl_reclaim_retire(mdl_reclaim_mgr_t *mgr,
      * DO NOT call reclaim_resources() or free_slot_obj()!
      * Keep exec_block, allocs[], task stack, and queue intact and enqueue for Supervisor.
      */
+    if (ticket >= 0 && (uint32_t)ticket < MDL_DEFERRED_RECLAIM_CAP &&
+        mgr->entries[ticket].reserved && !mgr->entries[ticket].active) {
+        populate_active_entry(mgr, &mgr->entries[ticket], true,
+                              slot_obj, inst, mod_name,
+                              keep_fault_state, free_obj, now_ms);
+        return MDL_RECLAIM_DEFERRED_PENDING;
+    }
+
+    /* Unreserved fallback: claim a strictly FREE entry (NEVER steal a RESERVED ticket!). */
     for (uint32_t i = 0; i < MDL_DEFERRED_RECLAIM_CAP; i++) {
-        if (!mgr->entries[i].active) {
-            mdl_deferred_entry_t *e = &mgr->entries[i];
-            memset(e, 0, sizeof(*e));
-            e->active            = true;
-            e->slot_obj          = slot_obj;
-            e->inst              = inst;
-            e->keep_fault_state  = keep_fault_state;
-            e->free_obj          = free_obj;
-            e->first_deferred_ms = now_ms;
-            e->last_retry_ms     = now_ms;
-            e->retry_count       = 0u;
-            if (mod_name != NULL) {
-                snprintf(e->mod_name, sizeof(e->mod_name), "%.15s", mod_name);
-            }
-            mgr->stats.pending++;
-            mgr->stats.total_deferred++;
+        if (!mgr->entries[i].active && !mgr->entries[i].reserved) {
+            populate_active_entry(mgr, &mgr->entries[i], false,
+                                  slot_obj, inst, mod_name,
+                                  keep_fault_state, free_obj, now_ms);
             return MDL_RECLAIM_DEFERRED_PENDING;
         }
     }
 
     mgr->stats.table_overflows++;
     return MDL_RECLAIM_TABLE_FULL;
+}
+
+mdl_reclaim_outcome_t mdl_reclaim_retire(mdl_reclaim_mgr_t *mgr,
+                                         void *slot_obj,
+                                         mdl_inst_id_t inst,
+                                         const char *mod_name,
+                                         bool force_kill,
+                                         bool keep_fault_state,
+                                         bool free_obj,
+                                         uint32_t now_ms)
+{
+    return mdl_reclaim_retire_with_ticket(mgr,
+                                          MDL_RECLAIM_TICKET_INVALID,
+                                          slot_obj,
+                                          inst,
+                                          mod_name,
+                                          force_kill,
+                                          keep_fault_state,
+                                          free_obj,
+                                          now_ms);
+}
+
+mdl_detach_outcome_t mdl_reclaim_detach_and_retire_slot(mdl_reclaim_mgr_t *mgr,
+                                                        const mdl_slot_table_ops_t *tbl,
+                                                        uint32_t idx,
+                                                        void *slot_obj,
+                                                        bool force_kill,
+                                                        bool count_overflow,
+                                                        uint32_t now_ms)
+{
+    if (mgr == NULL || tbl == NULL || slot_obj == NULL) return MDL_DETACH_DONE_NOW;
+
+    mdl_inst_id_t inst = (tbl->get_inst != NULL) ? tbl->get_inst(slot_obj, tbl->ctx) : MDL_INST_INVALID;
+    const char *name = (tbl->get_name != NULL) ? tbl->get_name(slot_obj, tbl->ctx) : "";
+
+    /*
+     * Case 1: Already owned by DEFERRED_RECLAIM (e.g., watchdog deferred with free_obj=false).
+     * Zero new deferred entries needed -> safe to detach from s_slots[] and upgrade to free_obj=true.
+     */
+    if (mdl_reclaim_is_deferred_obj(mgr, slot_obj)) {
+        if (tbl->set_retire_pending != NULL) tbl->set_retire_pending(slot_obj, false, tbl->ctx);
+        if (tbl->detach_slot != NULL) tbl->detach_slot(idx, slot_obj, false, tbl->ctx);
+        mdl_reclaim_outcome_t ro = mdl_reclaim_retire_with_ticket(
+            mgr, MDL_RECLAIM_TICKET_INVALID, slot_obj, inst, name,
+            force_kill, false, true, now_ms);
+        return (ro == MDL_RECLAIM_DONE_NOW) ? MDL_DETACH_DONE_NOW : MDL_DETACH_QUEUED_DEFERRED;
+    }
+
+    /*
+     * Case 2: Pre-reserve a deferred slot BEFORE detaching from s_slots[].
+     * Guarantees slot_obj can NEVER become orphaned if stop_worker_task() returns false!
+     */
+    mdl_reclaim_ticket_t ticket = MDL_RECLAIM_TICKET_INVALID;
+    if (mdl_reclaim_reserve(mgr, &ticket)) {
+        if (tbl->set_retire_pending != NULL) tbl->set_retire_pending(slot_obj, false, tbl->ctx);
+        if (tbl->detach_slot != NULL) tbl->detach_slot(idx, slot_obj, false, tbl->ctx);
+        mdl_reclaim_outcome_t ro = mdl_reclaim_retire_with_ticket(
+            mgr, ticket, slot_obj, inst, name,
+            force_kill, false, true, now_ms);
+        return (ro == MDL_RECLAIM_DONE_NOW) ? MDL_DETACH_DONE_NOW : MDL_DETACH_QUEUED_DEFERRED;
+    }
+
+    /*
+     * Case 3: Deferred table is FULL. DO NOT detach from s_slots[] before verifying
+     * immediate stop! Close the work-queue gate to block new senders, then try stop.
+     */
+    if (tbl->close_gate_only != NULL) tbl->close_gate_only(slot_obj, tbl->ctx);
+
+    bool stopped_cleanly = true;
+    if (mgr->ops.try_stop_and_drain != NULL) {
+        stopped_cleanly = mgr->ops.try_stop_and_drain(slot_obj, force_kill, mgr->ops.ctx);
+    }
+
+    if (stopped_cleanly) {
+        /* Worker stopped immediately: NO deferred table entry needed!
+         * Detach from s_slots[] FIRST so GPIO/successor checks see slot empty, then reclaim & free. */
+        if (tbl->set_retire_pending != NULL) tbl->set_retire_pending(slot_obj, false, tbl->ctx);
+        if (tbl->detach_slot != NULL) tbl->detach_slot(idx, slot_obj, false, tbl->ctx);
+        if (mgr->ops.reclaim_resources != NULL) {
+            mgr->ops.reclaim_resources(slot_obj, false, mgr->ops.ctx);
+        }
+        if (mgr->ops.free_slot_obj != NULL) {
+            mgr->ops.free_slot_obj(slot_obj, mgr->ops.ctx);
+        }
+        return MDL_DETACH_DONE_NOW;
+    }
+
+    /*
+     * Worker is still alive AND deferred table is full:
+     * Retain unique ownership in s_slots[idx] and mark retire_pending so Supervisor
+     * retries it on every tick without ever losing the pointer or double-freeing.
+     */
+    if (tbl->set_retire_pending != NULL) tbl->set_retire_pending(slot_obj, true, tbl->ctx);
+    if (count_overflow) {
+        mdl_reclaim_note_overflow(mgr);
+    }
+    return MDL_DETACH_RETAINED_IN_SLOT;
+}
+
+mdl_unload_result_t mdl_reclaim_unload_named(mdl_reclaim_mgr_t *mgr,
+                                             const mdl_slot_table_ops_t *tbl,
+                                             const char *name,
+                                             uint32_t now_ms)
+{
+    if (mgr == NULL || tbl == NULL || tbl->get_slot == NULL || name == NULL || name[0] == '\0') {
+        return MDL_UNLOAD_NOT_FOUND;
+    }
+
+    for (uint32_t i = 0; i < tbl->max_slots; i++) {
+        void *s = tbl->get_slot(i, tbl->ctx);
+        if (s == NULL) continue;
+        if (tbl->is_empty != NULL && tbl->is_empty(s, tbl->ctx)) continue;
+        const char *sname = (tbl->get_name != NULL) ? tbl->get_name(s, tbl->ctx) : NULL;
+        if (sname != NULL && strncmp(sname, name, 16u) == 0) {
+            mdl_detach_outcome_t dout = mdl_reclaim_detach_and_retire_slot(
+                mgr, tbl, i, s, false, true, now_ms);
+            if (dout == MDL_DETACH_DONE_NOW) return MDL_UNLOAD_OK;
+            if (dout == MDL_DETACH_QUEUED_DEFERRED) return MDL_UNLOAD_DEFERRED_PENDING;
+            return MDL_UNLOAD_RETAINED_TABLE_FULL;
+        }
+    }
+
+    if (mdl_reclaim_has_pending_name(mgr, name)) {
+        return MDL_UNLOAD_ALREADY_DEFERRED;
+    }
+    return MDL_UNLOAD_NOT_FOUND;
+}
+
+bool mdl_reclaim_unload_all(mdl_reclaim_mgr_t *mgr,
+                            const mdl_slot_table_ops_t *tbl,
+                            uint32_t now_ms,
+                            mdl_unload_all_report_t *out_report)
+{
+    mdl_unload_all_report_t rep;
+    memset(&rep, 0, sizeof(rep));
+
+    if (mgr != NULL && tbl != NULL && tbl->get_slot != NULL) {
+        for (uint32_t i = 0; i < tbl->max_slots; i++) {
+            void *s = tbl->get_slot(i, tbl->ctx);
+            if (s == NULL) continue;
+            mdl_detach_outcome_t dout = mdl_reclaim_detach_and_retire_slot(
+                mgr, tbl, i, s, false, true, now_ms);
+            if (dout == MDL_DETACH_DONE_NOW) {
+                rep.stopped_now++;
+            } else if (dout == MDL_DETACH_QUEUED_DEFERRED) {
+                rep.queued_deferred++;
+            } else {
+                rep.retained_in_slot++;
+            }
+        }
+
+        for (uint32_t i = 0; i < tbl->max_slots; i++) {
+            void *s = tbl->get_slot(i, tbl->ctx);
+            if (s != NULL) {
+                rep.total_retained++;
+            }
+        }
+    }
+
+    rep.total_pending = mdl_reclaim_pending_count(mgr);
+    if (out_report != NULL) {
+        *out_report = rep;
+    }
+
+    /* Success ONLY when zero slots remain in table AND zero instances remain pending! */
+    return (rep.total_pending == 0u && rep.total_retained == 0u);
 }
 
 uint32_t mdl_reclaim_supervisor_tick(mdl_reclaim_mgr_t *mgr, uint32_t now_ms)
@@ -106,6 +345,7 @@ uint32_t mdl_reclaim_supervisor_tick(mdl_reclaim_mgr_t *mgr, uint32_t now_ms)
             bool do_free = e->free_obj;
 
             e->active = false;
+            e->reserved = false;
             e->slot_obj = NULL;
             e->inst = MDL_INST_INVALID;
             if (mgr->stats.pending > 0u) mgr->stats.pending--;
@@ -124,6 +364,38 @@ uint32_t mdl_reclaim_supervisor_tick(mdl_reclaim_mgr_t *mgr, uint32_t now_ms)
     return recovered;
 }
 
+uint32_t mdl_reclaim_supervisor_retry_in_slot(mdl_reclaim_mgr_t *mgr,
+                                              const mdl_slot_table_ops_t *tbl,
+                                              uint32_t now_ms,
+                                              uint32_t *out_promoted_to_deferred,
+                                              uint32_t *out_still_retained)
+{
+    uint32_t completed = 0u;
+    uint32_t promoted = 0u;
+    uint32_t retained = 0u;
+
+    if (mgr != NULL && tbl != NULL && tbl->get_slot != NULL && tbl->is_retire_pending != NULL) {
+        for (uint32_t i = 0; i < tbl->max_slots; i++) {
+            void *s = tbl->get_slot(i, tbl->ctx);
+            if (s == NULL || !tbl->is_retire_pending(s, tbl->ctx)) continue;
+
+            mdl_detach_outcome_t dout = mdl_reclaim_detach_and_retire_slot(
+                mgr, tbl, i, s, true, false, now_ms);
+            if (dout == MDL_DETACH_DONE_NOW) {
+                completed++;
+            } else if (dout == MDL_DETACH_QUEUED_DEFERRED) {
+                promoted++;
+            } else {
+                retained++;
+            }
+        }
+    }
+
+    if (out_promoted_to_deferred != NULL) *out_promoted_to_deferred = promoted;
+    if (out_still_retained != NULL) *out_still_retained = retained;
+    return completed;
+}
+
 bool mdl_reclaim_is_deferred(const mdl_reclaim_mgr_t *mgr, mdl_inst_id_t inst)
 {
     if (mgr == NULL || !mdl_inst_is_valid(inst)) return false;
@@ -133,6 +405,41 @@ bool mdl_reclaim_is_deferred(const mdl_reclaim_mgr_t *mgr, mdl_inst_id_t inst)
         }
     }
     return false;
+}
+
+bool mdl_reclaim_is_deferred_obj(const mdl_reclaim_mgr_t *mgr, const void *slot_obj)
+{
+    if (mgr == NULL || slot_obj == NULL) return false;
+    for (uint32_t i = 0; i < MDL_DEFERRED_RECLAIM_CAP; i++) {
+        if (mgr->entries[i].active && mgr->entries[i].slot_obj == slot_obj) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool mdl_reclaim_has_pending_name(const mdl_reclaim_mgr_t *mgr, const char *mod_name)
+{
+    if (mgr == NULL || mod_name == NULL || mod_name[0] == '\0') return false;
+    for (uint32_t i = 0; i < MDL_DEFERRED_RECLAIM_CAP; i++) {
+        if (mgr->entries[i].active && strncmp(mgr->entries[i].mod_name, mod_name, 16u) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+uint32_t mdl_reclaim_pending_count(const mdl_reclaim_mgr_t *mgr)
+{
+    if (mgr == NULL) return 0u;
+    return mgr->stats.pending;
+}
+
+uint32_t mdl_reclaim_free_slots(const mdl_reclaim_mgr_t *mgr)
+{
+    if (mgr == NULL) return 0u;
+    uint32_t used = mgr->stats.pending + mgr->stats.reserved;
+    return (used < MDL_DEFERRED_RECLAIM_CAP) ? (MDL_DEFERRED_RECLAIM_CAP - used) : 0u;
 }
 
 void mdl_reclaim_get_stats(const mdl_reclaim_mgr_t *mgr, mdl_reclaim_stats_t *out_stats)

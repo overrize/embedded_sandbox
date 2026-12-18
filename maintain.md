@@ -642,6 +642,14 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-18 antigravity（K5.8-A ESP32-S31 Kernel 延迟回收表满所有权与卸载状态修复）
+
+- **修复延迟回收表满所有权丢失与卸载误报（`d6f10507` REVIEW 第 1 项）**：扩展 `mdl/tests/hil/esp32s31_kernel/main/mdl_reclaim_mgr.h/.c`，新增预留票据（`mdl_reclaim_reserve`/`cancel`/`retire_with_ticket`）与统一槽位退场/卸载/监督重试协调器（`mdl_reclaim_detach_and_retire_slot`、`mdl_reclaim_unload_named`、`mdl_reclaim_unload_all`、`mdl_reclaim_supervisor_retry_in_slot`）；同步改造 `mdl_kernel_rt.c` 与 `app_main.c`：
+  - `mdl_kernel_load_image()` 在不可逆切换前预留票据，表满直接拒绝并保持旧实例存活，确保 `init_fail`/`persist_fail`/`RETIRE_OLD` 绝不丢指针或误报已排队；
+  - 具名/全卸载在表满且 worker 仍活时保留 `s_slots[i]` 唯一所有权并标记 `retire_pending`，由 Supervisor 重试至资源恰好释放一次；
+  - 全卸载综合全局 `pending` 与 `retained`，彻底杜绝 `pending > 0` 时二次全卸载误报成功；Watchdog/Fault 严格区分 `TABLE_FULL` 与 `DEFERRED_PENDING`。
+- **离线回归与双模式构建**：新增低容量 PC 测试 `mdl/tests/hil/esp32s31_kernel/host_tests/test_k5_8a_reclaim_ownership.c`（`CAP=2` 与 `CAP=1` 均 10/10 PASS），全量 **14/14 组 C 主机测试**、**70/70 项 Python 单测**全过；ESP-IDF v6.1 标准版（`288,224 B` / `281.47 KiB`）与 SAFE_BOOT 版（`284,448 B` / `277.78 KiB`，`mdl_persist_esp.c.obj` 0 写/擦符号）双模式构建 `BUILD_PASS`，分区表 3 份逐字节一致；`HIL_NOT_RUN`，详见 `docs/mdl_audit.md` §26。
+
 ### 2026-12-17 antigravity（阶段一 P0 可靠性整改 + ESP32-S31 1000 轮非破坏性真机回归）
 
 - **消灭误报成功路径（P0-07 / P0-08 / P0-09 / P0-05 上位机防线）**：`mdl/tools/mdl_proto.py` 强制校验响应帧 CRC32；`mdl/tools/harness/transport.py` 与 `core.py` 强制校验具名卸载回复与前后回读（目标消失、CRC32 一致、持久化清单与邻居完好），拒绝在旧 ARM 固件上静默降级为全量卸载，并修复长会话 500 行日志环形截断导致 `console_command()` 返回空串的 Bug；`mdl/tools/watch.py` 传播全部失败至非 0 退出码；`mdl/tools/mcp_server/device.py` 与 `server.py` 同步补齐 CRC 校验与错误传播。新增 `mdl/tools/harness/test_p0_reliability.py`（15 项失败模式用例），全套 Harness 单测 **33/33 OK**。

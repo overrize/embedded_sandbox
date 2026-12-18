@@ -532,3 +532,30 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
     - 原参考固件 `esp32s31_mdl.bin`：`814,848 B`（`795.75 KiB`），BIN SHA256 `8debf0d157749ea41df1b95325cf750e6f00c5d106cdee924c49b97e0b74ad92`，ELF prefix16 `fd12acd7f3c1e5d4`。
     - 3 份分区表二进制（`reference` / `kernel_normal` / `kernel_safe_boot`）逐字节一致，SHA256 均为 `55aa485f09df5a8a2ff26ff318f32246dfd993ae3cd2d7f004344b37d0517d39`。
   - **`HIL_NOT_RUN`（真机状态）**：未执行任何 `COM7` 串口打开、备份、复位、刷写或故障注入操作，板上原应用与 `mdl_store` 100% 保持未触碰。
+
+---
+
+## 26. K5.8-A 延迟回收表满所有权与卸载状态修复（2026-12-18）
+
+- **前轮复核阻断项闭环（仅处理 `d6f10507b70145deac33c06d29b98dee` REVIEW 第 1 项；第 2 项留待后续单独阶段）**：
+  1. **延迟回收表预留票据与唯一所有权保障**（[mdl_reclaim_mgr.h](../mdl/tests/hil/esp32s31_kernel/main/mdl_reclaim_mgr.h) / [mdl_reclaim_mgr.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_reclaim_mgr.c)）：
+     - 引入 `mdl_reclaim_reserve()` / `mdl_reclaim_cancel_reserve()` / `mdl_reclaim_retire_with_ticket()` 原子预留机制（`RESERVED` 表项受保护，绝不被无预留调用抢占）；
+     - 新增生产级槽位所有权协调器 `mdl_reclaim_detach_and_retire_slot()`、`mdl_reclaim_unload_named()`、`mdl_reclaim_unload_all()` 与 `mdl_reclaim_supervisor_retry_in_slot()`，固化以下不变量：
+       - **不可逆切换前拒绝**：`mdl_kernel_load_image()` 在分配可执行内存与创建 worker 之前必须成功预留 1 张票据，表满时直接拒绝加载/热替换，旧实例 100% 保持运行且不触碰 Flash/bus/service；
+       - **持票退场零丢指针**：`init_fail`、`persist_fail` 与热替换 `COMMIT + RETIRE_OLD` 均使用同一张已预留票据调用 `retire_slot_with_ticket()`（并在 `rt_unlock()` 后重校验 `cur_backup`），数学保证退场只产生 `DONE_NOW` 或 `DEFERRED_PENDING`，不会在脱离槽表后遇到 `TABLE_FULL`；
+       - **表满卸载在位保留与监督重试**：具名卸载与全卸载先检查是否已在表（若是则零新槽升级 `free_obj=true`）或预留票据；若表满则**严禁先脱离 `s_slots[]`**，仅关闭 `wq_gate` 并尝试即时停止——无锁模块仍可安全 `DONE_NOW` 释放，持锁模块则保留在 `s_slots[i]` 并置 `retire_pending=true`，由 Supervisor 每 tick 先回收 `DEFERRED_RECLAIM` 再调用 `mdl_reclaim_supervisor_retry_in_slot()` 持续重试直至资源恰好释放一次；
+       - **消除 `TABLE_FULL` 误报排队**：`mdl_kernel_rt.c` 在 `init_fail`、`persist_fail`、`RETIRE_OLD`、Watchdog、Fault 与具名卸载全部严格区分 `DONE_NOW` / `DEFERRED_PENDING` / `TABLE_FULL`；
+       - **消除 pending 时二次全卸载误报成功**：`mdl_reclaim_unload_all()` 仅在全局 `total_pending == 0` 且所有 `s_slots[]` 清空（`total_retained == 0`）时才返回 `true`；具名卸载针对已脱离但仍在延迟表中的模块返回 `MDL_UNLOAD_ALREADY_DEFERRED`；[app_main.c](../mdl/tests/hil/esp32s31_kernel/main/app_main.c) 中 `unload <name> --forget` 仅在 RAM 报 `no loaded module` 时允许 Flash forget 覆盖为成功，且修复重叠 `snprintf` 截断问题。
+     - `json` 与 `slots` 诊断增量暴露 `retire_pending`、`cap`、`reserved`、`in_slot_retiring`。
+- **验证分级与缺口**：
+  - **主机模拟（`MOCK_PASS`）**：
+    - 新增低容量 PC 集成测试 [test_k5_8a_reclaim_ownership.c](../mdl/tests/hil/esp32s31_kernel/host_tests/test_k5_8a_reclaim_ownership.c)（`-std=c11 -Wall -Wextra -Werror`，覆盖 10 项真实调用方决策与多线程监督重试，逐转换断言唯一所有者与精确单次回收/释放），在 `-DMDL_DEFERRED_RECLAIM_CAP=2`（**10/10 PASS**）与 `-DMDL_DEFERRED_RECLAIM_CAP=1`（**10/10 PASS**）下均 100% 通过；
+    - 全量 **14/14 组 C 主机测试**（含原 12 组 + K5.8-A `CAP=2` / `CAP=1`）**ALL PASS**；
+    - 全量 **70/70 项 Python 单元测试**（8 套件）**ALL PASS**。
+  - **主机桩头编译检查（`STUB_COMPILE_PASS`）**：基于仓库内既有 `build/config/sdkconfig.h`（标准）与 `build_safe_boot/config/sdkconfig.h`（SAFE_BOOT）配合临时桩头，使用 `gcc -std=c11 -Wall -Wextra -Werror -c` 编译 `mdl_reclaim_mgr.c`、`mdl_kernel_rt.c`、`app_main.c`（**6/6 OK**）。
+  - **实际固件编译（`BUILD_PASS`，ESP-IDF v6.1 离线双模式构建）**：
+    - 标准版 `build/esp32s31_kernel.bin`：`288,224 B`（`281.47 KiB <= 350 KiB`，82% 分区空闲），BIN SHA256 `b46ecec3fa3728a7f6bee00145e7b0bc2677464da9bffebd116054bc1dfafbaa`，ELF prefix16 `3e10e5a921b5738e`；
+    - SAFE_BOOT 版 `build_safe_boot/esp32s31_kernel.bin`：`284,448 B`（`277.78 KiB <= 350 KiB`，82% 分区空闲），BIN SHA256 `c92733f62471554a27c99d677beb6e055acb22807474e54405bf82bb8e720491`，ELF prefix16 `5a22e78baea18f7e`；`riscv32-esp-elf-nm -u mdl_persist_esp.c.obj` 过滤 `write|erase` 0 命中；
+    - 3 份分区表（`reference` / `kernel_normal` / `kernel_safe_boot`）逐字节一致，SHA256 `55aa485f09df5a8a2ff26ff318f32246dfd993ae3cd2d7f004344b37d0517d39`；
+    - **缺口说明**：本次双模式构建于提交前完成（嵌入版本号为 `1c6938d-dirty`），且 `docs/evidence/preflight_report.json` 与 `docs/evidence/k5_6_safe_boot_audit.json` 仍保留前轮 `bf24693` 记录，待后续完成 REVIEW 第 2 项并统一进入最终预检时再执行干净重建与哈希刷新。
+  - **真机验证**：`HIL_NOT_RUN`（禁止触碰串口/板卡，不得据此上板）。
