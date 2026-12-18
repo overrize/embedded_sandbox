@@ -288,3 +288,24 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   - **实际固件编译（`BUILD_PASS`）**：
     - `esp32s31_kernel.bin` 编译链接通过：`278,208 B (271.69 KiB <= 350 KiB)`。
   - **真机验证（`BLOCKED`）**：等待 K5.5 完成后申请 `COM7` 刷写授权。
+
+---
+
+## 13. K5.3 实例级 Trap 绑定与 4 分类故障判定策略（2026-12-18）
+
+- **修复内容**：
+  - **实例级精确绑定与解绑**：在 [mdl_k1_lifecycle.h](../mdl/tests/hil/esp32s31_kernel/main/mdl_k1_lifecycle.h) / [mdl_k1_lifecycle.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_k1_lifecycle.c) 与 [mdl_k1_trap.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_k1_trap.c) 中实现可移植 `mdl_k1_trap_table_t`（64 项），解绑同时校验 `(slot_id, generation)` 与 `task_handle`，旧实例退出绝不解除同槽新实例的 Trap 绑定。
+  - **4 分类异常判定器 `mdl_k1_classify_trap()`**：综合当前任务身份、实时实例 `generation` 交叉校验（`k1_current_task_gen_iram`）、故障 `mepc` 与 `[text_lo, text_hi)` 边界、执行阶段（`IDLE / MODULE_CODE / HOST_SYSCALL / KERNEL_CRITICAL`）、宿主关键锁深度（`host_critical_depth`）及 `mcause` 同步故障码，严格区分：
+    1. `MDL_TRAP_MODULE_CODE`：**唯一**允许跳转 `fault_trampoline_entry` 恢复的类别；
+    2. `MDL_TRAP_HOST_SERVICE`（位于宿主 syscall 阶段、持有宿主锁或 PC 落在模块 `.text` 外）：严禁静默杀任务，必须走 `__real_xt_unhandled_exception` 升级 panic；
+    3. `MDL_TRAP_SYSTEM`（ISR 上下文、非模块宿主任务或异步中断 `mcause`）：升级 panic；
+    4. `MDL_TRAP_UNKNOWN`（`generation` 不一致、`IDLE` 阶段或非可恢复异常码）：保守升级 panic。
+  - **宿主边界埋点**：在 `mdl_kernel_rt.c` 的 `module_worker_task()`、`host_*` 原语、`svc_lock/unlock`、`rpc_os_lock/unlock` 中精确维护阶段与关键锁深度。
+  - **安全模型明确声明**：`json` 中 `isolation_model` 明确标记为 `trusted-native-plugin: per-task+hw-stack-guard+4way-trap-classify+watchdog (NO PMP write-isolation)`，**不宣称具有 PMP 硬件写隔离**。
+- **验证分级（严格区分）**：
+  - **源码检查**：确认 `__wrap_xt_unhandled_exception` 仅对 `dec.can_recover_by_trampoline && dec.trap_class == MDL_TRAP_MODULE_CODE` 改写 `mepc`，其余一律透传 `__real_xt_unhandled_exception`。
+  - **主机模拟（`MOCK_PASS`）**：
+    - [test_k5_3_trap_classify.c](../mdl/tests/hil/esp32s31_kernel/host_tests/test_k5_3_trap_classify.c) **3/3 套件 ALL PASS**（热替换旧实例解绑不影响新实例、全部 4 类故障及临界边界严格判定、`test_k1_lifecycle` 4/4 回归 PASS）。
+  - **实际固件编译（`BUILD_PASS`）**：
+    - `esp32s31_kernel.bin` 编译通过：`279,840 B (273.28 KiB <= 350 KiB)`。
+  - **真机验证（`BLOCKED`）**：等待 K5.5 完成后统一申请 `COM7` 刷写授权。

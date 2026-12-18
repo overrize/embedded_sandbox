@@ -213,42 +213,86 @@ bool mdl_kernel_inst_is_running(mdl_inst_id_t inst)
     return (s != NULL && s->core.state == MDL_SLOT_RUNNING);
 }
 
+static inline void trap_phase_syscall_enter(mdl_inst_id_t inst)
+{
+    if (mdl_inst_is_valid(inst)) {
+        mdl_k1_trap_set_phase(inst, MDL_PHASE_HOST_SYSCALL);
+    }
+}
+
+static inline void trap_phase_syscall_exit(mdl_inst_id_t inst)
+{
+    if (mdl_inst_is_valid(inst)) {
+        mdl_k1_trap_set_phase(inst, MDL_PHASE_MODULE_CODE);
+    }
+}
+
+static uint32_t IRAM_ATTR k1_current_task_gen_iram(void)
+{
+    TaskHandle_t cur = xTaskGetCurrentTaskHandle();
+    if (cur == NULL) return 0u;
+    for (int i = 0; i < MDL_KERNEL_MAX_SLOTS; i++) {
+        if (s_slots[i] != NULL && s_slots[i]->worker_task == cur) {
+            return s_slots[i]->inst.generation;
+        }
+        if (s_staging_slots[i] != NULL && s_staging_slots[i]->worker_task == cur) {
+            return s_staging_slots[i]->inst.generation;
+        }
+    }
+    return 0u;
+}
+
 /* ---- Device-agnostic host_api_t v10 primitives (concurrency-safe via TLS) ---- */
 
 static void host_log_impl(const char *msg)
 {
     if (msg == NULL) return;
+    mdl_inst_id_t inst = mdl_kernel_current_inst();
+    trap_phase_syscall_enter(inst);
     mdl_kernel_puts(msg);
     size_t n = strlen(msg);
     if (n == 0 || msg[n - 1] != '\n') {
         mdl_kernel_puts("\r\n");
     }
+    trap_phase_syscall_exit(inst);
 }
 
 static int host_gpio_set_impl(int pin, int level)
 {
     mdl_inst_id_t inst = mdl_kernel_current_inst();
-    if (pin < 0 || pin >= KERNEL_GPIO_WL_COUNT || s_gpio_wl[pin].hard_owned) return -1;
-    if (!mdl_kernel_inst_has_resource(inst, MDL_RES_KIND_GPIO, (uint8_t)pin)) return -1;
-    gpio_num_t g = (gpio_num_t)s_gpio_wl[pin].gpio_num;
-    gpio_set_direction(g, GPIO_MODE_OUTPUT);
-    gpio_set_level(g, level ? 1 : 0);
-    return 0;
+    trap_phase_syscall_enter(inst);
+    int rc = -1;
+    if (pin >= 0 && pin < KERNEL_GPIO_WL_COUNT && !s_gpio_wl[pin].hard_owned &&
+        mdl_kernel_inst_has_resource(inst, MDL_RES_KIND_GPIO, (uint8_t)pin)) {
+        gpio_num_t g = (gpio_num_t)s_gpio_wl[pin].gpio_num;
+        gpio_set_direction(g, GPIO_MODE_OUTPUT);
+        gpio_set_level(g, level ? 1 : 0);
+        rc = 0;
+    }
+    trap_phase_syscall_exit(inst);
+    return rc;
 }
 
 static int host_gpio_get_impl(int pin)
 {
     mdl_inst_id_t inst = mdl_kernel_current_inst();
-    if (pin < 0 || pin >= KERNEL_GPIO_WL_COUNT || s_gpio_wl[pin].hard_owned) return -1;
-    if (!mdl_kernel_inst_has_resource(inst, MDL_RES_KIND_GPIO, (uint8_t)pin)) return -1;
-    gpio_num_t g = (gpio_num_t)s_gpio_wl[pin].gpio_num;
-    gpio_set_direction(g, GPIO_MODE_INPUT);
-    return gpio_get_level(g);
+    trap_phase_syscall_enter(inst);
+    int rc = -1;
+    if (pin >= 0 && pin < KERNEL_GPIO_WL_COUNT && !s_gpio_wl[pin].hard_owned &&
+        mdl_kernel_inst_has_resource(inst, MDL_RES_KIND_GPIO, (uint8_t)pin)) {
+        gpio_num_t g = (gpio_num_t)s_gpio_wl[pin].gpio_num;
+        gpio_set_direction(g, GPIO_MODE_INPUT);
+        rc = gpio_get_level(g);
+    }
+    trap_phase_syscall_exit(inst);
+    return rc;
 }
 
 static void host_delay_ms_impl(uint32_t ms)
 {
     kernel_slot_t *s = current_slot_obj();
+    mdl_inst_id_t inst = (s != NULL) ? s->inst : MDL_INST_INVALID;
+    trap_phase_syscall_enter(inst);
     if (s != NULL) {
         mdl_k1_guard_park(&s->guard, now_uptime_ms(), ms);
     }
@@ -256,33 +300,44 @@ static void host_delay_ms_impl(uint32_t ms)
     if (s != NULL) {
         mdl_k1_guard_unpark(&s->guard, now_uptime_ms());
     }
+    trap_phase_syscall_exit(inst);
 }
 
 static void *host_alloc_impl(size_t n)
 {
     kernel_slot_t *s = current_slot_obj();
     if (n == 0 || s == NULL) return NULL;
+    trap_phase_syscall_enter(s->inst);
+    mdl_k1_trap_critical_enter(s->inst);
+    void *res = NULL;
     for (int i = 0; i < KERNEL_MAX_ALLOCS_PER_SLOT; i++) {
         if (s->allocs[i] == NULL) {
             void *p = heap_caps_malloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
             if (p != NULL) s->allocs[i] = p;
-            return p;
+            res = p;
+            break;
         }
     }
-    return NULL;
+    mdl_k1_trap_critical_exit(s->inst);
+    trap_phase_syscall_exit(s->inst);
+    return res;
 }
 
 static void host_free_impl(void *p)
 {
     kernel_slot_t *s = current_slot_obj();
     if (p == NULL || s == NULL) return;
+    trap_phase_syscall_enter(s->inst);
+    mdl_k1_trap_critical_enter(s->inst);
     for (int i = 0; i < KERNEL_MAX_ALLOCS_PER_SLOT; i++) {
         if (s->allocs[i] == p) {
             heap_caps_free(p);
             s->allocs[i] = NULL;
-            return;
+            break;
         }
     }
+    mdl_k1_trap_critical_exit(s->inst);
+    trap_phase_syscall_exit(s->inst);
 }
 
 static uint32_t host_uptime_ms_impl(void)
@@ -328,40 +383,65 @@ static bool ensure_i2c0(void)
 static int host_i2c_write_impl(int bus, int addr7, const void *data, uint32_t len)
 {
     mdl_inst_id_t inst = mdl_kernel_current_inst();
-    if (bus != 0 || addr7 < 0x08 || addr7 > 0x77 || data == NULL || len == 0 || len > 256) return -1;
-    if (!mdl_kernel_inst_has_resource(inst, MDL_RES_KIND_I2C, (uint8_t)bus) || !ensure_i2c0()) return -1;
-    i2c_device_config_t dcfg = {.dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = (uint16_t)addr7, .scl_speed_hz = 400000};
-    i2c_master_dev_handle_t dev = NULL;
-    if (i2c_master_bus_add_device(s_i2c0_bus, &dcfg, &dev) != ESP_OK) return -3;
-    esp_err_t err = i2c_master_transmit(dev, (const uint8_t *)data, len, 50);
-    i2c_master_bus_rm_device(dev);
-    return (err == ESP_OK) ? 0 : ((err == ESP_ERR_TIMEOUT) ? -2 : -3);
+    trap_phase_syscall_enter(inst);
+    int rc = -1;
+    if (bus == 0 && addr7 >= 0x08 && addr7 <= 0x77 && data != NULL && len > 0 && len <= 256 &&
+        mdl_kernel_inst_has_resource(inst, MDL_RES_KIND_I2C, (uint8_t)bus) && ensure_i2c0()) {
+        i2c_device_config_t dcfg = {.dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = (uint16_t)addr7, .scl_speed_hz = 400000};
+        i2c_master_dev_handle_t dev = NULL;
+        if (i2c_master_bus_add_device(s_i2c0_bus, &dcfg, &dev) != ESP_OK) {
+            rc = -3;
+        } else {
+            esp_err_t err = i2c_master_transmit(dev, (const uint8_t *)data, len, 50);
+            i2c_master_bus_rm_device(dev);
+            rc = (err == ESP_OK) ? 0 : ((err == ESP_ERR_TIMEOUT) ? -2 : -3);
+        }
+    }
+    trap_phase_syscall_exit(inst);
+    return rc;
 }
 
 static int host_i2c_read_impl(int bus, int addr7, void *data, uint32_t len)
 {
     mdl_inst_id_t inst = mdl_kernel_current_inst();
-    if (bus != 0 || addr7 < 0x08 || addr7 > 0x77 || data == NULL || len == 0 || len > 256) return -1;
-    if (!mdl_kernel_inst_has_resource(inst, MDL_RES_KIND_I2C, (uint8_t)bus) || !ensure_i2c0()) return -1;
-    i2c_device_config_t dcfg = {.dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = (uint16_t)addr7, .scl_speed_hz = 400000};
-    i2c_master_dev_handle_t dev = NULL;
-    if (i2c_master_bus_add_device(s_i2c0_bus, &dcfg, &dev) != ESP_OK) return -3;
-    esp_err_t err = i2c_master_receive(dev, (uint8_t *)data, len, 50);
-    i2c_master_bus_rm_device(dev);
-    return (err == ESP_OK) ? 0 : ((err == ESP_ERR_TIMEOUT) ? -2 : -3);
+    trap_phase_syscall_enter(inst);
+    int rc = -1;
+    if (bus == 0 && addr7 >= 0x08 && addr7 <= 0x77 && data != NULL && len > 0 && len <= 256 &&
+        mdl_kernel_inst_has_resource(inst, MDL_RES_KIND_I2C, (uint8_t)bus) && ensure_i2c0()) {
+        i2c_device_config_t dcfg = {.dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = (uint16_t)addr7, .scl_speed_hz = 400000};
+        i2c_master_dev_handle_t dev = NULL;
+        if (i2c_master_bus_add_device(s_i2c0_bus, &dcfg, &dev) != ESP_OK) {
+            rc = -3;
+        } else {
+            esp_err_t err = i2c_master_receive(dev, (uint8_t *)data, len, 50);
+            i2c_master_bus_rm_device(dev);
+            rc = (err == ESP_OK) ? 0 : ((err == ESP_ERR_TIMEOUT) ? -2 : -3);
+        }
+    }
+    trap_phase_syscall_exit(inst);
+    return rc;
 }
 
 static int host_i2c_write_read_impl(int bus, int addr7, const void *tx, uint32_t txlen, void *rx, uint32_t rxlen)
 {
     mdl_inst_id_t inst = mdl_kernel_current_inst();
-    if (bus != 0 || addr7 < 0x08 || addr7 > 0x77 || tx == NULL || rx == NULL || txlen == 0 || rxlen == 0 || txlen > 256 || rxlen > 256) return -1;
-    if (!mdl_kernel_inst_has_resource(inst, MDL_RES_KIND_I2C, (uint8_t)bus) || !ensure_i2c0()) return -1;
-    i2c_device_config_t dcfg = {.dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = (uint16_t)addr7, .scl_speed_hz = 400000};
-    i2c_master_dev_handle_t dev = NULL;
-    if (i2c_master_bus_add_device(s_i2c0_bus, &dcfg, &dev) != ESP_OK) return -3;
-    esp_err_t err = i2c_master_transmit_receive(dev, (const uint8_t *)tx, txlen, (uint8_t *)rx, rxlen, 50);
-    i2c_master_bus_rm_device(dev);
-    return (err == ESP_OK) ? 0 : ((err == ESP_ERR_TIMEOUT) ? -2 : -3);
+    trap_phase_syscall_enter(inst);
+    int rc = -1;
+    if (bus == 0 && addr7 >= 0x08 && addr7 <= 0x77 && tx != NULL && rx != NULL &&
+        txlen > 0 && rxlen > 0 && txlen <= 256 && rxlen <= 256 &&
+        mdl_kernel_inst_has_resource(inst, MDL_RES_KIND_I2C, (uint8_t)bus) && ensure_i2c0()) {
+        i2c_device_config_t dcfg = {.dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = (uint16_t)addr7, .scl_speed_hz = 400000};
+        i2c_master_dev_handle_t dev = NULL;
+        if (i2c_master_bus_add_device(s_i2c0_bus, &dcfg, &dev) != ESP_OK) {
+            rc = -3;
+        } else {
+            esp_err_t err = i2c_master_transmit_receive(dev, (const uint8_t *)tx, txlen, (uint8_t *)rx, rxlen, 50);
+            i2c_master_bus_rm_device(dev);
+            rc = (err == ESP_OK) ? 0 : ((err == ESP_ERR_TIMEOUT) ? -2 : -3);
+        }
+    }
+    trap_phase_syscall_exit(inst);
+    return rc;
 }
 
 static int host_uart_config_stub(int b, uint32_t r) { (void)b; (void)r; return -1; }
@@ -374,8 +454,18 @@ static int host_spi_xfer_stub(int b, const void *t, void *r, uint32_t l) { (void
 
 /* ---- K2 Service Broker Host API Bridge (zero raw provider pointers exposed!) ---- */
 
-static inline void svc_lock(void)   { if (s_svc_mtx) xSemaphoreTake(s_svc_mtx, portMAX_DELAY); }
-static inline void svc_unlock(void) { if (s_svc_mtx) xSemaphoreGive(s_svc_mtx); }
+static inline void svc_lock(void)
+{
+    mdl_inst_id_t inst = mdl_kernel_current_inst();
+    if (mdl_inst_is_valid(inst)) mdl_k1_trap_critical_enter(inst);
+    if (s_svc_mtx) xSemaphoreTake(s_svc_mtx, portMAX_DELAY);
+}
+static inline void svc_unlock(void)
+{
+    if (s_svc_mtx) xSemaphoreGive(s_svc_mtx);
+    mdl_inst_id_t inst = mdl_kernel_current_inst();
+    if (mdl_inst_is_valid(inst)) mdl_k1_trap_critical_exit(inst);
+}
 
 static int k2_register_svc(const char *name, uint16_t ver_major, uint16_t ver_minor,
                            mdl_svc_handler_t handler, void *ctx)
@@ -424,8 +514,20 @@ static int k2_release_svc(mdl_svc_handle_t handle)
     return rc;
 }
 
-static void rpc_os_lock(void *ctx)   { (void)ctx; if (s_rpc_mtx) xSemaphoreTake(s_rpc_mtx, portMAX_DELAY); }
-static void rpc_os_unlock(void *ctx) { (void)ctx; if (s_rpc_mtx) xSemaphoreGive(s_rpc_mtx); }
+static void rpc_os_lock(void *ctx)
+{
+    (void)ctx;
+    mdl_inst_id_t inst = mdl_kernel_current_inst();
+    if (mdl_inst_is_valid(inst)) mdl_k1_trap_critical_enter(inst);
+    if (s_rpc_mtx) xSemaphoreTake(s_rpc_mtx, portMAX_DELAY);
+}
+static void rpc_os_unlock(void *ctx)
+{
+    (void)ctx;
+    if (s_rpc_mtx) xSemaphoreGive(s_rpc_mtx);
+    mdl_inst_id_t inst = mdl_kernel_current_inst();
+    if (mdl_inst_is_valid(inst)) mdl_k1_trap_critical_exit(inst);
+}
 static void rpc_os_reset_waiter(uint32_t slot_idx, void *ctx)
 {
     (void)ctx;
@@ -643,7 +745,7 @@ static void record_fault_locked(int slot, const kernel_slot_t *s,
 static void stop_worker_task(kernel_slot_t *s, bool force_kill)
 {
     if (s == NULL) return;
-    mdl_k1_trap_unbind_inst(s->inst);
+    mdl_k1_trap_unbind_inst(s->inst, (void *)s->worker_task);
     /* Wake queued RPC callers immediately while worker drains or stops. */
     (void)mdl_rpc_pool_cancel_provider(&s_rpc_pool, s->inst, s->guard.faulted, false);
     if (s->worker_task != NULL) {
@@ -797,21 +899,27 @@ static void module_worker_task(void *arg)
         }
         mdl_k1_guard_work_begin(&s->guard, now_uptime_ms());
         if (msg.kind == WORK_INIT) {
+            mdl_k1_trap_set_phase(s->inst, MDL_PHASE_MODULE_CODE);
             s->last_rc = arch_call_privileged(s->core.entry, (void *)s->core.data_lo, &s_host_api);
+            mdl_k1_trap_set_phase(s->inst, MDL_PHASE_IDLE);
             mdl_k1_guard_work_end(&s->guard, now_uptime_ms());
             if (s->done_sem != NULL) xSemaphoreGive(s->done_sem);
         } else if (msg.kind == WORK_CMD) {
             const char *ptrs[KERNEL_CMD_ARGC_MAX];
             int n = (msg.argc < KERNEL_CMD_ARGC_MAX) ? msg.argc : KERNEL_CMD_ARGC_MAX;
             for (int i = 0; i < n; i++) ptrs[i] = msg.argv_copy[i];
+            mdl_k1_trap_set_phase(s->inst, MDL_PHASE_MODULE_CODE);
             s->last_rc = arch_call_module3(s->core.cmd_entry, (void *)s->core.data_lo,
                                            &s_host_api, n, (const void *)ptrs);
+            mdl_k1_trap_set_phase(s->inst, MDL_PHASE_IDLE);
             mdl_k1_guard_work_end(&s->guard, now_uptime_ms());
             if (s->done_sem != NULL) xSemaphoreGive(s->done_sem);
         } else if (msg.kind == WORK_EVT) {
             if (s->core.evt_entry != NULL) {
+                mdl_k1_trap_set_phase(s->inst, MDL_PHASE_MODULE_CODE);
                 (void)arch_call_module2(s->core.evt_entry, (void *)s->core.data_lo,
                                         &s_host_api, &msg.evt);
+                mdl_k1_trap_set_phase(s->inst, MDL_PHASE_IDLE);
                 s->events_delivered++;
             }
             mdl_k1_guard_work_end(&s->guard, now_uptime_ms());
@@ -819,8 +927,10 @@ static void module_worker_task(void *arg)
             mdl_rpc_exec_view_t view;
             if (mdl_rpc_pool_provider_begin(&s_rpc_pool, msg.rpc_req_id, s->inst, &view)) {
                 uint16_t out_len = 0u;
+                mdl_k1_trap_set_phase(s->inst, MDL_PHASE_MODULE_CODE);
                 int hrc = view.handler(view.opcode, view.req, view.req_len,
                                        view.resp, view.resp_cap, &out_len, view.handler_ctx);
+                mdl_k1_trap_set_phase(s->inst, MDL_PHASE_IDLE);
                 mdl_k1_guard_work_end(&s->guard, now_uptime_ms());
                 mdl_rpc_pool_provider_finish(&s_rpc_pool, view.req_id, hrc, out_len);
             } else {
@@ -829,7 +939,7 @@ static void module_worker_task(void *arg)
         }
     }
 
-    mdl_k1_trap_unbind_inst(s->inst);
+    mdl_k1_trap_unbind_inst(s->inst, (void *)xTaskGetCurrentTaskHandle());
     s->worker_task = NULL;
     s->core.task_handle = NULL;
     vTaskDelete(NULL);
@@ -1063,7 +1173,7 @@ void mdl_kernel_init(void)
     mdl_bus_esp_init();
     s_host_api_ext.irq = mdl_irq_esp_get_api();
     s_host_api_ext.bus = mdl_bus_esp_get_api();
-    mdl_k1_trap_init(k1_fault_trampoline);
+    mdl_k1_trap_init(k1_fault_trampoline, k1_current_task_gen_iram);
     mdl_persist_init();
     if (s_supervisor_task == NULL) {
         xTaskCreatePinnedToCore(supervisor_watchdog_task, "mdl_sup", 3072, NULL,
@@ -1593,7 +1703,7 @@ void mdl_kernel_print_json(const mdl_hb_snapshot_t *hb)
     snprintf(buf, sizeof(buf),
              "{\"abi\":%u,\"arch\":%u,\"board\":%u,\"build\":\"esp32s31-kernel-v1\","
              "\"kernel_profile\":\"k4-microkernel\","
-             "\"isolation_model\":\"per-task+hw-stack-guard+trap-recovery+watchdog (non-PMP-sandbox)\","
+             "\"isolation_model\":\"trusted-native-plugin: per-task+hw-stack-guard+4way-trap-classify+watchdog (NO PMP write-isolation)\","
              "\"named_unload\":true,\"app_elf_sha256\":\"%s\",\"uptime_ms\":%" PRIu32 ","
              "\"max_slots\":%d,\"stored\":%" PRIu32 ",",
              (unsigned)HOST_API_ABI_VERSION, (unsigned)MDL_ARCH_RV32,
