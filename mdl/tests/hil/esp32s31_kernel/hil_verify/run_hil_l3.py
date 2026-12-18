@@ -1,14 +1,10 @@
 #!/usr/bin/env python3
-"""K5.6-E Independent HIL L3 Acceptance Script (Synchronous CPU Fault Recovery).
+"""K5.7-B Independent HIL L3 Acceptance Script (Synchronous CPU Fault Recovery).
 
 STRICT DUAL PRECONDITION:
-  1. Requires `hil_l2_report.json` with `passed == true`.
-  2. Requires EXPLICIT `--authorize-l3-fault-injection` flag (refuses to run otherwise!).
-
-Executes `k1_fault_null` and `k1_fault_illegal` (RAM-only), recording for each fault:
-  - board_reset_detected (via uptime_ms monotonicity check)
-  - mcause, mepc, mtval, text_offset, module identity, fault reason
-  - host UART recovery & zero-impact on `mdl_store`.
+  1. Requires `hil_l2_report.json` with matching mode, run_id, device_mac, firmware
+     app_elf_sha256, and passed == True. MOCK evidence strictly rejected in HIL mode.
+  2. Requires EXPLICIT `--authorize-l3-fault-injection` flag.
 """
 
 from __future__ import annotations
@@ -30,6 +26,7 @@ from hil_common import (  # noqa: E402
     git_head_info,
     require_prior_stage,
     snapshot_persisted,
+    validate_kernel_json_schema,
 )
 
 
@@ -37,11 +34,22 @@ def run_l3(
     session: KernelSession,
     evidence_dir: Path,
     authorized: bool,
+    *,
+    run_id: str = "",
+    device_mac: str = "",
+    expected_elf_sha256: str = "",
     modules_dir: Path | None = None,
     port: str = "COM7",
     mode: str = "HIL",
 ) -> StageReport:
-    rep = StageReport(stage="L3", port=port, mode=mode, git=git_head_info(REPO_ROOT))
+    rep = StageReport(
+        stage="L3",
+        port=port,
+        mode=mode,
+        run_id=run_id,
+        device_mac=device_mac,
+        git=git_head_info(REPO_ROOT),
+    )
     out_path = evidence_dir / "hil_l3_report.json"
 
     try:
@@ -50,15 +58,31 @@ def run_l3(
                 "L3 AUTHORIZATION REQUIRED: synchronous CPU fault injection requires explicit "
                 "--authorize-l3-fault-injection flag."
             )
-        l2 = require_prior_stage(evidence_dir, "L2")
-        rep.precondition_checked = f"L2 PASSED ({l2.get('finished_utc')}) + EXPLICIT L3 AUTH"
+        l2 = require_prior_stage(
+            evidence_dir,
+            "L2",
+            expected_mode=mode,
+            expected_run_id=run_id,
+            expected_device_mac=device_mac,
+            expected_elf_sha256=expected_elf_sha256,
+        )
+        rep.run_id = l2["run_id"]
+        rep.device_mac = l2["device_mac"]
+        expected_sha = expected_elf_sha256 or l2["firmware"]["app_elf_sha256"]
+        rep.precondition_checked = f"L2 PASSED (mode={mode} run_id={rep.run_id}) + EXPLICIT L3 AUTH"
 
         js0 = session.query_json()
-        before_store = snapshot_persisted(js0)
+        rep.record("l3_initial_json_schema_valid", len(validate_kernel_json_schema(js0)) == 0, None)
         rep.firmware = {
-            "build": js0.get("build"),
-            "app_elf_sha256": js0.get("app_elf_sha256"),
+            "build": js0["build"],
+            "app_elf_sha256": js0["app_elf_sha256"],
         }
+        rep.record(
+            "l3_firmware_matches_l2",
+            js0["app_elf_sha256"].lower() == expected_sha.lower(),
+            {"actual": js0["app_elf_sha256"], "expected": expected_sha},
+        )
+        before_store = snapshot_persisted(js0)
 
         fault_cases = [
             ("k1_fault_null", "k1_fault_null", "k1_null", "null_deref_sync_fault"),
@@ -67,7 +91,7 @@ def run_l3(
         for file_stem, mod_name, trigger_cmd, label in fault_cases:
             session.console_cmd("fault clear")
             js_pre = session.query_json()
-            up_before = int(js_pre.get("uptime_ms", 0))
+            up_before = int(js_pre["uptime_ms"])
 
             img = find_built_mdl(REPO_ROOT, file_stem, modules_dir).read_bytes()
             ok_load, msg_load = session.mdlc_load(img, persist=False, timeout_s=8.0)
@@ -76,9 +100,9 @@ def run_l3(
             cmd_out = session.console_cmd(trigger_cmd, timeout_s=8.0)
 
             js_post = session.query_json()
-            up_after = int(js_post.get("uptime_ms", 0))
+            up_after = int(js_post["uptime_ms"])
             board_reset = up_after < up_before
-            fault = js_post.get("fault") or {}
+            fault = js_post["fault"]
 
             detail = {
                 "file": file_stem,
@@ -95,7 +119,7 @@ def run_l3(
                 f"{label}_recovered_without_reset",
                 ("cmd_ret=-128" in cmd_out)
                 and (not board_reset)
-                and bool(fault)
+                and isinstance(fault, dict)
                 and fault.get("module") == mod_name,
                 detail,
             )
@@ -103,10 +127,11 @@ def run_l3(
             rep.record(f"{label}_unload_faulted_slot", ok_u, msg_u)
 
         js_end = session.query_json()
+        rep.record("l3_end_json_schema_valid", len(validate_kernel_json_schema(js_end)) == 0, None)
         rep.record(
             "baseline_clean_after_l3",
-            len(js_end.get("slots", [])) == 0 and js_end.get("rpc_pool", {}).get("in_use", 0) == 0,
-            {"slots": js_end.get("slots", []), "rpc_pool": js_end.get("rpc_pool")},
+            len(js_end["slots"]) == 0 and js_end["rpc_pool"]["in_use"] == 0,
+            {"slots": js_end["slots"], "rpc_pool": js_end["rpc_pool"]},
         )
         assert_persisted_unchanged(before_store, snapshot_persisted(js_end), rep, "mdl_store_unchanged_after_l3")
 
@@ -117,9 +142,12 @@ def run_l3(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="K5.6-E HIL L3 Synchronous Fault Recovery Acceptance")
+    ap = argparse.ArgumentParser(description="K5.7-B HIL L3 Synchronous Fault Recovery Acceptance")
     ap.add_argument("--port", default="COM7")
     ap.add_argument("--baud", type=int, default=921600)
+    ap.add_argument("--run-id", default="")
+    ap.add_argument("--device-mac", default="")
+    ap.add_argument("--expected-elf-sha256", default="")
     ap.add_argument("--modules-dir", type=Path, default=None)
     ap.add_argument("--evidence-dir", type=Path, default=REPO_ROOT / "docs" / "evidence" / "hil_runs")
     ap.add_argument(
@@ -135,13 +163,16 @@ def main(argv: list[str] | None = None) -> int:
             sess,
             args.evidence_dir,
             authorized=args.authorize_l3_fault_injection,
+            run_id=args.run_id,
+            device_mac=args.device_mac,
+            expected_elf_sha256=args.expected_elf_sha256,
             modules_dir=args.modules_dir,
             port=args.port,
         )
     finally:
         sess.close()
 
-    print(f"[L3] passed={rep.passed} checks={len(rep.checks)} error={rep.error!r}")
+    print(f"[L3] passed={rep.passed} run_id={rep.run_id} checks={len(rep.checks)} error={rep.error!r}")
     return 0 if rep.passed else 1
 
 

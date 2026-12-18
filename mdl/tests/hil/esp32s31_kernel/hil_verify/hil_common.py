@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
-"""K5.6-E / K5.7-A Shared HIL Verification Infrastructure (Unified mdl_proto Wire Layer).
+"""K5.7-A/B Shared HIL Verification Infrastructure.
 
-All MDLC wire constants, framing, CRC32 verification, and status decoding are
-imported directly from the single source of truth `mdl/tools/mdl_proto.py`
-(matching `mdl/transport/protocol.h`: RESP_OK=0x81, RESP_ERROR=0x82, RESP_STATUS=0x83).
-Zero duplicate protocol constants live in HIL code.
+- Unified MDLC wire protocol via `mdl/tools/mdl_proto.py` (no duplicate constants).
+- Strict JSON schema validation (missing keys / wrong types FAIL immediately;
+  never substitute empty defaults for device readback).
+- Semantic console command validators (reject unknown command / error / truncation).
+- Strict evidence-chain validation (mode, stage, passed, device_mac, firmware_id,
+  run_id). MOCK reports are strictly rejected by HIL runs.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,10 +30,22 @@ if str(MDL_TOOLS_DIR) not in sys.path:
 import mdl_proto  # noqa: E402
 
 REQUIRED_USER_APPS = ["app_handwrite", "app_rgb_lab", "smart_pad"]
+HEX16_RE = re.compile(r"^[0-9a-fA-F]{16}$")
+
+# Negative patterns that MUST fail any console command response immediately
+FORBIDDEN_CONSOLE_PATTERNS = [
+    re.compile(r"unknown\s+command", re.IGNORECASE),
+    re.compile(r"not\s+supported", re.IGNORECASE),
+    re.compile(r"^\s*error\s*:", re.IGNORECASE | re.MULTILINE),
+]
 
 
 class ProtocolError(RuntimeError):
     """Raised on malformed or unexpected MDLC wire responses."""
+
+
+def new_run_id() -> str:
+    return f"hil-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
 
 
 def git_head_info(repo_root: Path) -> dict[str, Any]:
@@ -47,9 +63,150 @@ def git_head_info(repo_root: Path) -> dict[str, Any]:
         return {"commit": "unknown", "dirty": None}
 
 
-class ByteStream(Protocol):
-    """Minimal byte-stream abstraction shared by real pyserial and wire-level tests."""
+def _is_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
 
+
+def validate_kernel_json_schema(js: Any) -> list[str]:
+    """Strictly validate every mandatory key and type in `json` output.
+
+    Returns a list of violation descriptions (empty list == valid).
+    NEVER supplies default values for missing fields!
+    """
+    errs: list[str] = []
+    if not isinstance(js, dict):
+        return [f"json root must be dict, got {type(js).__name__}"]
+
+    def req_key(d: dict[str, Any], key: str, predicate, desc: str, prefix: str = "") -> Any:
+        full = f"{prefix}{key}"
+        if key not in d:
+            errs.append(f"missing required field '{full}'")
+            return None
+        val = d[key]
+        if not predicate(val):
+            errs.append(f"field '{full}' failed type/constraint ({desc}), got {val!r}")
+            return None
+        return val
+
+    req_key(js, "abi", lambda v: _is_int(v) and v == 10, "int == 10")
+    req_key(js, "arch", lambda v: _is_int(v) and v == 2, "int == 2 (RV32)")
+    req_key(js, "build", lambda v: isinstance(v, str) and len(v) > 0, "non-empty str")
+    req_key(js, "kernel_profile", lambda v: isinstance(v, str) and len(v) > 0, "non-empty str")
+    req_key(js, "safe_boot", lambda v: isinstance(v, bool), "bool")
+    req_key(js, "auto_restore", lambda v: isinstance(v, bool), "bool")
+    req_key(js, "persist_write", lambda v: isinstance(v, bool), "bool")
+    req_key(
+        js,
+        "app_elf_sha256",
+        lambda v: isinstance(v, str) and bool(HEX16_RE.match(v)),
+        "16-char hex str",
+    )
+    req_key(js, "uptime_ms", lambda v: _is_int(v) and v >= 0, "int >= 0")
+
+    hb = req_key(js, "heartbeat_1khz", lambda v: isinstance(v, dict), "dict")
+    if isinstance(hb, dict):
+        for k in ("ticks", "min_us", "max_us", "over_1100us"):
+            req_key(hb, k, lambda v: _is_int(v) and v >= 0, "int >= 0", "heartbeat_1khz.")
+
+    bm = req_key(js, "boot_memory", lambda v: isinstance(v, dict), "dict")
+    if isinstance(bm, dict):
+        for k in ("iram_exec_free", "iram_exec_largest", "dram_free", "psram_free"):
+            req_key(bm, k, lambda v: _is_int(v) and v >= 0, "int >= 0", "boot_memory.")
+
+    mr = req_key(js, "memory_regions", lambda v: isinstance(v, dict), "dict")
+    if isinstance(mr, dict):
+        for reg in ("iram", "dram", "dma", "psram", "flash_persist"):
+            sub = req_key(mr, reg, lambda v: isinstance(v, dict), "dict", "memory_regions.")
+            if isinstance(sub, dict):
+                for k in ("total_bytes", "free_bytes", "largest_block_bytes"):
+                    req_key(sub, k, lambda v: _is_int(v) and v >= 0, "int >= 0", f"memory_regions.{reg}.")
+
+    slots = req_key(js, "slots", lambda v: isinstance(v, list), "list")
+    if isinstance(slots, list):
+        for idx, s in enumerate(slots):
+            if not isinstance(s, dict) or not isinstance(s.get("name"), str) or not isinstance(s.get("state"), str):
+                errs.append(f"slots[{idx}] must be dict with str name & state, got {s!r}")
+
+    svcs = req_key(js, "services", lambda v: isinstance(v, list), "list")
+    if isinstance(svcs, list):
+        for idx, s in enumerate(svcs):
+            if not isinstance(s, dict) or not isinstance(s.get("name"), str) or not isinstance(s.get("ver"), str):
+                errs.append(f"services[{idx}] must be dict with str name & ver, got {s!r}")
+
+    pmods = req_key(js, "persisted_modules", lambda v: isinstance(v, list), "list")
+    if isinstance(pmods, list):
+        for idx, pm in enumerate(pmods):
+            if not isinstance(pm, dict):
+                errs.append(f"persisted_modules[{idx}] must be dict")
+                continue
+            req_key(pm, "name", lambda v: isinstance(v, str) and len(v) > 0, "non-empty str", f"persisted_modules[{idx}].")
+            req_key(pm, "stored_bytes", lambda v: _is_int(v) and v > 0, "int > 0", f"persisted_modules[{idx}].")
+            req_key(
+                pm,
+                "crc32",
+                lambda v: isinstance(v, str) and bool(re.match(r"^0x[0-9a-fA-F]{8}$", v)),
+                "0xXXXXXXXX str",
+                f"persisted_modules[{idx}].",
+            )
+
+    pbank = req_key(js, "persist_bank", lambda v: isinstance(v, dict), "dict")
+    if isinstance(pbank, dict):
+        req_key(pbank, "active_bank", lambda v: _is_int(v) and v in (-1, 0, 1), "int in {-1,0,1}", "persist_bank.")
+        req_key(pbank, "seq", lambda v: _is_int(v) and v >= 0, "int >= 0", "persist_bank.")
+        req_key(pbank, "count", lambda v: _is_int(v) and v >= 0, "int >= 0", "persist_bank.")
+
+    rpc = req_key(js, "rpc_pool", lambda v: isinstance(v, dict), "dict")
+    if isinstance(rpc, dict):
+        for k in ("cap", "in_use", "hwm", "total", "late", "exhausted"):
+            req_key(rpc, k, lambda v: _is_int(v) and v >= 0, "int >= 0", "rpc_pool.")
+
+    if "fault" not in js:
+        errs.append("missing required field 'fault'")
+    elif js["fault"] is not None and not isinstance(js["fault"], dict):
+        errs.append(f"field 'fault' must be null or dict, got {js['fault']!r}")
+
+    return errs
+
+
+def validate_console_command_output(cmd: str, raw: str) -> tuple[bool, str]:
+    """Validate console command output for completeness, absence of errors, and exact semantics."""
+    if not isinstance(raw, str) or not raw.strip():
+        return False, f"empty response for '{cmd}'"
+    if not raw.rstrip().endswith(">"):
+        return False, f"truncated response for '{cmd}' (missing '>' prompt terminator)"
+    for pat in FORBIDDEN_CONSOLE_PATTERNS:
+        m = pat.search(raw)
+        if m:
+            return False, f"forbidden error text in '{cmd}' response: {m.group(0)!r}"
+
+    c = cmd.strip().split()[0]
+    if c == "mem":
+        patterns = [
+            r"iram_exec:\s+free=\d+B\s+largest=\d+B\s+total=\d+B",
+            r"dram:\s+free=\d+B\s+largest=\d+B\s+total=\d+B",
+            r"psram:\s+free=\d+B\s+largest=\d+B\s+total=\d+B",
+            r"flash_persist:\s+free=\d+B\s+used=\d+B\s+total=\d+B",
+        ]
+        for p in patterns:
+            if not re.search(p, raw):
+                return False, f"'mem' output missing expected pattern {p!r}"
+    elif c == "slots":
+        if not re.search(r"\d+\s+active\s+modules\s*\|\s*Flash:\s*\d+/\d+B\s*\(\d+\s+persisted\)", raw):
+            return False, "'slots' output missing summary line '<N> active modules | Flash: ...'"
+    elif c == "services":
+        if not re.search(r"\d+\s+active\s+services", raw):
+            return False, "'services' output missing '<N> active services' summary line"
+    elif c == "irqs":
+        if not re.search(r"\d+\s+active\s+IRQ\s+routes", raw):
+            return False, "'irqs' output missing '<N> active IRQ routes' summary line"
+    elif c == "hb":
+        if not re.search(r"hb_1khz:\s+ticks=\d+\s+min=\d+us\s+max=\d+us\s+over_1100us=\d+", raw):
+            return False, "'hb' output missing 'hb_1khz: ticks=... min=... max=... over_1100us=...'"
+
+    return True, "ok"
+
+
+class ByteStream(Protocol):
     def read(self, size: int = 4096) -> bytes: ...
     def write(self, data: bytes) -> int: ...
     def flush(self) -> None: ...
@@ -67,12 +224,7 @@ class KernelSession(Protocol):
 
 
 class ByteStreamKernelSession:
-    """Real byte-stream session speaking both text console and mdl_proto MDLC frames.
-
-    Preserves unconsumed bytes across calls so sticky frames (粘包), fragmented
-    reads (分包), and interleaved console logs + binary frames are all decoded
-    faithfully using `mdl_proto.build_frame` / `mdl_proto.parse_frame`.
-    """
+    """Real byte-stream session speaking both text console and mdl_proto MDLC frames."""
 
     def __init__(self, stream: ByteStream) -> None:
         self._stream = stream
@@ -115,7 +267,6 @@ class ByteStreamKernelSession:
     def _read_next_mdlc_frame(self, timeout_s: float) -> tuple[int, bytes, bytes]:
         deadline = time.monotonic() + timeout_s
         while True:
-            # First check buffered bytes (handles sticky frames without extra read!)
             parsed = mdl_proto.parse_frame(bytes(self._rx_buf))
             if parsed is not None:
                 resp_code, payload, consumed, leading_text = parsed
@@ -203,6 +354,8 @@ class StageReport:
     stage: str
     port: str
     mode: str
+    run_id: str = ""
+    device_mac: str = ""
     started_utc: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     finished_utc: str = ""
     git: dict[str, Any] = field(default_factory=dict)
@@ -222,7 +375,7 @@ class StageReport:
         self.raw_logs.append({"label": label, "content": content})
 
     def finalize(self, out_path: Path, passed: bool, error: str = "") -> Path:
-        self.passed = bool(passed) and all(c["passed"] for c in self.checks)
+        self.passed = bool(passed) and len(self.checks) > 0 and all(c["passed"] for c in self.checks)
         self.error = error
         self.finished_utc = datetime.now(timezone.utc).isoformat()
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -230,8 +383,26 @@ class StageReport:
         return out_path
 
 
-def require_prior_stage(evidence_dir: Path, prior_stage: str) -> dict[str, Any]:
-    """Fail closed unless prior stage JSON exists and has passed==True."""
+def require_prior_stage(
+    evidence_dir: Path,
+    prior_stage: str,
+    *,
+    expected_mode: str = "HIL",
+    expected_run_id: str = "",
+    expected_device_mac: str = "",
+    expected_elf_sha256: str = "",
+) -> dict[str, Any]:
+    """Fail-closed evidence-chain validator.
+
+    Verifies:
+      - Prior stage JSON exists and parses cleanly
+      - stage == prior_stage
+      - mode == expected_mode (MOCK evidence is STRICTLY REJECTED for HIL runs!)
+      - passed == True and all recorded checks passed
+      - run_id matches (when non-empty)
+      - device_mac matches (when non-empty)
+      - firmware.app_elf_sha256 matches (when non-empty)
+    """
     p = evidence_dir / f"hil_{prior_stage.lower()}_report.json"
     if not p.exists():
         raise RuntimeError(
@@ -239,17 +410,51 @@ def require_prior_stage(evidence_dir: Path, prior_stage: str) -> dict[str, Any]:
             f"Run {prior_stage} first; auto-advancing is forbidden."
         )
     data = json.loads(p.read_text(encoding="utf-8"))
-    if not data.get("passed", False):
+    if not isinstance(data, dict):
+        raise RuntimeError(f"PRECONDITION FAILED: malformed prior stage report {p}")
+    if data.get("stage") != prior_stage:
         raise RuntimeError(
-            f"PRECONDITION FAILED: prior stage {prior_stage} did NOT pass ({p}). Stopping immediately."
+            f"PRECONDITION FAILED: stage mismatch in {p}: expected {prior_stage}, got {data.get('stage')!r}"
         )
+    if data.get("mode") != expected_mode:
+        raise RuntimeError(
+            f"PRECONDITION FAILED: evidence mode mismatch in {p}: expected mode={expected_mode!r}, "
+            f"got {data.get('mode')!r} (MOCK evidence cannot satisfy HIL runs!)"
+        )
+    checks = data.get("checks")
+    if data.get("passed") is not True or not isinstance(checks, list) or len(checks) == 0 or not all(
+        isinstance(c, dict) and c.get("passed") is True for c in checks
+    ):
+        raise RuntimeError(
+            f"PRECONDITION FAILED: prior stage {prior_stage} did NOT pass cleanly ({p}). Stopping immediately."
+        )
+    if expected_run_id:
+        if data.get("run_id") != expected_run_id:
+            raise RuntimeError(
+                f"PRECONDITION FAILED: run_id mismatch: expected {expected_run_id!r}, got {data.get('run_id')!r}"
+            )
+    if expected_device_mac:
+        if (data.get("device_mac") or "").lower() != expected_device_mac.lower():
+            raise RuntimeError(
+                f"PRECONDITION FAILED: device_mac mismatch: expected {expected_device_mac!r}, "
+                f"got {data.get('device_mac')!r}"
+            )
+    if expected_elf_sha256:
+        prior_sha = ((data.get("firmware") or {}).get("app_elf_sha256") or "").lower()
+        if prior_sha != expected_elf_sha256.lower():
+            raise RuntimeError(
+                f"PRECONDITION FAILED: firmware app_elf_sha256 mismatch: expected {expected_elf_sha256!r}, "
+                f"got {prior_sha!r}"
+            )
     return data
 
 
 def snapshot_persisted(js: dict[str, Any]) -> dict[str, Any]:
+    if "persist_bank" not in js or "persisted_modules" not in js:
+        raise RuntimeError("Cannot snapshot persisted state: missing persist_bank or persisted_modules")
     return {
-        "persist_bank": js.get("persist_bank"),
-        "persisted_modules": js.get("persisted_modules", []),
+        "persist_bank": js["persist_bank"],
+        "persisted_modules": js["persisted_modules"],
     }
 
 

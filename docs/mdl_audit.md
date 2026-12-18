@@ -467,3 +467,16 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
 - **验证分级**：
   - **主机模拟（`MOCK_PASS`）**：[test_k5_7a_mdlc_wire.py](../mdl/tools/harness/test_k5_7a_mdlc_wire.py) **9/9 PASS**（直接比对 `protocol.h` 常量、正常 LOAD/UNLOAD `0x81`、ERROR `0x82`、STATUS `0x83`、CRC 错抛 `FrameCrcError`、2B 分包、连续粘包、日志混二进制帧、未知响应码 `0x80/0x99/0x00` 抛 `ProtocolError`）。
   - **真机验证**：`HIL_NOT_RUN`（本阶段禁止触碰 `COM7`）。
+
+---
+
+## 22. K5.7-B 消除 HIL 假成功与严格证据链验证（2026-12-18）
+
+- **已关闭的 4 项假成功漏洞**：
+  1. `validate_console_command_output()` 为 `mem`/`slots`/`services`/`irqs`/`hb` 建立具体语义正则与错误关键字拦截（`unknown command`、`not supported`、`error:`、空响应、缺 `>` 截断响应全部判 FAIL）；
+  2. `validate_kernel_json_schema()` 强制校验全部关键 JSON 字段存在与精确类型，绝不使用空默认值代替缺失的 `slots` / `app_elf_sha256` / `services` / `persisted_modules`；
+  3. L0 强制比对实际 `app_elf_sha256` 与授权构建身份、对照备份 manifest 核对 `persisted_modules`（名称/CRC32/数量）与 `persist_bank`（`active_bank`/`seq`/`count`），并移除持久化写拒绝测试（迁至 L1），使 L0 成为 100% 纯查询；
+  4. `require_prior_stage()` 强制校验 7 维证据链（`mode`、`stage`、`passed`、`checks`、`run_id`、`device_mac`、`firmware.app_elf_sha256`），**严拒 `MOCK` 报告混入 `HIL` 执行链**，并保留 L3 独立显式授权机制。
+- **验证分级**：
+  - **主机模拟（`MOCK_PASS`）**：[test_k5_7b_hil_anti_false_pass.py](../mdl/tools/harness/test_k5_7b_hil_anti_false_pass.py) **6/6 PASS** + [test_k5_6e_hil_scripts.py](../mdl/tools/harness/test_k5_6e_hil_scripts.py) **4/4 PASS**。
+  - **真机验证**：`HIL_NOT_RUN`（禁止触碰 `COM7`）。

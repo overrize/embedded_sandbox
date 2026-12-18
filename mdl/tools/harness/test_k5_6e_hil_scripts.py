@@ -1,12 +1,7 @@
-"""K5.6-E Offline Unit Tests for Staged HIL Acceptance Scripts (L0/L1/L2/L3).
+"""K5.6-E / K5.7-B Offline Unit Tests for Staged HIL Acceptance Scripts (L0/L1/L2/L3).
 
 Uses a deterministic in-memory MockKernelSession (ZERO COM7 / serial access)
-to verify:
-  1. Strict precondition gating (cannot skip prior stages).
-  2. Fail-fast stop on prior-stage failure (never auto-advances).
-  3. Explicit L3 authorization barrier (--authorize-l3-fault-injection).
-  4. Full L0 -> L1 -> L2 -> L3 happy-path execution & raw JSON evidence emission.
-  5. L3 board-reset detection (uptime wrap/drop fails closed, never false-PASS).
+emitting authentic firmware console formats and strict JSON schema.
 """
 
 from __future__ import annotations
@@ -30,6 +25,9 @@ from run_hil_l2 import run_l2  # noqa: E402
 from run_hil_l3 import run_l3  # noqa: E402
 from run_hil_suite import run_staged_suite  # noqa: E402
 
+AUTH_ELF_SHA = "deadbeef12345678"
+TEST_MAC = "aa:bb:cc:dd:ee:ff"
+
 
 def make_stub_mdl(name: str) -> bytes:
     payload = b"\x13\x00\x00\x00" * 4
@@ -41,12 +39,49 @@ def make_stub_mdl(name: str) -> bytes:
     return bytes(hdr) + payload
 
 
-class MockKernelSession:
-    """In-memory behavioral twin of esp32s31_kernel SAFE_BOOT for script verification."""
+def write_mock_backup_manifest(dirpath: Path, *, mac: str = TEST_MAC, seq: int = 3, crc_handwrite: str = "0x11111111") -> Path:
+    mdb1 = {
+        "ok": True,
+        "active_bank": 0,
+        "active_seq": seq,
+        "active_count": 3,
+        "active_modules": [
+            {"name": "app_handwrite", "crc32": crc_handwrite},
+            {"name": "app_rgb_lab", "crc32": "0x22222222"},
+            {"name": "smart_pad", "crc32": "0x33333333"},
+        ],
+    }
+    (dirpath / "mdb1_verification.json").write_text(json.dumps(mdb1), encoding="utf-8")
+    manifest = {
+        "schema_version": "k5.6-d-v1",
+        "device_identity": {"chip": "ESP32-S31", "mac": mac, "port": "COM7"},
+        "mdb1_verified": True,
+        "mdb1_summary": {
+            "active_bank": 0,
+            "active_seq": seq,
+            "active_count": 3,
+            "modules": ["app_handwrite", "app_rgb_lab", "smart_pad"],
+        },
+        "regions": [],
+    }
+    p = dirpath / "backup_sha256_manifest.json"
+    p.write_text(json.dumps(manifest), encoding="utf-8")
+    return p
 
-    def __init__(self, *, safe_boot: bool = True, l3_triggers_reset: bool = False) -> None:
+
+class MockKernelSession:
+    """In-memory behavioral twin of esp32s31_kernel SAFE_BOOT matching exact output formats."""
+
+    def __init__(
+        self,
+        *,
+        safe_boot: bool = True,
+        l3_triggers_reset: bool = False,
+        elf_sha: str = AUTH_ELF_SHA,
+    ) -> None:
         self.safe_boot = safe_boot
         self.l3_triggers_reset = l3_triggers_reset
+        self.elf_sha = elf_sha
         self.uptime_ms = 5000
         self.hb_ticks = 1000
         self.slots: dict[str, dict[str, Any]] = {}
@@ -56,6 +91,7 @@ class MockKernelSession:
         self.rmt_hw_isr = 0
         self.rpc_total = 0
         self.fault: dict[str, Any] | None = None
+        self.mdlc_load_calls = 0
         self.persisted_modules = [
             {"name": "app_handwrite", "stored_bytes": 12400, "crc32": "0x11111111"},
             {"name": "app_rgb_lab", "stored_bytes": 8200, "crc32": "0x22222222"},
@@ -64,6 +100,9 @@ class MockKernelSession:
 
     def close(self) -> None:
         pass
+
+    def mdlc_status(self, timeout_s: float = 5.0) -> dict[str, Any]:
+        return {"slot_state": 0, "fault_pc": 0, "fault_text_offset": None}
 
     def query_json(self, timeout_s: float = 3.0) -> dict[str, Any]:
         self.uptime_ms += 100
@@ -78,13 +117,16 @@ class MockKernelSession:
             "auto_restore": not self.safe_boot,
             "persist_write": not self.safe_boot,
             "isolation_model": "trusted-native-plugin: per-task+hw-stack-guard+4way-trap-classify+watchdog (NO PMP write-isolation)",
-            "app_elf_sha256": "deadbeef12345678",
+            "app_elf_sha256": self.elf_sha,
             "uptime_ms": self.uptime_ms,
             "heartbeat_1khz": {"ticks": self.hb_ticks, "min_us": 998, "max_us": 1004, "over_1100us": 0},
             "boot_memory": {"iram_exec_free": 180000, "iram_exec_largest": 140000, "dram_free": 200000, "psram_free": 16000000},
             "memory_regions": {
                 "iram": {"total_bytes": 300000, "used_bytes": 120000, "free_bytes": 180000, "largest_block_bytes": 140000},
                 "dram": {"total_bytes": 350000, "used_bytes": 150000, "free_bytes": 200000, "largest_block_bytes": 150000},
+                "dma": {"total_bytes": 200000, "used_bytes": 50000, "free_bytes": 150000, "largest_block_bytes": 120000},
+                "psram": {"total_bytes": 16777216, "used_bytes": 100000, "free_bytes": 16677216, "largest_block_bytes": 16000000},
+                "flash_persist": {"total_bytes": 131072, "used_bytes": 34700, "free_bytes": 96372, "largest_block_bytes": 96372},
             },
             "slots": list(self.slots.values()),
             "persisted_modules": list(self.persisted_modules),
@@ -97,13 +139,17 @@ class MockKernelSession:
     def console_cmd(self, cmd: str, timeout_s: float = 3.0) -> str:
         c = cmd.strip()
         if c == "mem":
-            return "iram_exec: free=180000B largest=140000B\r\n> "
+            return (
+                "iram_exec: free=180000B largest=140000B total=300000B (boot_free=180000B boot_largest=140000B)\r\n"
+                "dram: free=200000B largest=150000B total=350000B | dma: free=150000B largest=120000B\r\n"
+                "psram: free=16677216B largest=16000000B total=16777216B | flash_persist: free=96372B used=34700B total=131072B\r\n> "
+            )
         if c == "slots":
-            return f"{len(self.slots)} active modules\r\n> "
+            return f"{len(self.slots)} active modules | Flash: 34700/131072B (3 persisted)\r\n> "
         if c == "services":
             return f"{len(self.services)} active services\r\n> "
         if c == "hb":
-            return f"hb_1khz: ticks={self.hb_ticks}\r\n> "
+            return f"hb_1khz: ticks={self.hb_ticks} min=998us max=1004us over_1100us=0\r\n> "
         if c == "irqs":
             lines = []
             if "gt1151_touch" in self.slots:
@@ -136,7 +182,7 @@ class MockKernelSession:
             return "cmd_ret=-129\r\n> "
         if c in ("k1_null", "k1_ill"):
             if self.l3_triggers_reset:
-                self.uptime_ms = 200  # Simulate unwanted board reset!
+                self.uptime_ms = 200
                 self.fault = None
                 return "Guru Meditation Error: Core 0 panic'ed\r\n"
             mod_name = "k1_fault_null" if c == "k1_null" else "k1_fault_ill"
@@ -151,9 +197,10 @@ class MockKernelSession:
                 "reason": "store_access_fault" if c == "k1_null" else "illegal_instruction",
             }
             return "cmd_ret=-128\r\n> "
-        return "unknown command\r\n> "
+        return "unknown command: " + c + "\r\n> "
 
     def mdlc_load(self, image: bytes, persist: bool = False, timeout_s: float = 10.0) -> tuple[bool, str]:
+        self.mdlc_load_calls += 1
         if persist and self.safe_boot:
             return False, "persist write disabled in safe-boot mode (mdl_store is read-only)"
         name = image[72:88].split(b"\x00", 1)[0].decode("ascii", errors="replace")
@@ -162,7 +209,6 @@ class MockKernelSession:
         if name == "k1_hang_init":
             return False, "module_init() timed out after 2000ms; rolled back"
         if name.startswith("ws2812_rgb_ord"):
-            # Same-slot replacement for ws2812_drv -> bumps led.rgb to v1.1 + new gen
             self.slots["ws2812_drv"] = {"name": "ws2812_drv", "state": "RUNNING"}
             self.svc_gen += 1
             self.services["led.rgb"] = {"name": "led.rgb", "ver": "1.1", "gen": self.svc_gen, "slot": 0}
@@ -228,15 +274,18 @@ class K56EHilScriptsTests(unittest.TestCase):
 
     def test_02_suite_stops_immediately_when_l0_fails(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            ev_dir = Path(td) / "ev"
-            mod_dir = Path(td) / "mods"
+            tdir = Path(td)
+            ev_dir = tdir / "ev"
+            mod_dir = tdir / "mods"
             mod_dir.mkdir(parents=True)
             populate_stub_modules(mod_dir)
-            # Safe boot OFF -> L0 MUST fail and NEVER advance to L1/L2!
+            bm = write_mock_backup_manifest(tdir)
             sess = MockKernelSession(safe_boot=False)
             res = run_staged_suite(
                 sess,
                 ev_dir,
+                expected_elf_sha256=AUTH_ELF_SHA,
+                backup_manifest=bm,
                 max_stage="L2",
                 modules_dir=mod_dir,
                 mode="MOCK",
@@ -249,15 +298,19 @@ class K56EHilScriptsTests(unittest.TestCase):
 
     def test_03_l3_requires_explicit_authorization(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            ev_dir = Path(td) / "ev"
-            mod_dir = Path(td) / "mods"
+            tdir = Path(td)
+            ev_dir = tdir / "ev"
+            mod_dir = tdir / "mods"
             mod_dir.mkdir(parents=True)
             populate_stub_modules(mod_dir)
+            bm = write_mock_backup_manifest(tdir)
             sess = MockKernelSession()
 
             res = run_staged_suite(
                 sess,
                 ev_dir,
+                expected_elf_sha256=AUTH_ELF_SHA,
+                backup_manifest=bm,
                 max_stage="L3",
                 authorize_l3=False,
                 modules_dir=mod_dir,
@@ -272,15 +325,19 @@ class K56EHilScriptsTests(unittest.TestCase):
 
     def test_04_full_l0_to_l3_authorized_mock_pass_and_reset_detection(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            ev_dir = Path(td) / "ev"
-            mod_dir = Path(td) / "mods"
+            tdir = Path(td)
+            ev_dir = tdir / "ev"
+            mod_dir = tdir / "mods"
             mod_dir.mkdir(parents=True)
             populate_stub_modules(mod_dir)
+            bm = write_mock_backup_manifest(tdir)
             sess = MockKernelSession()
 
             res = run_staged_suite(
                 sess,
                 ev_dir,
+                expected_elf_sha256=AUTH_ELF_SHA,
+                backup_manifest=bm,
                 max_stage="L3",
                 authorize_l3=True,
                 modules_dir=mod_dir,
@@ -291,12 +348,13 @@ class K56EHilScriptsTests(unittest.TestCase):
             )
             self.assertEqual(res, {"L0": True, "L1": True, "L2": True, "L3": True})
 
-            # Verify L3 detects unwanted board reset and fails closed
-            ev_dir2 = Path(td) / "ev_reset"
+            ev_dir2 = tdir / "ev_reset"
             sess_rst = MockKernelSession(l3_triggers_reset=True)
             res2 = run_staged_suite(
                 sess_rst,
                 ev_dir2,
+                expected_elf_sha256=AUTH_ELF_SHA,
+                backup_manifest=bm,
                 max_stage="L3",
                 authorize_l3=True,
                 modules_dir=mod_dir,
