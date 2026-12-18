@@ -401,3 +401,22 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   - **主机模拟（`MOCK_PASS`）**：有状态 HAL 集成测试 [test_k5_6b_bus_tx_rollback.c](../mdl/tests/hil/esp32s31_kernel/host_tests/test_k5_6b_bus_tx_rollback.c) **ALL PASS**（V1 在 `10 MHz` 正常输出 → V2 staging 改 `20 MHz` 后初始化失败 → 回滚自动恢复 `10 MHz`（`config_restores=1`）→ V1 服务与硬件调用继续成功 → V2 成功 COMMIT 后旧实例回收零关闭新通道 → 跨槽抢占被拒 → 全部卸载 `opens=4 == closes=4` 零泄漏）。
   - **实际固件编译（`BUILD_PASS`）**：`esp32s31_kernel.bin` `283,040 B (276.41 KiB <= 350 KiB)`。
   - **真机验证（`BLOCKED`）**：未刷写 `COM7`。
+
+---
+
+## 18. K5.6-C 中断类型分离与 RMT 总线可靠性修复（2026-12-18）
+
+- **源码审查与修复**：
+  1. **RMT TX-Done 与 GDMA 严格分开定义和统计**：
+     - 在 [mdl_irq_api.h](../mdl/host/mdl_irq_api.h) 中明确区分 `MDL_IRQ_SRC_RMT_TX_DONE` (`MDL_EVT_SRC_RMT_TX_DONE=6`) 与 `MDL_IRQ_SRC_GDMA` (`MDL_EVT_SRC_GDMA_DONE=5`)，新增 `attach_rmt_tx_done()` 与 `mdl_irq_esp_notify_rmt_tx_done_isr()`；[mdl_bus_esp.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_bus_esp.c) 显式配置 `.flags.with_dma = 0`，其 `rmt_hw_tx_done_isr()` **仅投递至 `MDL_IRQ_SRC_RMT_TX_DONE`**，永不触发或计入 GDMA；`irqs` 控制台明确分开打印 `RMT_TX` 与 `GDMA`（当前 GDMA 保持 `UNVERIFIED`）。
+  2. **修正 `rmt_tx_wait_all_done()` 超时单位**：
+     - ESP-IDF v6.1 `rmt_tx.h:124` 声明参数为 `int timeout_ms`（毫秒），修正旧代码误用 `pdMS_TO_TICKS(50)` 的隐患，改为显式毫秒常量 `MDL_RMT_TX_TIMEOUT_MS = 50`。
+  3. **消除超时后栈上缓冲 UAF**：
+     - 删除 `esp_hal_transmit()` 栈上的 `rmt_symbol_word_t syms[MDL_PULSE_MAX_ITEMS]`，移至通道静态持久 DRAM 缓冲 `esp_rmt_hw_slot_t.tx_syms[]`，杜绝超时退出后外设异步访问已销毁栈帧。
+  4. **超时硬中止与强杀锁/通道回收保证**：
+     - `rmt_tx_wait_all_done()` 超时返回 `MDL_BUS_ERR_TX_TIMEOUT` 时，`mdl_bus_tx.c` 立刻调用 `esp_hal_abort()`（在仍持有 `s_bus_mtx` 保护下清除 `pending_rmt_irq_ch` 并执行 `rmt_disable()` + `rmt_enable()` 强行静止硬件）。
+     - 结合 K5.6-A `host_lock_depth` 守卫（等待上限 `250 ms` > 单次 RMT 最大阻塞 `50 ms`），模块强杀绝不会遗留锁死的 `s_bus_mtx` 或未完成的硬件发射，随后的 `on_inst_reclaim_bus` 完整关闭并删除通道。
+- **验证分级**：
+  - **主机模拟（`MOCK_PASS`）**：[test_k5_6c_irq_bus_reliability.c](../mdl/tests/hil/esp32s31_kernel/host_tests/test_k5_6c_irq_bus_reliability.c) **ALL PASS**（验证非 DMA RMT 完成仅计入 `RMT_TX_DONE` 而不触发 `GDMA`、超时立即触发 `hw_abort` 静止硬件且后续发射恢复正常、卸载回收 `opens == closes` 且路由归 0）。
+  - **实际固件编译（`BUILD_PASS`）**：标准版 `283,664 B (277.02 KiB)`、安全启动版 `280,016 B (273.45 KiB)` 双配置编译通过。
+  - **真机验证（`BLOCKED`）**：未刷写 `COM7`。

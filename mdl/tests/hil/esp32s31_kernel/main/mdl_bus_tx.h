@@ -35,15 +35,21 @@
 #define MDL_BUS_MAX_CHANS 4
 #endif
 
+#define MDL_BUS_ERR_TX_TIMEOUT (-5)
+
 typedef struct {
     /* Open/configure physical peripheral channel for pin_idx at resolution_hz. */
     void *(*hw_open)(int chan_idx, int pin_idx, uint32_t resolution_hz, void *ctx);
     /* Disable & release physical peripheral channel. */
     void  (*hw_close)(int chan_idx, void *hw_handle, void *ctx);
-    /* Execute pulse transmission on an already-open hw_handle. Returns 0 on success. */
+    /* Execute pulse transmission on an already-open hw_handle.
+     * Return 0 on success, MDL_BUS_ERR_TX_TIMEOUT (-5) on wait timeout, <0 on other error. */
     int   (*hw_transmit)(int chan_idx, void *hw_handle,
                          const mdl_pulse_item_t *items, uint16_t count,
                          uint32_t post_low_us, int8_t irq_ch, void *ctx);
+    /* K5.6-C: Hard-abort an in-progress hardware transfer (e.g. after timeout) so HW
+     * stops reading the channel buffer before returning or releasing the bus mutex! */
+    void  (*hw_abort)(int chan_idx, void *hw_handle, void *ctx);
     void  *ctx;
 } mdl_bus_hal_ops_t;
 
@@ -74,6 +80,8 @@ typedef struct {
     uint32_t          tx_rollbacks;
     uint32_t          config_restores;
     uint32_t          cross_slot_rejects;
+    uint32_t          tx_timeouts;
+    uint32_t          hw_aborts;
 } mdl_bus_tx_mgr_t;
 
 void mdl_bus_tx_init(mdl_bus_tx_mgr_t *mgr, const mdl_bus_hal_ops_t *hal);

@@ -18,6 +18,8 @@ typedef struct {
     void (*hw_disarm_timer)(int route_id, void *ctx);
     int  (*hw_arm_dma)(int route_id, uint8_t dma_ch, void *ctx);
     void (*hw_disarm_dma)(int route_id, uint8_t dma_ch, void *ctx);
+    int  (*hw_arm_rmt_tx)(int route_id, uint8_t rmt_ch, void *ctx);
+    void (*hw_disarm_rmt_tx)(int route_id, uint8_t rmt_ch, void *ctx);
     /*
      * ISR-ONLY wake hook: called strictly from mdl_irq_router_top_half_isr().
      * Must NOT call portYIELD_FROM_ISR() directly; instead sets *out_hpw = true
@@ -51,6 +53,8 @@ mdl_irq_handle_t mdl_irq_router_attach_timer(mdl_inst_id_t owner_inst, uint32_t 
                                              mdl_irq_backpressure_t policy, uint16_t q_depth);
 mdl_irq_handle_t mdl_irq_router_attach_dma(mdl_inst_id_t owner_inst, uint8_t dma_ch,
                                            mdl_irq_backpressure_t policy, uint16_t q_depth);
+mdl_irq_handle_t mdl_irq_router_attach_rmt_tx(mdl_inst_id_t owner_inst, uint8_t rmt_ch,
+                                              mdl_irq_backpressure_t policy, uint16_t q_depth);
 int mdl_irq_router_detach(mdl_inst_id_t owner_inst, mdl_irq_handle_t handle);
 int mdl_irq_router_get_stats(mdl_irq_handle_t handle, mdl_irq_stats_t *out_stats);
 

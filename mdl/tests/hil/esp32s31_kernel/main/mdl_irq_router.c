@@ -169,14 +169,49 @@ mdl_irq_handle_t mdl_irq_router_attach_dma(mdl_inst_id_t owner_inst, uint8_t dma
     return (mdl_irq_handle_t)idx;
 }
 
+mdl_irq_handle_t mdl_irq_router_attach_rmt_tx(mdl_inst_id_t owner_inst, uint8_t rmt_ch,
+                                              mdl_irq_backpressure_t policy, uint16_t q_depth)
+{
+    if (!mdl_inst_is_valid(owner_inst) || rmt_ch >= 4u) return MDL_IRQ_INVALID_HANDLE;
+
+    IRQ_LOCK();
+    if (route_conflict(MDL_IRQ_SRC_RMT_TX_DONE, (uint32_t)rmt_ch)) {
+        IRQ_UNLOCK();
+        return MDL_IRQ_INVALID_HANDLE;
+    }
+    int idx = alloc_route_slot();
+    if (idx < 0) {
+        IRQ_UNLOCK();
+        return MDL_IRQ_INVALID_HANDLE;
+    }
+    memset(&s_routes[idx], 0, sizeof(s_routes[idx]));
+    s_routes[idx].active     = true;
+    s_routes[idx].owner_inst = owner_inst;
+    s_routes[idx].source     = MDL_IRQ_SRC_RMT_TX_DONE;
+    s_routes[idx].param      = (uint32_t)rmt_ch;
+    s_routes[idx].policy     = policy;
+    s_routes[idx].cap        = clamp_depth(q_depth);
+    IRQ_UNLOCK();
+
+    if (s_hw.hw_arm_rmt_tx != NULL && s_hw.hw_arm_rmt_tx(idx, rmt_ch, s_hw.ctx) != 0) {
+        IRQ_LOCK();
+        memset(&s_routes[idx], 0, sizeof(s_routes[idx]));
+        IRQ_UNLOCK();
+        return MDL_IRQ_INVALID_HANDLE;
+    }
+    return (mdl_irq_handle_t)idx;
+}
+
 static void disarm_route_hw(int idx, mdl_irq_source_t src, uint32_t param)
 {
     if (src == MDL_IRQ_SRC_GPIO && s_hw.hw_disarm_gpio != NULL) {
         s_hw.hw_disarm_gpio(idx, (int)param, s_hw.ctx);
     } else if (src == MDL_IRQ_SRC_TIMER && s_hw.hw_disarm_timer != NULL) {
         s_hw.hw_disarm_timer(idx, s_hw.ctx);
-    } else if (src == MDL_IRQ_SRC_DMA && s_hw.hw_disarm_dma != NULL) {
+    } else if (src == MDL_IRQ_SRC_GDMA && s_hw.hw_disarm_dma != NULL) {
         s_hw.hw_disarm_dma(idx, (uint8_t)param, s_hw.ctx);
+    } else if (src == MDL_IRQ_SRC_RMT_TX_DONE && s_hw.hw_disarm_rmt_tx != NULL) {
+        s_hw.hw_disarm_rmt_tx(idx, (uint8_t)param, s_hw.ctx);
     }
 }
 
@@ -242,7 +277,8 @@ static bool IRQ_IRAM push_event_locked(irq_route_t *r, int route_id,
 
     uint8_t evt_src = MDL_EVT_SRC_GPIO_IRQ;
     if (r->source == MDL_IRQ_SRC_TIMER) evt_src = MDL_EVT_SRC_TIMER_IRQ;
-    else if (r->source == MDL_IRQ_SRC_DMA) evt_src = MDL_EVT_SRC_DMA_DONE;
+    else if (r->source == MDL_IRQ_SRC_GDMA) evt_src = MDL_EVT_SRC_GDMA_DONE;
+    else if (r->source == MDL_IRQ_SRC_RMT_TX_DONE) evt_src = MDL_EVT_SRC_RMT_TX_DONE;
 
     if (r->policy == MDL_IRQ_BP_COALESCE && r->count > 0u) {
         uint16_t last = (uint16_t)((r->tail + r->cap - 1u) % r->cap);

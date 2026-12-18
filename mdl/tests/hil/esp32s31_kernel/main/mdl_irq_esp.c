@@ -22,7 +22,8 @@ static const bool s_wl_hard_owned[] = {false, false, false, false, false, true, 
 static TaskHandle_t s_bh_task = NULL;
 static bool s_gpio_isr_service_installed = false;
 static gptimer_handle_t s_timers[MDL_IRQ_MAX_ROUTES];
-static volatile int s_dma_route_map[4] = {-1, -1, -1, -1};
+static volatile int s_gdma_route_map[4] = {-1, -1, -1, -1};
+static volatile int s_rmt_tx_route_map[4] = {-1, -1, -1, -1};
 static int s_route_gpio_num[MDL_IRQ_MAX_ROUTES];
 
 /* ---- Wake Hooks (strictly separated: ISR vs Task context!) ---- */
@@ -81,15 +82,30 @@ static bool IRAM_ATTR timer_top_half_isr(gptimer_handle_t timer,
     return hpw;
 }
 
-/* Genuine hardware peripheral/DMA completion ISR entry (enforces xPortInIsrContext()). */
-bool IRAM_ATTR mdl_irq_esp_notify_hw_dma_done_isr(uint8_t dma_ch, uint32_t bytes_done)
+/* Genuine RMT peripheral TX-done hardware ISR (distinct from GDMA!). */
+bool IRAM_ATTR mdl_irq_esp_notify_rmt_tx_done_isr(uint8_t rmt_ch, uint32_t num_symbols)
+{
+    if (!xPortInIsrContext()) {
+        return false;
+    }
+    if (rmt_ch >= 4u) return false;
+    int route_id = s_rmt_tx_route_map[rmt_ch];
+    if (route_id < 0) return false;
+    uint32_t ts_us = (uint32_t)esp_timer_get_time();
+    bool hpw = false;
+    (void)mdl_irq_router_top_half_isr(route_id, ts_us, num_symbols, &hpw);
+    return hpw;
+}
+
+/* Genuine hardware GDMA completion ISR entry (enforces xPortInIsrContext()). */
+bool IRAM_ATTR mdl_irq_esp_notify_gdma_done_isr(uint8_t gdma_ch, uint32_t bytes_done)
 {
     if (!xPortInIsrContext()) {
         /* Hard runtime barrier: refuse task-context callers from entering *FromISR path! */
         return false;
     }
-    if (dma_ch >= 4u) return false;
-    int route_id = s_dma_route_map[dma_ch];
+    if (gdma_ch >= 4u) return false;
+    int route_id = s_gdma_route_map[gdma_ch];
     if (route_id < 0) return false;
     uint32_t ts_us = (uint32_t)esp_timer_get_time();
     bool hpw = false;
@@ -101,7 +117,7 @@ bool IRAM_ATTR mdl_irq_esp_notify_hw_dma_done_isr(uint8_t dma_ch, uint32_t bytes
 bool mdl_irq_esp_notify_task_done(uint8_t dma_ch, uint32_t bytes_done)
 {
     if (xPortInIsrContext() || dma_ch >= 4u) return false;
-    int route_id = s_dma_route_map[dma_ch];
+    int route_id = s_gdma_route_map[dma_ch];
     if (route_id < 0) return false;
     uint32_t ts_us = (uint32_t)esp_timer_get_time();
     return mdl_irq_router_notify_from_task(route_id, ts_us, bytes_done);
@@ -196,7 +212,7 @@ static int hw_arm_dma(int route_id, uint8_t dma_ch, void *ctx)
 {
     (void)ctx;
     if (dma_ch >= 4u) return -1;
-    s_dma_route_map[dma_ch] = route_id;
+    s_gdma_route_map[dma_ch] = route_id;
     return 0;
 }
 
@@ -204,7 +220,22 @@ static void hw_disarm_dma(int route_id, uint8_t dma_ch, void *ctx)
 {
     (void)route_id; (void)ctx;
     if (dma_ch >= 4u) return;
-    s_dma_route_map[dma_ch] = -1;
+    s_gdma_route_map[dma_ch] = -1;
+}
+
+static int hw_arm_rmt_tx(int route_id, uint8_t rmt_ch, void *ctx)
+{
+    (void)ctx;
+    if (rmt_ch >= 4u) return -1;
+    s_rmt_tx_route_map[rmt_ch] = route_id;
+    return 0;
+}
+
+static void hw_disarm_rmt_tx(int route_id, uint8_t rmt_ch, void *ctx)
+{
+    (void)route_id; (void)ctx;
+    if (rmt_ch >= 4u) return;
+    s_rmt_tx_route_map[rmt_ch] = -1;
 }
 
 /* ---- Bottom-Half dispatcher task (drains rings -> posts to module K1 worker task) ---- */
@@ -256,6 +287,14 @@ static mdl_irq_handle_t api_attach_dma(uint8_t dma_channel,
     return mdl_irq_router_attach_dma(inst, dma_channel, policy, queue_depth);
 }
 
+static mdl_irq_handle_t api_attach_rmt_tx_done(uint8_t rmt_ch,
+                                               mdl_irq_backpressure_t policy, uint16_t queue_depth)
+{
+    mdl_inst_id_t inst = mdl_kernel_current_inst();
+    if (!mdl_inst_is_valid(inst)) return MDL_IRQ_INVALID_HANDLE;
+    return mdl_irq_router_attach_rmt_tx(inst, rmt_ch, policy, queue_depth);
+}
+
 static int api_detach(mdl_irq_handle_t handle)
 {
     return mdl_irq_router_detach(mdl_kernel_current_inst(), handle);
@@ -267,17 +306,21 @@ static int api_get_stats(mdl_irq_handle_t handle, mdl_irq_stats_t *out_stats)
 }
 
 static const mdl_irq_api_t s_irq_api = {
-    .attach_gpio  = api_attach_gpio,
-    .attach_timer = api_attach_timer,
-    .attach_dma   = api_attach_dma,
-    .detach       = api_detach,
-    .get_stats    = api_get_stats,
+    .attach_gpio        = api_attach_gpio,
+    .attach_timer       = api_attach_timer,
+    .attach_dma         = api_attach_dma,
+    .detach             = api_detach,
+    .get_stats          = api_get_stats,
+    .attach_rmt_tx_done = api_attach_rmt_tx_done,
 };
 
 void mdl_irq_esp_init(void)
 {
     memset(s_timers, 0, sizeof(s_timers));
-    for (int i = 0; i < 4; i++) s_dma_route_map[i] = -1;
+    for (int i = 0; i < 4; i++) {
+        s_gdma_route_map[i] = -1;
+        s_rmt_tx_route_map[i] = -1;
+    }
 
     mdl_irq_hw_ops_t ops = {
         .hw_arm_gpio           = hw_arm_gpio,
@@ -286,6 +329,8 @@ void mdl_irq_esp_init(void)
         .hw_disarm_timer       = hw_disarm_timer,
         .hw_arm_dma            = hw_arm_dma,
         .hw_disarm_dma         = hw_disarm_dma,
+        .hw_arm_rmt_tx         = hw_arm_rmt_tx,
+        .hw_disarm_rmt_tx      = hw_disarm_rmt_tx,
         .wake_bottom_half_isr  = wake_bh_from_isr,
         .wake_bottom_half_task = wake_bh_from_task,
         .ctx                   = NULL,
@@ -310,10 +355,13 @@ void mdl_irq_esp_print(void)
     int n = mdl_irq_router_list(list, MDL_IRQ_MAX_ROUTES);
     char line[192];
     for (int i = 0; i < n; i++) {
-        const char *sname = (list[i].source == MDL_IRQ_SRC_GPIO) ? "GPIO" :
-                            (list[i].source == MDL_IRQ_SRC_TIMER) ? "TIMER" : "DMA";
+        const char *sname = "UNKNOWN";
+        if (list[i].source == MDL_IRQ_SRC_GPIO)             sname = "GPIO";
+        else if (list[i].source == MDL_IRQ_SRC_TIMER)       sname = "TIMER";
+        else if (list[i].source == MDL_IRQ_SRC_GDMA)        sname = "GDMA";
+        else if (list[i].source == MDL_IRQ_SRC_RMT_TX_DONE) sname = "RMT_TX";
         snprintf(line, sizeof(line),
-                 "irq[%d] %-5s param=%" PRIu32 " slot=%d gen=%" PRIu32
+                 "irq[%d] %-6s param=%" PRIu32 " slot=%d gen=%" PRIu32
                  " fired=%" PRIu32 " (hw_isr=%" PRIu32 " task=%" PRIu32 " sim=%" PRIu32 ")"
                  " deliv=%" PRIu32 " merged=%" PRIu32 " drop=%" PRIu32 "\r\n",
                  list[i].route_id, sname, list[i].param, (int)list[i].owner_inst.slot_id,

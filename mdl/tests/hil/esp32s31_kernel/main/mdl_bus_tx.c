@@ -154,6 +154,12 @@ int mdl_bus_tx_pulse(mdl_bus_tx_mgr_t *mgr,
                                   items, count, post_low_us, irq_ch, mgr->hal.ctx);
     if (rc == 0) {
         mgr->total_tx++;
+    } else if (rc == MDL_BUS_ERR_TX_TIMEOUT) {
+        mgr->tx_timeouts++;
+        if (mgr->hal.hw_abort != NULL) {
+            mgr->hal.hw_abort(idx, mgr->chans[idx].hw_handle, mgr->hal.ctx);
+            mgr->hw_aborts++;
+        }
     }
     return rc;
 }
