@@ -584,3 +584,23 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   - **未验证项**：
     - `HIL_NOT_RUN`：未实连 `COM7`、未执行真机只读备份、未刷写、未在真机执行 L0–L3；
     - 本轮仅修改离线 Python 验证工具、测试与文档，未触碰固件 C 代码，故未重新执行 ESP-IDF 固件构建与 C 主机测试；`docs/evidence/preflight_report.json` 与 `docs/evidence/k5_6_safe_boot_audit.json` 仍保留 `1c6938d` 时的固件哈希记录，待统一最终预检阶段再做干净重建与刷新。
+
+---
+
+## 28. K5.8-B1 分区表参考哈希三方绑定修复（2026-12-18）
+
+- **前轮复核阻断项闭环（`44535caa1c3e4949b84e3600330d0cec` REVIEW 反例）**：
+  - 根因：[hil_common.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/hil_common.py) 此前仅校验 `manifest.ref_partition_table_sha256` 为 64 位 hex，未绑定外部可信 3072B 参考分区表与备份 4096B 分区表的前 3072B；[flash_kernel_factory.ps1](safe_boot/flash_kernel_factory.ps1) 与 [restore_reference_factory.ps1](safe_boot/restore_reference_factory.ps1) 亦存在同样缺口。
+- **修复实现**：
+  1. **HIL 离线门控三方绑定**（[hil_common.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/hil_common.py)、[run_hil_l0.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_l0.py)、[run_hil_suite.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_suite.py)）：
+     - 引入独立外部可信源 `DEFAULT_REF_PART_TABLE`（`mdl/tests/hil/esp32s31_mdl/build/partition_table/partition-table.bin`）及可选 CLI 参数 `--ref-partition-table`，**绝不允许待验 manifest 自选信任源**；
+     - 开串口前在 `validate_and_load_backup_evidence()` 中强制核验三方一致：外部可信 3072B 参考二进制（缺失或长度 `!= 3072B` 即拒绝）↔ `manifest.ref_partition_table_sha256` ↔ 备份 4096B `partition_table_0x8000.bin[:3072]` 逐字节与 SHA256 一致，同时保留完整 4096B 分区全区域 SHA256 校验。
+  2. **Flash / Restore 离线门控统一约束**（[flash_kernel_factory.ps1](safe_boot/flash_kernel_factory.ps1)、[restore_reference_factory.ps1](safe_boot/restore_reference_factory.ps1)）：
+     - 新增 `-RefPartitionTablePath`（默认仓库固定参考路径），在校验 `-BackupManifestPath` 时执行相同三方绑定并保留 4096B 全区域 SHA256 校验；缺失、长度错误或任一方不匹配分别以稳定错误码 `ERR_MISSING_REF_PART_TABLE` / `ERR_INVALID_REF_PART_TABLE` / `ERR_PART_TABLE_REF_MISMATCH` / `ERR_BACKUP_SHA256_MISMATCH` 拒绝。
+- **验证分级与未验证项**：
+  - **主机离线回归（`MOCK_PASS`）**：
+    - [test_k5_8b_backup_evidence_chain.py](../mdl/tools/harness/test_k5_8b_backup_evidence_chain.py)（**7/7 PASS**）：使用完全隔离临时夹具覆盖前轮 64 个 `0` 反例、篡改 `partition_table[:3072]` 并重算全区域/参考自报哈希及尝试注入自选信任源路径反例、仅篡改后 1024B 填充验证保留全区域哈希、缺参考/截断参考反例、正常 BOM 与无 BOM 夹具，以及 HIL（零开串口）+ `flash_kernel_factory.ps1` + `restore_reference_factory.ps1` 全部门控；
+    - 全量 **77/77 项 Python 离线回归测试**（9 套件）**ALL PASS**。
+  - **未验证项**：
+    - `HIL_NOT_RUN`：未实连 `COM7`、未执行实机备份/刷写/恢复/L0–L3；
+    - 未修改固件 C 代码，未重编 ESP-IDF 固件、未重跑 C 主机测试；`docs/evidence/preflight_report.json` 与 `docs/evidence/k5_6_safe_boot_audit.json` 保持既有快照待后续统一预检刷新。

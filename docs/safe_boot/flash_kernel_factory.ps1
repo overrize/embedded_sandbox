@@ -27,6 +27,7 @@ param(
     [string]$BackupManifestPath = "",
     [string]$ExpectedSha256 = "",
     [string]$AuditReportPath = "",
+    [string]$RefPartitionTablePath = "",
     [string]$PythonExe = "C:\esp-tools\python_env\idf6.1_py3.12_env\Scripts\python.exe",
     [switch]$ConfirmFlash
 )
@@ -54,6 +55,17 @@ function Get-Sha256Hex {
         } finally {
             $fs.Dispose()
         }
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function Get-BytesSha256Hex {
+    param([Parameter(Mandatory=$true)][byte[]]$Data)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hashBytes = $sha.ComputeHash($Data)
+        return ([System.BitConverter]::ToString($hashBytes)).Replace("-", "").ToLowerInvariant()
     } finally {
         $sha.Dispose()
     }
@@ -177,6 +189,23 @@ if (-not [string]::IsNullOrWhiteSpace($BackupManifestPath)) {
     if ($null -eq $bm.partition_table_verified -or (-not [bool]$bm.partition_table_verified)) {
         Fail-Gate "ERR_PART_TABLE_NOT_VERIFIED" 9 "Backup manifest does not have partition_table_verified=true (trusted reference partition table required)."
     }
+    # Independent trusted reference partition table (NEVER chosen by the manifest under test!)
+    $REF_PT_SIZE = 3072
+    if ([string]::IsNullOrWhiteSpace($RefPartitionTablePath)) {
+        $RefPartitionTablePath = Join-Path $repoRoot "mdl\tests\hil\esp32s31_mdl\build\partition_table\partition-table.bin"
+    }
+    if (-not (Test-Path $RefPartitionTablePath)) {
+        Fail-Gate "ERR_MISSING_REF_PART_TABLE" 9 "Trusted reference partition-table.bin not found at $RefPartitionTablePath; refusing unanchored backup manifest."
+    }
+    $refPtBytes = [System.IO.File]::ReadAllBytes($RefPartitionTablePath)
+    if ($refPtBytes.Length -ne $REF_PT_SIZE) {
+        Fail-Gate "ERR_INVALID_REF_PART_TABLE" 9 "Trusted reference partition-table.bin size invalid: expected $REF_PT_SIZE bytes, got $($refPtBytes.Length) bytes."
+    }
+    $trustedRefPtSha = Get-BytesSha256Hex -Data $refPtBytes
+    $manifestRefPtSha = ([string]$bm.ref_partition_table_sha256).Trim().ToLowerInvariant()
+    if ($manifestRefPtSha -notmatch "^[0-9a-f]{64}$" -or $manifestRefPtSha -ne $trustedRefPtSha) {
+        Fail-Gate "ERR_PART_TABLE_REF_MISMATCH" 9 "Backup manifest ref_partition_table_sha256 mismatch vs trusted reference: manifest=$manifestRefPtSha trusted_ref=$trustedRefPtSha"
+    }
     if (-not $bm.device_identity -or $bm.device_identity.chip -ne "ESP32-S31" -or [string]::IsNullOrWhiteSpace($bm.device_identity.mac)) {
         Fail-Gate "ERR_INVALID_DEVICE_IDENTITY" 10 "Backup manifest missing valid ESP32-S31 device_identity/mac."
     }
@@ -186,6 +215,7 @@ if (-not [string]::IsNullOrWhiteSpace($BackupManifestPath)) {
         Fail-Gate "ERR_BACKUP_LAYOUT_MISMATCH" 14 "Backup manifest missing regions array."
     }
     $seen = @{}
+    $regionPaths = @{}
     foreach ($reg in $bm.regions) {
         $rName = [string]$reg.name
         if (-not $authorizedLayout.ContainsKey($rName)) {
@@ -226,13 +256,28 @@ if (-not [string]::IsNullOrWhiteSpace($BackupManifestPath)) {
             Fail-Gate "ERR_BACKUP_SHA256_MISMATCH" 13 "Backup SHA256 mismatch for ${rName}: manifest=$regSha actual=$rSha"
         }
         $seen[$rName] = $true
+        $regionPaths[$rName] = $rPath
     }
     foreach ($req in $authorizedLayout.Keys) {
         if (-not $seen.ContainsKey($req)) {
             Fail-Gate "ERR_BACKUP_LAYOUT_MISMATCH" 14 "Backup manifest missing required authorized region '$req'."
         }
     }
-    Write-Host ("[BACKUP GATE OK] All 5 authorized regions (name/offset/size/SHA256) verified; device MAC={0}; MDB1 modules={1}" -f $expectedMac, ($bm.mdb1_summary.modules -join ","))
+    # 3-way partition table binding: trusted ref (3072B) <-> manifest ref_sha <-> backed-up 4096B[:3072]
+    $bakPtBytes = [System.IO.File]::ReadAllBytes($regionPaths["partition_table"])
+    $bakPtPrefix = New-Object byte[] $REF_PT_SIZE
+    [Array]::Copy($bakPtBytes, 0, $bakPtPrefix, 0, $REF_PT_SIZE)
+    $bakPtPrefixSha = Get-BytesSha256Hex -Data $bakPtPrefix
+    $ptPrefixMatch = ($bakPtPrefixSha -eq $trustedRefPtSha)
+    if ($ptPrefixMatch) {
+        for ($i = 0; $i -lt $REF_PT_SIZE; $i++) {
+            if ($bakPtPrefix[$i] -ne $refPtBytes[$i]) { $ptPrefixMatch = $false; break }
+        }
+    }
+    if (-not $ptPrefixMatch) {
+        Fail-Gate "ERR_PART_TABLE_REF_MISMATCH" 9 "Backed-up partition_table[:$REF_PT_SIZE] mismatch vs trusted reference: backup_prefix=$bakPtPrefixSha trusted_ref=$trustedRefPtSha"
+    }
+    Write-Host ("[BACKUP GATE OK] All 5 authorized regions (name/offset/size/SHA256) + 3-way partition table ref verified; device MAC={0}; MDB1 modules={1}" -f $expectedMac, ($bm.mdb1_summary.modules -join ","))
 }
 
 $flashArgs = @(

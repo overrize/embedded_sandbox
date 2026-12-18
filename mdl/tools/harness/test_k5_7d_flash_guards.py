@@ -118,6 +118,7 @@ class K57DFlashGuardsTests(unittest.TestCase):
             tdir = Path(td)
             fw, sc, fw_sha = self._make_fw_and_sdkconfig(tdir)
             mpath, base = make_authorized_backup(tdir)
+            ref_pt = tdir / "trusted_ref_partition_table.bin"
 
             # 5a. Wrong offset (e.g. factory offset shifted from 0x10000 to 0x20000)
             bad_off = json.loads(json.dumps(base))
@@ -128,7 +129,7 @@ class K57DFlashGuardsTests(unittest.TestCase):
             m_off.write_text(json.dumps(bad_off), encoding="utf-8")
             cp = run_ps1(
                 SAFE_BOOT_DIR / "flash_kernel_factory.ps1",
-                ["-FirmwarePath", str(fw), "-SdkconfigPath", str(sc), "-ExpectedSha256", fw_sha, "-BackupManifestPath", str(m_off)],
+                ["-FirmwarePath", str(fw), "-SdkconfigPath", str(sc), "-ExpectedSha256", fw_sha, "-BackupManifestPath", str(m_off), "-RefPartitionTablePath", str(ref_pt)],
             )
             self.assertNotEqual(cp.returncode, 0)
             self.assertIn("ERR_CODE=ERR_BACKUP_LAYOUT_MISMATCH", cp.stderr)
@@ -142,7 +143,7 @@ class K57DFlashGuardsTests(unittest.TestCase):
             m_sz.write_text(json.dumps(bad_sz), encoding="utf-8")
             cp = run_ps1(
                 SAFE_BOOT_DIR / "flash_kernel_factory.ps1",
-                ["-FirmwarePath", str(fw), "-SdkconfigPath", str(sc), "-ExpectedSha256", fw_sha, "-BackupManifestPath", str(m_sz)],
+                ["-FirmwarePath", str(fw), "-SdkconfigPath", str(sc), "-ExpectedSha256", fw_sha, "-BackupManifestPath", str(m_sz), "-RefPartitionTablePath", str(ref_pt)],
             )
             self.assertNotEqual(cp.returncode, 0)
             self.assertIn("ERR_CODE=ERR_BACKUP_LAYOUT_MISMATCH", cp.stderr)
@@ -154,7 +155,7 @@ class K57DFlashGuardsTests(unittest.TestCase):
             m_pt.write_text(json.dumps(bad_pt), encoding="utf-8")
             cp = run_ps1(
                 SAFE_BOOT_DIR / "flash_kernel_factory.ps1",
-                ["-FirmwarePath", str(fw), "-SdkconfigPath", str(sc), "-ExpectedSha256", fw_sha, "-BackupManifestPath", str(m_pt)],
+                ["-FirmwarePath", str(fw), "-SdkconfigPath", str(sc), "-ExpectedSha256", fw_sha, "-BackupManifestPath", str(m_pt), "-RefPartitionTablePath", str(ref_pt)],
             )
             self.assertNotEqual(cp.returncode, 0)
             self.assertIn("ERR_CODE=ERR_PART_TABLE_NOT_VERIFIED", cp.stderr)
@@ -166,7 +167,7 @@ class K57DFlashGuardsTests(unittest.TestCase):
             m_nm.write_text(json.dumps(bad_nm), encoding="utf-8")
             cp = run_ps1(
                 SAFE_BOOT_DIR / "flash_kernel_factory.ps1",
-                ["-FirmwarePath", str(fw), "-SdkconfigPath", str(sc), "-ExpectedSha256", fw_sha, "-BackupManifestPath", str(m_nm)],
+                ["-FirmwarePath", str(fw), "-SdkconfigPath", str(sc), "-ExpectedSha256", fw_sha, "-BackupManifestPath", str(m_nm), "-RefPartitionTablePath", str(ref_pt)],
             )
             self.assertNotEqual(cp.returncode, 0)
             self.assertIn("ERR_CODE=ERR_BACKUP_LAYOUT_MISMATCH", cp.stderr)
@@ -184,6 +185,7 @@ class K57DFlashGuardsTests(unittest.TestCase):
             tdir = Path(td)
             fw, sc, fw_sha = self._make_fw_and_sdkconfig(tdir)
             mpath, _ = make_authorized_backup(tdir)
+            ref_pt = tdir / "trusted_ref_partition_table.bin"
             env = os.environ.copy()
             env["PSModulePath"] = ""
             cp = run_ps1(
@@ -193,6 +195,7 @@ class K57DFlashGuardsTests(unittest.TestCase):
                     "-SdkconfigPath", str(sc),
                     "-ExpectedSha256", fw_sha,
                     "-BackupManifestPath", str(mpath),
+                    "-RefPartitionTablePath", str(ref_pt),
                 ],
                 env=env,
             )

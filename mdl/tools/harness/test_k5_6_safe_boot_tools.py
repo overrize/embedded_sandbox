@@ -80,9 +80,16 @@ def run_ps1(script: Path, args: list[str], env: dict[str, str] | None = None) ->
 
 
 def make_authorized_backup(tdir: Path) -> tuple[Path, dict]:
+    ref_pt_bytes = b"\xAA\x50" + bytes((i * 13 + 7) & 0xFF for i in range(3070))
+    ref_pt_path = tdir / "trusted_ref_partition_table.bin"
+    ref_pt_path.write_bytes(ref_pt_bytes)
+
     regs = []
     for name, off, sz, fname in AUTHORIZED_REGIONS:
-        data = bytes([0xAA]) * sz
+        if name == "partition_table":
+            data = ref_pt_bytes + (b"\xFF" * (sz - len(ref_pt_bytes)))
+        else:
+            data = bytes([0xAA]) * sz
         (tdir / fname).write_bytes(data)
         regs.append(
             {
@@ -98,7 +105,7 @@ def make_authorized_backup(tdir: Path) -> tuple[Path, dict]:
         "schema_version": "k5.7-d-v1",
         "device_identity": {"chip": "ESP32-S31", "mac": "aa:bb:cc:dd:ee:ff", "port": "COM7"},
         "partition_table_verified": True,
-        "ref_partition_table_sha256": sha256_bytes(b"\x00" * 3072),
+        "ref_partition_table_sha256": sha256_bytes(ref_pt_bytes),
         "mdb1_verified": True,
         "mdb1_summary": {
             "active_bank": 0,
@@ -221,6 +228,7 @@ class K56SafeBootToolsTests(unittest.TestCase):
             self.assertIn("[DRY-RUN PASS]", cp.stdout)
 
             mpath, _ = make_authorized_backup(tdir)
+            trusted_ref_pt = tdir / "trusted_ref_partition_table.bin"
 
             # 5b. flash_kernel_factory.ps1 -ConfirmFlash WITHOUT -BackupManifestPath MUST abort with stable ERR_CODE!
             cp_no_bm = run_ps1(
@@ -235,7 +243,7 @@ class K56SafeBootToolsTests(unittest.TestCase):
             self.assertNotEqual(cp_no_bm.returncode, 0)
             self.assertIn("ERR_CODE=ERR_MISSING_BACKUP_MANIFEST", cp_no_bm.stderr)
 
-            # 5c. Dry-Run with valid authorized backup manifest & ExpectedSha256 PASSES
+            # 5c. Dry-Run with valid authorized backup manifest & ExpectedSha256 & trusted RefPartitionTablePath PASSES
             cp_ok = run_ps1(
                 SAFE_BOOT_DIR / "flash_kernel_factory.ps1",
                 [
@@ -243,6 +251,7 @@ class K56SafeBootToolsTests(unittest.TestCase):
                     "-SdkconfigPath", str(good_sc),
                     "-ExpectedSha256", fw_sha,
                     "-BackupManifestPath", str(mpath),
+                    "-RefPartitionTablePath", str(trusted_ref_pt),
                 ],
             )
             self.assertEqual(cp_ok.returncode, 0, cp_ok.stdout + cp_ok.stderr)
@@ -263,10 +272,13 @@ class K56SafeBootToolsTests(unittest.TestCase):
             self.assertNotEqual(cp_bad_sc.returncode, 0)
             self.assertIn("ERR_CODE=ERR_NOT_SAFE_BOOT", cp_bad_sc.stderr)
 
-            # 5e. Restore script with -BackupManifestPath (Dry-Run) validates backup factory image
+            # 5e. Restore script with -BackupManifestPath (Dry-Run) validates backup factory image & 3-way ref PT
             cp_rest = run_ps1(
                 SAFE_BOOT_DIR / "restore_reference_factory.ps1",
-                ["-BackupManifestPath", str(mpath)],
+                [
+                    "-BackupManifestPath", str(mpath),
+                    "-RefPartitionTablePath", str(trusted_ref_pt),
+                ],
             )
             self.assertEqual(cp_rest.returncode, 0, cp_rest.stdout + cp_rest.stderr)
             self.assertIn("verified_live_backup", cp_rest.stdout)
@@ -280,6 +292,7 @@ class K56SafeBootToolsTests(unittest.TestCase):
                     "-SdkconfigPath", str(good_sc),
                     "-ExpectedSha256", fw_sha,
                     "-BackupManifestPath", str(mpath),
+                    "-RefPartitionTablePath", str(trusted_ref_pt),
                 ],
             )
             self.assertNotEqual(cp_tamper.returncode, 0)

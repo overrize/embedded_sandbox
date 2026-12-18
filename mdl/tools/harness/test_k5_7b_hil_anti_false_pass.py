@@ -69,12 +69,14 @@ class K57BAntiFalsePassTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td:
                 tdir = Path(td)
                 bm = write_mock_backup_manifest(tdir)
+                ref_pt = tdir / "trusted_ref_partition_table.bin"
                 sess = MutatedSession(cmd_override={"mem": bad})
                 rep = run_l0(
                     sess,
                     tdir / "ev",
                     expected_elf_sha256=AUTH_ELF_SHA,
                     backup_manifest=bm,
+                    ref_partition_table=ref_pt,
                     mode="MOCK",
                     hb_interval_s=0.0,
                 )
@@ -84,12 +86,14 @@ class K57BAntiFalsePassTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tdir = Path(td)
             bm = write_mock_backup_manifest(tdir)
+            ref_pt = tdir / "trusted_ref_partition_table.bin"
             sess = MutatedSession(drop_keys=["slots"])
             rep = run_l0(
                 sess,
                 tdir / "ev",
                 expected_elf_sha256=AUTH_ELF_SHA,
                 backup_manifest=bm,
+                ref_partition_table=ref_pt,
                 mode="MOCK",
                 hb_interval_s=0.0,
             )
@@ -100,6 +104,7 @@ class K57BAntiFalsePassTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tdir = Path(td)
             bm = write_mock_backup_manifest(tdir)
+            ref_pt = tdir / "trusted_ref_partition_table.bin"
             # Missing key
             sess_missing = MutatedSession(drop_keys=["app_elf_sha256"])
             rep1 = run_l0(
@@ -107,6 +112,7 @@ class K57BAntiFalsePassTests(unittest.TestCase):
                 tdir / "ev1",
                 expected_elf_sha256=AUTH_ELF_SHA,
                 backup_manifest=bm,
+                ref_partition_table=ref_pt,
                 mode="MOCK",
                 hb_interval_s=0.0,
             )
@@ -120,6 +126,7 @@ class K57BAntiFalsePassTests(unittest.TestCase):
                 tdir / "ev2",
                 expected_elf_sha256=AUTH_ELF_SHA,
                 backup_manifest=bm,
+                ref_partition_table=ref_pt,
                 mode="MOCK",
                 hb_interval_s=0.0,
             )
@@ -134,6 +141,7 @@ class K57BAntiFalsePassTests(unittest.TestCase):
             mod_dir.mkdir(parents=True)
             populate_stub_modules(mod_dir)
             bm = write_mock_backup_manifest(tdir)
+            ref_pt = tdir / "trusted_ref_partition_table.bin"
             sess = MockKernelSession()
 
             # Generate a PASSING L0 report in MOCK mode
@@ -142,6 +150,7 @@ class K57BAntiFalsePassTests(unittest.TestCase):
                 ev_dir,
                 expected_elf_sha256=AUTH_ELF_SHA,
                 backup_manifest=bm,
+                ref_partition_table=ref_pt,
                 run_id="run-001",
                 mode="MOCK",
                 hb_interval_s=0.0,
@@ -173,12 +182,14 @@ class K57BAntiFalsePassTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tdir = Path(td)
             bm_bad_crc = write_mock_backup_manifest(tdir, crc_handwrite="0x99999999")
+            ref_pt = tdir / "trusted_ref_partition_table.bin"
             sess = MockKernelSession()
             rep = run_l0(
                 sess,
                 tdir / "ev",
                 expected_elf_sha256=AUTH_ELF_SHA,
                 backup_manifest=bm_bad_crc,
+                ref_partition_table=ref_pt,
                 mode="MOCK",
                 hb_interval_s=0.0,
             )
@@ -189,12 +200,14 @@ class K57BAntiFalsePassTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tdir = Path(td)
             bm = write_mock_backup_manifest(tdir)
+            ref_pt = tdir / "trusted_ref_partition_table.bin"
             sess = MockKernelSession()
             rep = run_l0(
                 sess,
                 tdir / "ev",
                 expected_elf_sha256=AUTH_ELF_SHA,
                 backup_manifest=bm,
+                ref_partition_table=ref_pt,
                 mode="MOCK",
                 hb_interval_s=0.0,
             )

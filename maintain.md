@@ -642,6 +642,13 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-18 antigravity（K5.8-B1 分区表参考哈希三方绑定修复）
+
+- **补齐分区表参考哈希三方绑定（`44535caa` REVIEW 反例）**：仅修改离线验证工具、PowerShell 刷写/恢复门控、离线测试与文档（未改固件 C 代码、未触板）：
+  - `hil_common.py` / `run_hil_l0.py` / `run_hil_suite.py` 在开串口前校验独立外部可信 3072B 参考分区表（默认仓库参考或 `--ref-partition-table`，绝不接受 manifest 自选信任源）、`manifest.ref_partition_table_sha256` 与备份 4096B `partition_table_0x8000.bin[:3072]` 三方逐字节与 SHA256 一致，同时保留 4096B 全区域 SHA256；参考缺失或长度不为 3072B 立即拒绝且不开串口。
+  - `docs/safe_boot/flash_kernel_factory.ps1` 与 `docs/safe_boot/restore_reference_factory.ps1` 同步补齐同一三方绑定与 `-RefPartitionTablePath` 参数（稳定错误码 `ERR_MISSING_REF_PART_TABLE` / `ERR_INVALID_REF_PART_TABLE` / `ERR_PART_TABLE_REF_MISMATCH`）。
+- **离线回归验证**：`test_k5_8b_backup_evidence_chain.py` **7/7 PASS**（隔离临时夹具覆盖 64 个 0 反例、篡改并重算自报哈希/注入信任源路径、篡改尾部 1024B 全区域哈希、缺/错参考、BOM 与无 BOM，覆盖 HIL 与 flash/restore 门控），全量 Python 离线回归 **77/77 PASS**（`MOCK_PASS`）；未触板、未重编固件、未刷新 `preflight_report.json`（详见 `docs/mdl_audit.md` §28）。
+
 ### 2026-12-18 antigravity（K5.8-B Windows 备份清单 UTF-8 BOM 与 HIL L0 证据链修复）
 
 - **修复 Windows 备份清单 BOM 与 HIL L0 证据链（`d6f10507` REVIEW 第 2 项）**：仅改动离线验证工具、测试与文档（未改固件 C 代码、未触板）：

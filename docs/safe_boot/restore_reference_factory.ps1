@@ -20,6 +20,7 @@ param(
     [string]$ReferenceFirmwarePath = "",
     [string]$ExpectedSha256 = "",
     [string]$AuditReportPath = "",
+    [string]$RefPartitionTablePath = "",
     [string]$ExpectModules = "app_handwrite,app_rgb_lab,smart_pad",
     [string]$PythonExe = "C:\esp-tools\python_env\idf6.1_py3.12_env\Scripts\python.exe",
     [switch]$ConfirmRestore,
@@ -49,6 +50,17 @@ function Get-Sha256Hex {
         } finally {
             $fs.Dispose()
         }
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function Get-BytesSha256Hex {
+    param([Parameter(Mandatory=$true)][byte[]]$Data)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hashBytes = $sha.ComputeHash($Data)
+        return ([System.BitConverter]::ToString($hashBytes)).Replace("-", "").ToLowerInvariant()
     } finally {
         $sha.Dispose()
     }
@@ -85,6 +97,66 @@ if (-not [string]::IsNullOrWhiteSpace($BackupManifestPath)) {
     }
     $bm = Get-Content -Path $BackupManifestPath -Raw | ConvertFrom-Json
     $bmDir = Split-Path -Parent (Resolve-Path $BackupManifestPath)
+
+    # 3-way partition table binding gate (same constraint as HIL & flash_kernel_factory.ps1):
+    # trusted ref 3072B <-> manifest ref_partition_table_sha256 <-> backed-up 4096B[:3072], retaining full 4096B SHA256.
+    if ($null -eq $bm.partition_table_verified -or (-not [bool]$bm.partition_table_verified)) {
+        Fail-Gate "ERR_PART_TABLE_NOT_VERIFIED" 2 "Backup manifest does not have partition_table_verified=true."
+    }
+    $REF_PT_SIZE = 3072
+    if ([string]::IsNullOrWhiteSpace($RefPartitionTablePath)) {
+        $RefPartitionTablePath = Join-Path $repoRoot "mdl\tests\hil\esp32s31_mdl\build\partition_table\partition-table.bin"
+    }
+    if (-not (Test-Path $RefPartitionTablePath)) {
+        Fail-Gate "ERR_MISSING_REF_PART_TABLE" 2 "Trusted reference partition-table.bin not found at $RefPartitionTablePath; refusing unanchored restore manifest."
+    }
+    $refPtBytes = [System.IO.File]::ReadAllBytes($RefPartitionTablePath)
+    if ($refPtBytes.Length -ne $REF_PT_SIZE) {
+        Fail-Gate "ERR_INVALID_REF_PART_TABLE" 2 "Trusted reference partition-table.bin size invalid: expected $REF_PT_SIZE bytes, got $($refPtBytes.Length) bytes."
+    }
+    $trustedRefPtSha = Get-BytesSha256Hex -Data $refPtBytes
+    $manifestRefPtSha = ([string]$bm.ref_partition_table_sha256).Trim().ToLowerInvariant()
+    if ($manifestRefPtSha -notmatch "^[0-9a-f]{64}$" -or $manifestRefPtSha -ne $trustedRefPtSha) {
+        Fail-Gate "ERR_PART_TABLE_REF_MISMATCH" 2 "Backup manifest ref_partition_table_sha256 mismatch vs trusted reference: manifest=$manifestRefPtSha trusted_ref=$trustedRefPtSha"
+    }
+    $ptReg = $bm.regions | Where-Object { $_.name -eq "partition_table" } | Select-Object -First 1
+    if ($null -eq $ptReg) {
+        Fail-Gate "ERR_BACKUP_LAYOUT_MISMATCH" 2 "Backup manifest has no 'partition_table' region entry."
+    }
+    $ptOff = Parse-HexOrInt64 $ptReg.offset
+    $ptSz  = Parse-HexOrInt64 $ptReg.size
+    if ($null -eq $ptOff -or $ptOff -ne 0x8000 -or $null -eq $ptSz -or $ptSz -ne 0x1000) {
+        Fail-Gate "ERR_BACKUP_LAYOUT_MISMATCH" 2 "Backup manifest 'partition_table' region layout mismatch (expected offset=0x8000 size=0x1000)."
+    }
+    $ptShaExp = ([string]$ptReg.sha256).Trim().ToLowerInvariant()
+    if ($ptShaExp -notmatch "^[0-9a-f]{64}$") {
+        Fail-Gate "ERR_BACKUP_SHA256_MISMATCH" 2 "Backup manifest 'partition_table' sha256 missing or malformed."
+    }
+    $ptPath = Join-Path $bmDir ([string]$ptReg.file)
+    if (-not (Test-Path $ptPath)) {
+        Fail-Gate "ERR_BACKUP_FILE_MISSING" 2 "Backup partition_table file missing: $ptPath"
+    }
+    $bakPtBytes = [System.IO.File]::ReadAllBytes($ptPath)
+    if ($bakPtBytes.Length -ne 0x1000) {
+        Fail-Gate "ERR_BACKUP_SIZE_MISMATCH" 2 "Backup partition_table size mismatch: expected 4096, got $($bakPtBytes.Length)."
+    }
+    $ptFullSha = Get-BytesSha256Hex -Data $bakPtBytes
+    if ($ptFullSha -ne $ptShaExp) {
+        Fail-Gate "ERR_BACKUP_SHA256_MISMATCH" 2 "Backup partition_table full-region SHA256 mismatch: manifest=$ptShaExp actual=$ptFullSha"
+    }
+    $bakPtPrefix = New-Object byte[] $REF_PT_SIZE
+    [Array]::Copy($bakPtBytes, 0, $bakPtPrefix, 0, $REF_PT_SIZE)
+    $bakPtPrefixSha = Get-BytesSha256Hex -Data $bakPtPrefix
+    $ptPrefixMatch = ($bakPtPrefixSha -eq $trustedRefPtSha)
+    if ($ptPrefixMatch) {
+        for ($i = 0; $i -lt $REF_PT_SIZE; $i++) {
+            if ($bakPtPrefix[$i] -ne $refPtBytes[$i]) { $ptPrefixMatch = $false; break }
+        }
+    }
+    if (-not $ptPrefixMatch) {
+        Fail-Gate "ERR_PART_TABLE_REF_MISMATCH" 2 "Backed-up partition_table[:$REF_PT_SIZE] mismatch vs trusted reference: backup_prefix=$bakPtPrefixSha trusted_ref=$trustedRefPtSha"
+    }
+
     $facReg = $bm.regions | Where-Object { $_.name -eq "factory" } | Select-Object -First 1
     if ($null -eq $facReg) {
         Fail-Gate "ERR_BACKUP_LAYOUT_MISMATCH" 2 "Backup manifest has no 'factory' region entry."

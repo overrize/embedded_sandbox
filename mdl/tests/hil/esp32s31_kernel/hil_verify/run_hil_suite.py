@@ -33,6 +33,7 @@ def run_staged_suite(
     expected_elf_sha256: str,
     backup_manifest: Path | None = None,
     device_mac: str = "",
+    ref_partition_table: Path | None = None,
     run_id: str = "",
     max_stage: str = "L0",
     authorize_l3: bool = False,
@@ -59,6 +60,7 @@ def run_staged_suite(
                 expected_elf_sha256=expected_elf_sha256,
                 backup_manifest=backup_manifest,
                 device_mac=device_mac,
+                ref_partition_table=ref_partition_table,
                 run_id=run_id,
                 port=port,
                 mode=mode,
@@ -118,6 +120,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--baud", type=int, default=921600)
     ap.add_argument("--expected-elf-sha256", required=True)
     ap.add_argument("--backup-manifest", type=Path, required=True)
+    ap.add_argument("--ref-partition-table", type=Path, default=None)
     ap.add_argument("--device-mac", default="")
     ap.add_argument("--run-id", default="")
     ap.add_argument("--max-stage", choices=STAGE_ORDER, default="L0")
@@ -134,6 +137,7 @@ def main(argv: list[str] | None = None) -> int:
             expected_elf_sha256=args.expected_elf_sha256,
             backup_manifest=args.backup_manifest,
             device_mac=args.device_mac,
+            ref_partition_table=args.ref_partition_table,
             mode="HIL",
         )
     except Exception as exc:
@@ -158,6 +162,7 @@ def main(argv: list[str] | None = None) -> int:
             expected_elf_sha256=args.expected_elf_sha256,
             backup_manifest=args.backup_manifest,
             device_mac=(bm_exp["device_mac"] if bm_exp else args.device_mac),
+            ref_partition_table=args.ref_partition_table,
             run_id=run_id,
             max_stage=args.max_stage,
             authorize_l3=args.authorize_l3_fault_injection,

@@ -135,12 +135,14 @@ class K57EByteStreamHilSimTests(unittest.TestCase):
             mod_dir.mkdir(parents=True)
             populate_stub_modules(mod_dir)
             bm = write_mock_backup_manifest(tdir)
+            ref_pt = tdir / "trusted_ref_partition_table.bin"
 
             res = run_staged_suite(
                 sess,
                 ev_dir,
                 expected_elf_sha256=AUTH_ELF_SHA,
                 backup_manifest=bm,
+                ref_partition_table=ref_pt,
                 max_stage="L3",
                 authorize_l3=True,
                 modules_dir=mod_dir,

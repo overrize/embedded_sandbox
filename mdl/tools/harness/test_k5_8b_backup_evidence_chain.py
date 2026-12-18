@@ -1,23 +1,27 @@
-"""K5.8-B Regression Tests: Windows PowerShell UTF-8 BOM Backup Manifest & Strict HIL L0 Evidence Chain.
+"""K5.8-B / K5.8-B1 Regression Tests: Windows PowerShell UTF-8 BOM Backup Manifest,
+Strict HIL L0 Evidence Chain, and 3-Way Trusted Reference Partition Table Binding.
 
-Zero device / COM7 access: constructs production-format backup fixtures using the
-REAL `docs/safe_boot/mdb1_verify.py` CLI and REAL Windows `powershell.exe`
+Zero device / COM7 access: constructs completely isolated temporary fixtures using
+the REAL `docs/safe_boot/mdb1_verify.py` CLI and REAL Windows `powershell.exe`
 `Set-Content -Encoding UTF8` (producing actual `EF BB BF` UTF-8 BOM) as well as
-BOM-less UTF-8 files.
+BOM-less UTF-8 files, with an independent trusted 3072B reference partition table
+stored OUTSIDE the backup directory under test.
 
 Covers:
-  1. Positive: PowerShell 5.1 UTF-8 BOM manifest + real mdb1_verify.py output + 5 regions -> HIL L0 PASS.
-  2. Positive: BOM-less UTF-8 manifest (and BOM-encoded mdb1_verification.json / prior report) -> PASS.
-  3. Positive: Independent MOCK mode without backup_manifest still passes, while MOCK report is rejected in HIL mode.
-  4. Negative: Missing mdb1_verification.json MUST FAIL (never skip CRC loop!).
-  5. Negative: Device identity failures (wrong chip, bad MAC, missing port, mismatched expected MAC).
-  6. Negative: Partition & region failures (partition_table_verified=false, missing/duplicate/unknown region,
-               bad offset/size/end, missing region file, tampered region SHA256).
-  7. Negative: MDB1 & module consistency failures (ok=false, wrong file basename, bank/seq/count mismatch,
-               duplicate module names in manifest/mdb1/device, missing required app, extra module,
-               per-module CRC mismatch, stored_bytes mismatch, banks[] mismatch, binary tamper).
-  8. Negative: Pre-serial gate refuses to open COM7 (`SerialKernelSession` NEVER instantiated!) when
-               evidence is missing/invalid across `run_hil_l0`, `run_hil_suite`, `run_hil_l1`, `run_hil_l2`, `run_hil_l3`.
+  1. Positive: PowerShell 5.1 UTF-8 BOM & BOM-less manifests + 3-way ref PT binding -> HIL L0 PASS.
+  2. Positive: Independent MOCK mode without backup_manifest still passes, while MOCK report rejected in HIL.
+  3. Negative: Missing mdb1_verification.json MUST FAIL (never skips CRC loop).
+  4. Negative: Device identity, partition, and region integrity failures.
+  5. Negative: MDB1 bank/seq/count/name/CRC/duplicate/binary-tamper failures.
+  6. Negative: Pre-serial gate refuses to open COM7 (`SerialKernelSession` NEVER instantiated!) when
+               evidence or trusted reference partition table is missing/invalid.
+  7. K5.8-B1 3-way partition table reference binding (HIL + flash_kernel_factory.ps1 + restore_reference_factory.ps1):
+     - Prior review counterexample: manifest.ref_partition_table_sha256 set to 64 zeros -> REJECTED everywhere;
+     - Tampered backed-up partition_table[:3072] WITH recomputed self-reported full-region & ref SHA256
+       (and even injected manifest trust-source path field) -> REJECTED everywhere;
+     - Full 4096B region SHA256 retained: tampering only padding bytes [3072:4096] -> REJECTED everywhere;
+     - Missing / truncated / oversized trusted reference partition table -> REJECTED everywhere (zero serial open);
+     - Valid BOM & BOM-less fixtures pass HIL L0, flash_kernel_factory.ps1 Dry-Run, and restore_reference_factory.ps1 Dry-Run.
 """
 
 from __future__ import annotations
@@ -46,6 +50,7 @@ import run_hil_l1  # noqa: E402
 import run_hil_l2  # noqa: E402
 import run_hil_l3  # noqa: E402
 import run_hil_suite  # noqa: E402
+from test_k5_6_safe_boot_tools import run_ps1, sha256_bytes  # noqa: E402
 from test_k5_6e_hil_scripts import (  # noqa: E402
     AUTH_ELF_SHA,
     TEST_MAC,
@@ -85,24 +90,34 @@ def _write_json_via_powershell_utf8_bom(path: Path, obj: dict) -> None:
 def create_production_backup_fixture(
     bdir: Path,
     *,
+    ref_pt_path: Path | None = None,
     mac: str = TEST_MAC,
     seq: int = 3,
     use_powershell_bom: bool = True,
     images: list[tuple[str, bytes]] | None = None,
-) -> Path:
-    """Build a realistic backup folder matching exact `backup_flash.ps1` + `mdb1_verify.py` output."""
+) -> tuple[Path, Path]:
+    """Build an isolated backup folder matching exact `backup_flash.ps1` + `mdb1_verify.py` output.
+
+    Returns `(manifest_path, trusted_ref_pt_path)` where `trusted_ref_pt_path` lives outside `bdir`
+    so the trust anchor is strictly independent of the backup directory under test.
+    """
     bdir.mkdir(parents=True, exist_ok=True)
     imgs = images if images is not None else _default_persisted_mdl_images()
     b0 = _build_mdb1_bank(seq, [img for _, img in imgs])
     b1 = b"\xff" * mdb1_verify.BANK_SIZE
     store_bytes = b0 + b1
 
+    ref_pt_bytes = b"\xAA\x50" + bytes((i * 29 + 11) & 0xFF for i in range(hil_common.REF_PART_TABLE_SIZE - 2))
+    trusted_ref = ref_pt_path if ref_pt_path is not None else (bdir.parent / "trusted_ref" / "partition-table.bin")
+    trusted_ref.parent.mkdir(parents=True, exist_ok=True)
+    trusted_ref.write_bytes(ref_pt_bytes)
+
+    # 4096B flash readback = 3072B partition table + 1024B trailing sector padding
+    bak_pt_4096 = ref_pt_bytes + (b"\xFF" * (hil_common.AUTHORIZED_BACKUP_REGIONS["partition_table"]["size"] - len(ref_pt_bytes)))
+
     region_payloads = {
         "bootloader": ("bootloader_0x2000.bin", b"\xAA" * hil_common.AUTHORIZED_BACKUP_REGIONS["bootloader"]["size"]),
-        "partition_table": (
-            "partition_table_0x8000.bin",
-            b"\xAA\x50" + b"\xFF" * (hil_common.AUTHORIZED_BACKUP_REGIONS["partition_table"]["size"] - 2),
-        ),
+        "partition_table": ("partition_table_0x8000.bin", bak_pt_4096),
         "nvs": ("nvs_0x9000.bin", b"\xFF" * hil_common.AUTHORIZED_BACKUP_REGIONS["nvs"]["size"]),
         "factory": (
             "factory_0x10000.bin",
@@ -149,7 +164,7 @@ def create_production_backup_fixture(
         raise RuntimeError(f"mdb1_verify.py failed on fixture: {cp.stdout} {cp.stderr}")
 
     mdb1_data = json.loads(mdb1_out.read_text(encoding="utf-8"))
-    ref_pt_sha = hashlib.sha256(region_payloads["partition_table"][1][:3072]).hexdigest()
+    ref_pt_sha = hashlib.sha256(ref_pt_bytes).hexdigest()
     manifest = {
         "schema_version": "k5.7-d-v1",
         "timestamp_utc": "2026-12-18T07:30:00Z",
@@ -170,7 +185,7 @@ def create_production_backup_fixture(
         _write_json_via_powershell_utf8_bom(manifest_path, manifest)
     else:
         manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    return manifest_path
+    return manifest_path, trusted_ref
 
 
 class K58BBackupEvidenceChainTests(unittest.TestCase):
@@ -178,14 +193,13 @@ class K58BBackupEvidenceChainTests(unittest.TestCase):
         for use_bom in (True, False):
             with tempfile.TemporaryDirectory() as td:
                 tdir = Path(td)
-                mpath = create_production_backup_fixture(tdir / "bak", use_powershell_bom=use_bom)
+                mpath, ref_pt = create_production_backup_fixture(tdir / "bak", use_powershell_bom=use_bom)
                 raw_prefix = mpath.read_bytes()[:3]
                 if use_bom:
                     self.assertEqual(raw_prefix, b"\xef\xbb\xbf", "PowerShell UTF8 manifest must start with EF BB BF BOM")
                 else:
                     self.assertNotEqual(raw_prefix, b"\xef\xbb\xbf", "BOM-less manifest must NOT start with UTF-8 BOM")
 
-                # Also verify BOM-encoded mdb1_verification.json is accepted
                 if use_bom:
                     mdb1_p = tdir / "bak" / "mdb1_verification.json"
                     mdb1_p.write_bytes(b"\xef\xbb\xbf" + mdb1_p.read_bytes())
@@ -196,13 +210,13 @@ class K58BBackupEvidenceChainTests(unittest.TestCase):
                     tdir / "ev",
                     expected_elf_sha256=AUTH_ELF_SHA,
                     backup_manifest=mpath,
+                    ref_partition_table=ref_pt,
                     mode="HIL",
                     hb_interval_s=0.0,
                 )
                 self.assertTrue(rep.passed, f"use_bom={use_bom} failed: {rep.error}")
                 self.assertEqual(rep.device_mac, TEST_MAC)
 
-                # Verify BOM-encoded prior stage report is also readable by require_prior_stage
                 l0_rep_path = tdir / "ev" / "hil_l0_report.json"
                 if use_bom:
                     l0_rep_path.write_bytes(b"\xef\xbb\xbf" + l0_rep_path.read_bytes())
@@ -231,11 +245,9 @@ class K58BBackupEvidenceChainTests(unittest.TestCase):
             self.assertTrue(rep.passed, rep.error)
             self.assertEqual(rep.precondition_checked, "MOCK_INDEPENDENT_NO_BACKUP_MANIFEST")
 
-            # MOCK report still MUST be rejected by HIL evidence chain
             with self.assertRaisesRegex(RuntimeError, "evidence mode mismatch"):
                 hil_common.require_prior_stage(tdir / "ev", "L0", expected_mode="HIL")
 
-            # HIL mode WITHOUT backup_manifest MUST FAIL
             rep_hil = run_hil_l0.run_l0(
                 sess,
                 tdir / "ev_hil",
@@ -250,7 +262,7 @@ class K58BBackupEvidenceChainTests(unittest.TestCase):
     def test_03_missing_mdb1_verification_json_rejected_never_skips_crc(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tdir = Path(td)
-            mpath = create_production_backup_fixture(tdir / "bak", use_powershell_bom=True)
+            mpath, ref_pt = create_production_backup_fixture(tdir / "bak", use_powershell_bom=True)
             (tdir / "bak" / "mdb1_verification.json").unlink()
 
             sess = MockKernelSession(safe_boot=True, elf_sha=AUTH_ELF_SHA)
@@ -259,6 +271,7 @@ class K58BBackupEvidenceChainTests(unittest.TestCase):
                 tdir / "ev",
                 expected_elf_sha256=AUTH_ELF_SHA,
                 backup_manifest=mpath,
+                ref_partition_table=ref_pt,
                 mode="HIL",
                 hb_interval_s=0.0,
             )
@@ -286,21 +299,21 @@ class K58BBackupEvidenceChainTests(unittest.TestCase):
             with self.subTest(case=label):
                 with tempfile.TemporaryDirectory() as td:
                     bdir = Path(td) / "bak"
-                    mpath = create_production_backup_fixture(bdir, use_powershell_bom=True)
+                    mpath, ref_pt = create_production_backup_fixture(bdir, use_powershell_bom=True)
                     bm = hil_common.load_json_file(mpath)
                     mutator(bm, bdir)
                     _write_json_via_powershell_utf8_bom(mpath, bm)
                     with self.assertRaisesRegex(RuntimeError, expected_err):
-                        hil_common.validate_and_load_backup_evidence(mpath)
+                        hil_common.validate_and_load_backup_evidence(mpath, ref_partition_table=ref_pt)
 
-        # Explicit device_mac mismatch check
         with tempfile.TemporaryDirectory() as td:
-            mpath = create_production_backup_fixture(Path(td) / "bak", use_powershell_bom=True)
+            mpath, ref_pt = create_production_backup_fixture(Path(td) / "bak", use_powershell_bom=True)
             with self.assertRaisesRegex(RuntimeError, "device MAC mismatch"):
-                hil_common.validate_and_load_backup_evidence(mpath, expected_device_mac="11:22:33:44:55:66")
+                hil_common.validate_and_load_backup_evidence(
+                    mpath, expected_device_mac="11:22:33:44:55:66", ref_partition_table=ref_pt
+                )
 
     def test_05_mdb1_bank_seq_count_name_crc_duplicates_and_binary_mismatch_rejected(self) -> None:
-        # 5a. Mutate mdb1_verification.json fields
         mdb1_cases: list[tuple[str, object, str]] = [
             ("mdb1_ok_false", lambda m: m.__setitem__("ok", False), "ok=true"),
             ("mdb1_nonempty_errors", lambda m: m.__setitem__("errors", ["corrupt"]), "non-empty errors"),
@@ -338,39 +351,41 @@ class K58BBackupEvidenceChainTests(unittest.TestCase):
             with self.subTest(case=label):
                 with tempfile.TemporaryDirectory() as td:
                     bdir = Path(td) / "bak"
-                    mpath = create_production_backup_fixture(bdir, use_powershell_bom=True)
+                    mpath, ref_pt = create_production_backup_fixture(bdir, use_powershell_bom=True)
                     mdb1_p = bdir / "mdb1_verification.json"
                     mdata = hil_common.load_json_file(mdb1_p)
                     mutator(mdata)
                     mdb1_p.write_text(json.dumps(mdata), encoding="utf-8")
                     with self.assertRaisesRegex(RuntimeError, expected_err):
-                        hil_common.validate_and_load_backup_evidence(mpath)
+                        hil_common.validate_and_load_backup_evidence(mpath, ref_partition_table=ref_pt)
 
-        # 5b. Duplicate module names in manifest summary rejected
         with tempfile.TemporaryDirectory() as td:
             bdir = Path(td) / "bak"
-            mpath = create_production_backup_fixture(bdir, use_powershell_bom=False)
+            mpath, ref_pt = create_production_backup_fixture(bdir, use_powershell_bom=False)
             bm = hil_common.load_json_file(mpath)
             bm["mdb1_summary"]["modules"] = ["app_handwrite", "app_handwrite", "smart_pad"]
             mpath.write_text(json.dumps(bm), encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "duplicate module name"):
-                hil_common.validate_and_load_backup_evidence(mpath)
+                hil_common.validate_and_load_backup_evidence(mpath, ref_partition_table=ref_pt)
 
-        # 5c. Device readback anomalies against valid backup evidence: duplicate, extra, wrong seq, wrong CRC, wrong stored_bytes
         with tempfile.TemporaryDirectory() as td:
             tdir = Path(td)
-            mpath = create_production_backup_fixture(tdir / "bak", use_powershell_bom=True)
+            mpath, ref_pt = create_production_backup_fixture(tdir / "bak", use_powershell_bom=True)
 
-            # Duplicate module in device persisted_modules
             sess_dup = MockKernelSession(safe_boot=True, elf_sha=AUTH_ELF_SHA)
             sess_dup.persisted_modules.append(dict(sess_dup.persisted_modules[0]))
             r_dup = run_hil_l0.run_l0(
-                sess_dup, tdir / "ev_dup", expected_elf_sha256=AUTH_ELF_SHA, backup_manifest=mpath, mode="HIL", hb_interval_s=0.0
+                sess_dup,
+                tdir / "ev_dup",
+                expected_elf_sha256=AUTH_ELF_SHA,
+                backup_manifest=mpath,
+                ref_partition_table=ref_pt,
+                mode="HIL",
+                hb_interval_s=0.0,
             )
             self.assertFalse(r_dup.passed)
             self.assertIn("persisted_3_apps_readable", r_dup.error)
 
-            # Extra unexpected module in device persisted_modules (count & set mismatch)
             sess_extra = MockKernelSession(safe_boot=True, elf_sha=AUTH_ELF_SHA)
             extra_img = make_stub_mdl("rogue_app")
             sess_extra.persisted_modules.append({"name": "rogue_app", "stored_bytes": len(extra_img), "crc32": "0x12345678"})
@@ -383,25 +398,41 @@ class K58BBackupEvidenceChainTests(unittest.TestCase):
 
             sess_extra.query_json = _qj_extra  # type: ignore[method-assign]
             r_extra = run_hil_l0.run_l0(
-                sess_extra, tdir / "ev_extra", expected_elf_sha256=AUTH_ELF_SHA, backup_manifest=mpath, mode="HIL", hb_interval_s=0.0
+                sess_extra,
+                tdir / "ev_extra",
+                expected_elf_sha256=AUTH_ELF_SHA,
+                backup_manifest=mpath,
+                ref_partition_table=ref_pt,
+                mode="HIL",
+                hb_interval_s=0.0,
             )
             self.assertFalse(r_extra.passed)
             self.assertIn("mdl_store_matches_backup_manifest", r_extra.error)
 
-            # Single-module stored_bytes mismatch
             sess_sz = MockKernelSession(safe_boot=True, elf_sha=AUTH_ELF_SHA)
             sess_sz.persisted_modules[1]["stored_bytes"] += 4
             r_sz = run_hil_l0.run_l0(
-                sess_sz, tdir / "ev_sz", expected_elf_sha256=AUTH_ELF_SHA, backup_manifest=mpath, mode="HIL", hb_interval_s=0.0
+                sess_sz,
+                tdir / "ev_sz",
+                expected_elf_sha256=AUTH_ELF_SHA,
+                backup_manifest=mpath,
+                ref_partition_table=ref_pt,
+                mode="HIL",
+                hb_interval_s=0.0,
             )
             self.assertFalse(r_sz.passed)
             self.assertIn("mdl_store_matches_backup_manifest", r_sz.error)
 
-            # Single-module CRC mismatch
             sess_crc = MockKernelSession(safe_boot=True, elf_sha=AUTH_ELF_SHA)
             sess_crc.persisted_modules[2]["crc32"] = "0xBAD0BEEF"
             r_crc = run_hil_l0.run_l0(
-                sess_crc, tdir / "ev_crc", expected_elf_sha256=AUTH_ELF_SHA, backup_manifest=mpath, mode="HIL", hb_interval_s=0.0
+                sess_crc,
+                tdir / "ev_crc",
+                expected_elf_sha256=AUTH_ELF_SHA,
+                backup_manifest=mpath,
+                ref_partition_table=ref_pt,
+                mode="HIL",
+                hb_interval_s=0.0,
             )
             self.assertFalse(r_crc.passed)
             self.assertIn("mdl_store_matches_backup_manifest", r_crc.error)
@@ -411,8 +442,7 @@ class K58BBackupEvidenceChainTests(unittest.TestCase):
             tdir = Path(td)
             ev_dir = tdir / "ev"
 
-            # Fixture with missing mdb1_verification.json
-            mpath = create_production_backup_fixture(tdir / "bak_bad", use_powershell_bom=True)
+            mpath, ref_pt = create_production_backup_fixture(tdir / "bak_bad", use_powershell_bom=True)
             (tdir / "bak_bad" / "mdb1_verification.json").unlink()
 
             with mock.patch.object(run_hil_l0, "SerialKernelSession", side_effect=AssertionError("MUST NOT OPEN SERIAL!")) as m_l0:
@@ -421,6 +451,7 @@ class K58BBackupEvidenceChainTests(unittest.TestCase):
                         "--port", "COM7",
                         "--expected-elf-sha256", AUTH_ELF_SHA,
                         "--backup-manifest", str(mpath),
+                        "--ref-partition-table", str(ref_pt),
                         "--evidence-dir", str(ev_dir),
                     ]
                 )
@@ -436,6 +467,7 @@ class K58BBackupEvidenceChainTests(unittest.TestCase):
                         "--port", "COM7",
                         "--expected-elf-sha256", AUTH_ELF_SHA,
                         "--backup-manifest", str(tdir / "nonexistent_manifest.json"),
+                        "--ref-partition-table", str(ref_pt),
                         "--evidence-dir", str(tdir / "ev_suite"),
                     ]
                 )
@@ -456,6 +488,243 @@ class K58BBackupEvidenceChainTests(unittest.TestCase):
                 rc = run_hil_l3.main(["--port", "COM7", "--evidence-dir", str(tdir / "ev_empty")])
                 self.assertEqual(rc, 1)
                 self.assertEqual(m_l3.call_count, 0)
+
+    def test_07_k58b1_three_way_partition_table_binding_hil_and_ps1_gates(self) -> None:
+        """K5.8-B1: 3-way binding (trusted ref 3072B <-> manifest ref_sha <-> backup 4096B[:3072])
+        while retaining full 4096B region SHA256, verified across HIL + flash + restore offline gates.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            fw = tdir / "esp32s31_kernel_safe.bin"
+            fw_bytes = b"\xE9\x04\x02\x30" + b"\x42" * 4092
+            fw.write_bytes(fw_bytes)
+            fw_sha = sha256_bytes(fw_bytes)
+            sc = tdir / "sdkconfig"
+            sc.write_text(
+                "CONFIG_MDL_SAFE_BOOT=y\n"
+                "# CONFIG_MDL_AUTO_RESTORE is not set\n"
+                "# CONFIG_MDL_PERSIST_WRITE is not set\n",
+                encoding="utf-8",
+            )
+
+            # 7a. Positive: both UTF-8 BOM and BOM-less pass HIL + flash + restore Dry-Run
+            for use_bom in (True, False):
+                bdir = tdir / f"ok_bom_{use_bom}"
+                mpath, ref_pt = create_production_backup_fixture(bdir, use_powershell_bom=use_bom)
+                ev = hil_common.validate_and_load_backup_evidence(mpath, ref_partition_table=ref_pt)
+                self.assertEqual(ev["ref_partition_table_sha256"], sha256_bytes(ref_pt.read_bytes()))
+                self.assertEqual(
+                    ev["partition_table_full_sha256"],
+                    sha256_bytes((bdir / "partition_table_0x8000.bin").read_bytes()),
+                )
+                if sys.platform == "win32":
+                    cp_fl = run_ps1(
+                        SAFE_BOOT_DIR / "flash_kernel_factory.ps1",
+                        [
+                            "-FirmwarePath", str(fw),
+                            "-SdkconfigPath", str(sc),
+                            "-ExpectedSha256", fw_sha,
+                            "-BackupManifestPath", str(mpath),
+                            "-RefPartitionTablePath", str(ref_pt),
+                        ],
+                    )
+                    self.assertEqual(cp_fl.returncode, 0, cp_fl.stdout + cp_fl.stderr)
+                    self.assertIn("[DRY-RUN PASS]", cp_fl.stdout)
+
+                    cp_rs = run_ps1(
+                        SAFE_BOOT_DIR / "restore_reference_factory.ps1",
+                        [
+                            "-BackupManifestPath", str(mpath),
+                            "-RefPartitionTablePath", str(ref_pt),
+                        ],
+                    )
+                    self.assertEqual(cp_rs.returncode, 0, cp_rs.stdout + cp_rs.stderr)
+                    self.assertIn("[DRY-RUN PASS]", cp_rs.stdout)
+
+            # 7b. Prior REVIEW counterexample: manifest.ref_partition_table_sha256 replaced with 64 zeros!
+            bdir_zero = tdir / "bak_zero"
+            m_zero, ref_zero = create_production_backup_fixture(bdir_zero, use_powershell_bom=True)
+            bm_zero = hil_common.load_json_file(m_zero)
+            bm_zero["ref_partition_table_sha256"] = "0" * 64
+            _write_json_via_powershell_utf8_bom(m_zero, bm_zero)
+
+            with self.assertRaisesRegex(RuntimeError, "ref_partition_table_sha256 mismatch"):
+                hil_common.validate_and_load_backup_evidence(m_zero, ref_partition_table=ref_zero)
+
+            with mock.patch.object(run_hil_l0, "SerialKernelSession", side_effect=AssertionError("MUST NOT OPEN SERIAL!")) as m_ser:
+                rc = run_hil_l0.main(
+                    [
+                        "--port", "COM7",
+                        "--expected-elf-sha256", AUTH_ELF_SHA,
+                        "--backup-manifest", str(m_zero),
+                        "--ref-partition-table", str(ref_zero),
+                        "--evidence-dir", str(tdir / "ev_zero"),
+                    ]
+                )
+                self.assertEqual(rc, 1)
+                self.assertEqual(m_ser.call_count, 0)
+
+            if sys.platform == "win32":
+                cp_fl_z = run_ps1(
+                    SAFE_BOOT_DIR / "flash_kernel_factory.ps1",
+                    [
+                        "-FirmwarePath", str(fw),
+                        "-SdkconfigPath", str(sc),
+                        "-ExpectedSha256", fw_sha,
+                        "-BackupManifestPath", str(m_zero),
+                        "-RefPartitionTablePath", str(ref_zero),
+                    ],
+                )
+                self.assertNotEqual(cp_fl_z.returncode, 0)
+                self.assertIn("ERR_CODE=ERR_PART_TABLE_REF_MISMATCH", cp_fl_z.stderr)
+
+                cp_rs_z = run_ps1(
+                    SAFE_BOOT_DIR / "restore_reference_factory.ps1",
+                    [
+                        "-BackupManifestPath", str(m_zero),
+                        "-RefPartitionTablePath", str(ref_zero),
+                    ],
+                )
+                self.assertNotEqual(cp_rs_z.returncode, 0)
+                self.assertIn("ERR_CODE=ERR_PART_TABLE_REF_MISMATCH", cp_rs_z.stderr)
+
+            # 7c. Tamper backed-up partition_table[:3072] AND recompute ALL self-reported hashes
+            #     (AND try injecting a rogue trust-source path into manifest -> MUST STILL FAIL!)
+            bdir_forg = tdir / "bak_forged"
+            m_forg, ref_forg = create_production_backup_fixture(bdir_forg, use_powershell_bom=True)
+            pt_file = bdir_forg / "partition_table_0x8000.bin"
+            forged_pt = bytearray(pt_file.read_bytes())
+            forged_pt[42] ^= 0xFF
+            pt_file.write_bytes(bytes(forged_pt))
+
+            rogue_ref = bdir_forg / "rogue_ref.bin"
+            rogue_ref.write_bytes(bytes(forged_pt[:3072]))
+
+            bm_forg = hil_common.load_json_file(m_forg)
+            bm_forg["ref_partition_table_sha256"] = sha256_bytes(bytes(forged_pt[:3072]))
+            bm_forg["ref_partition_table_path"] = str(rogue_ref)  # Manifest MUST NOT pick its own trust source!
+            for r in bm_forg["regions"]:
+                if r["name"] == "partition_table":
+                    r["sha256"] = sha256_bytes(bytes(forged_pt))
+            _write_json_via_powershell_utf8_bom(m_forg, bm_forg)
+
+            with self.assertRaisesRegex(RuntimeError, "ref_partition_table_sha256 mismatch"):
+                hil_common.validate_and_load_backup_evidence(m_forg, ref_partition_table=ref_forg)
+
+            # Even if manifest keeps original ref_sha, tampered prefix [:3072] with recomputed 4096B sha MUST fail!
+            bm_forg2 = hil_common.load_json_file(m_forg)
+            bm_forg2["ref_partition_table_sha256"] = sha256_bytes(ref_forg.read_bytes())
+            _write_json_via_powershell_utf8_bom(m_forg, bm_forg2)
+            with self.assertRaisesRegex(RuntimeError, "Backed-up partition_table\\[:3072\\] mismatch"):
+                hil_common.validate_and_load_backup_evidence(m_forg, ref_partition_table=ref_forg)
+
+            with mock.patch.object(run_hil_l0, "SerialKernelSession", side_effect=AssertionError("MUST NOT OPEN SERIAL!")) as m_ser2:
+                rc = run_hil_l0.main(
+                    [
+                        "--port", "COM7",
+                        "--expected-elf-sha256", AUTH_ELF_SHA,
+                        "--backup-manifest", str(m_forg),
+                        "--ref-partition-table", str(ref_forg),
+                        "--evidence-dir", str(tdir / "ev_forg"),
+                    ]
+                )
+                self.assertEqual(rc, 1)
+                self.assertEqual(m_ser2.call_count, 0)
+
+            if sys.platform == "win32":
+                cp_fl_f = run_ps1(
+                    SAFE_BOOT_DIR / "flash_kernel_factory.ps1",
+                    [
+                        "-FirmwarePath", str(fw),
+                        "-SdkconfigPath", str(sc),
+                        "-ExpectedSha256", fw_sha,
+                        "-BackupManifestPath", str(m_forg),
+                        "-RefPartitionTablePath", str(ref_forg),
+                    ],
+                )
+                self.assertNotEqual(cp_fl_f.returncode, 0)
+                self.assertIn("ERR_CODE=ERR_PART_TABLE_REF_MISMATCH", cp_fl_f.stderr)
+
+                cp_rs_f = run_ps1(
+                    SAFE_BOOT_DIR / "restore_reference_factory.ps1",
+                    [
+                        "-BackupManifestPath", str(m_forg),
+                        "-RefPartitionTablePath", str(ref_forg),
+                    ],
+                )
+                self.assertNotEqual(cp_rs_f.returncode, 0)
+                self.assertIn("ERR_CODE=ERR_PART_TABLE_REF_MISMATCH", cp_rs_f.stderr)
+
+            # 7d. Full 4096B region SHA256 retained: tampering only padding bytes [3072:4096] MUST still fail!
+            bdir_pad = tdir / "bak_pad"
+            m_pad, ref_pad = create_production_backup_fixture(bdir_pad, use_powershell_bom=False)
+            pad_pt = bytearray((bdir_pad / "partition_table_0x8000.bin").read_bytes())
+            pad_pt[4095] ^= 0xAA  # Prefix [:3072] untouched; full 4096B hash broken
+            (bdir_pad / "partition_table_0x8000.bin").write_bytes(bytes(pad_pt))
+            with self.assertRaisesRegex(RuntimeError, "Backup region 'partition_table' SHA256 mismatch"):
+                hil_common.validate_and_load_backup_evidence(m_pad, ref_partition_table=ref_pad)
+            if sys.platform == "win32":
+                cp_rs_pad = run_ps1(
+                    SAFE_BOOT_DIR / "restore_reference_factory.ps1",
+                    [
+                        "-BackupManifestPath", str(m_pad),
+                        "-RefPartitionTablePath", str(ref_pad),
+                    ],
+                )
+                self.assertNotEqual(cp_rs_pad.returncode, 0)
+                self.assertIn("ERR_CODE=ERR_BACKUP_SHA256_MISMATCH", cp_rs_pad.stderr)
+
+            # 7e. Missing or invalid-size trusted reference partition table MUST fail everywhere (zero serial open!)
+            bdir_ref = tdir / "bak_missing_ref"
+            m_ref, _ = create_production_backup_fixture(bdir_ref, use_powershell_bom=True)
+            missing_ref = tdir / "no_such_ref_pt.bin"
+            bad_size_ref = tdir / "short_ref_pt.bin"
+            bad_size_ref.write_bytes(b"\xAA\x50" * 512)  # 1024B != 3072B
+
+            with self.assertRaisesRegex(RuntimeError, "Trusted reference partition table not found"):
+                hil_common.validate_and_load_backup_evidence(m_ref, ref_partition_table=missing_ref)
+            with self.assertRaisesRegex(RuntimeError, "size invalid"):
+                hil_common.validate_and_load_backup_evidence(m_ref, ref_partition_table=bad_size_ref)
+
+            # Default reference path missing when ref_partition_table=None -> MUST fail!
+            with mock.patch.object(hil_common, "DEFAULT_REF_PART_TABLE", missing_ref):
+                with self.assertRaisesRegex(RuntimeError, "Trusted reference partition table not found"):
+                    hil_common.validate_and_load_backup_evidence(m_ref)
+
+            with mock.patch.object(run_hil_suite, "SerialKernelSession", side_effect=AssertionError("MUST NOT OPEN SERIAL!")) as m_ser3:
+                rc = run_hil_suite.main(
+                    [
+                        "--port", "COM7",
+                        "--expected-elf-sha256", AUTH_ELF_SHA,
+                        "--backup-manifest", str(m_ref),
+                        "--ref-partition-table", str(missing_ref),
+                        "--evidence-dir", str(tdir / "ev_missing_ref"),
+                    ]
+                )
+                self.assertEqual(rc, 1)
+                self.assertEqual(m_ser3.call_count, 0)
+
+            if sys.platform == "win32":
+                for script_name, extra in (
+                    (
+                        "flash_kernel_factory.ps1",
+                        ["-FirmwarePath", str(fw), "-SdkconfigPath", str(sc), "-ExpectedSha256", fw_sha],
+                    ),
+                    ("restore_reference_factory.ps1", []),
+                ):
+                    cp_miss = run_ps1(
+                        SAFE_BOOT_DIR / script_name,
+                        [*extra, "-BackupManifestPath", str(m_ref), "-RefPartitionTablePath", str(missing_ref)],
+                    )
+                    self.assertNotEqual(cp_miss.returncode, 0)
+                    self.assertIn("ERR_CODE=ERR_MISSING_REF_PART_TABLE", cp_miss.stderr)
+
+                    cp_sz = run_ps1(
+                        SAFE_BOOT_DIR / script_name,
+                        [*extra, "-BackupManifestPath", str(m_ref), "-RefPartitionTablePath", str(bad_size_ref)],
+                    )
+                    self.assertNotEqual(cp_sz.returncode, 0)
+                    self.assertIn("ERR_CODE=ERR_INVALID_REF_PART_TABLE", cp_sz.stderr)
 
 
 if __name__ == "__main__":

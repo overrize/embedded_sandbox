@@ -47,10 +47,12 @@ def _load_backup_manifest_expectations(
     backup_manifest: Path,
     *,
     expected_device_mac: str = "",
+    ref_partition_table: Path | None = None,
 ) -> dict[str, Any]:
     return validate_and_load_backup_evidence(
         backup_manifest,
         expected_device_mac=expected_device_mac,
+        ref_partition_table=ref_partition_table,
         verify_region_files=True,
     )
 
@@ -60,6 +62,7 @@ def validate_l0_preconditions(
     expected_elf_sha256: str,
     backup_manifest: Path | None,
     device_mac: str = "",
+    ref_partition_table: Path | None = None,
     mode: str = "HIL",
 ) -> dict[str, Any] | None:
     """Offline pre-serial gate for L0. Must pass BEFORE opening COM7 in HIL mode."""
@@ -77,6 +80,7 @@ def validate_l0_preconditions(
         return _load_backup_manifest_expectations(
             backup_manifest,
             expected_device_mac=device_mac,
+            ref_partition_table=ref_partition_table,
         )
     return None
 
@@ -88,6 +92,7 @@ def run_l0(
     expected_elf_sha256: str,
     backup_manifest: Path | None = None,
     device_mac: str = "",
+    ref_partition_table: Path | None = None,
     run_id: str = "",
     port: str = "COM7",
     mode: str = "HIL",
@@ -111,6 +116,7 @@ def run_l0(
             expected_elf_sha256=expected_elf_sha256,
             backup_manifest=backup_manifest,
             device_mac=device_mac,
+            ref_partition_table=ref_partition_table,
             mode=mode,
         )
         if bm_exp is not None:
@@ -296,6 +302,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--baud", type=int, default=921600)
     ap.add_argument("--expected-elf-sha256", required=True, help="Authorized 16-char hex ELF SHA256 prefix")
     ap.add_argument("--backup-manifest", type=Path, required=True, help="Verified backup_sha256_manifest.json")
+    ap.add_argument("--ref-partition-table", type=Path, default=None, help="Trusted 3072B reference partition-table.bin (defaults to repo reference)")
     ap.add_argument("--device-mac", default="", help="Optional expected ESP32-S31 MAC address")
     ap.add_argument("--run-id", default="")
     ap.add_argument("--evidence-dir", type=Path, default=REPO_ROOT / "docs" / "evidence" / "hil_runs")
@@ -309,6 +316,7 @@ def main(argv: list[str] | None = None) -> int:
             expected_elf_sha256=args.expected_elf_sha256,
             backup_manifest=args.backup_manifest,
             device_mac=args.device_mac,
+            ref_partition_table=args.ref_partition_table,
             mode="HIL",
         )
     except Exception as exc:
@@ -332,6 +340,7 @@ def main(argv: list[str] | None = None) -> int:
             expected_elf_sha256=args.expected_elf_sha256,
             backup_manifest=args.backup_manifest,
             device_mac=(bm_exp["device_mac"] if bm_exp else args.device_mac),
+            ref_partition_table=args.ref_partition_table,
             run_id=run_id,
             port=args.port,
             mode="HIL",

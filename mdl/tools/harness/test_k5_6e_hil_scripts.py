@@ -83,8 +83,12 @@ def write_mock_backup_manifest(
     seq: int = 3,
     crc_handwrite: str | None = None,
     with_utf8_bom: bool = False,
+    ref_pt_out: Path | None = None,
 ) -> Path:
-    """Create a production-format backup directory (5 region files + mdb1_verification.json + manifest)."""
+    """Create a production-format backup directory (5 region files + mdb1_verification.json + manifest)
+    anchored to an isolated 3072B trusted reference partition table written to `ref_pt_out`
+    (defaults to `dirpath / 'trusted_ref_partition_table.bin'`).
+    """
     images = _default_persisted_mdl_images()
     if crc_handwrite is not None:
         # Produce an authentic different payload for app_handwrite so binary, mdb1 report, and manifest stay consistent
@@ -99,9 +103,17 @@ def write_mock_backup_manifest(
     b1 = b"\xff" * mdb1_verify.BANK_SIZE
     store_bytes = b0 + b1
 
+    ref_pt_bytes = b"\xAA\x50" + bytes((i * 17 + 3) & 0xFF for i in range(3070))
+    ref_path = ref_pt_out if ref_pt_out is not None else (dirpath / "trusted_ref_partition_table.bin")
+    ref_path.parent.mkdir(parents=True, exist_ok=True)
+    ref_path.write_bytes(ref_pt_bytes)
+
     region_files = {
         "bootloader": ("bootloader_0x2000.bin", b"\xAA" * AUTHORIZED_BACKUP_REGIONS["bootloader"]["size"]),
-        "partition_table": ("partition_table_0x8000.bin", b"\xAA\x50" + b"\xFF" * (AUTHORIZED_BACKUP_REGIONS["partition_table"]["size"] - 2)),
+        "partition_table": (
+            "partition_table_0x8000.bin",
+            ref_pt_bytes + b"\xFF" * (AUTHORIZED_BACKUP_REGIONS["partition_table"]["size"] - len(ref_pt_bytes)),
+        ),
         "nvs": ("nvs_0x9000.bin", b"\xFF" * AUTHORIZED_BACKUP_REGIONS["nvs"]["size"]),
         "factory": ("factory_0x10000.bin", b"\xE9\x04\x02\x30" + b"\x00" * (AUTHORIZED_BACKUP_REGIONS["factory"]["size"] - 4)),
         "mdl_store": ("mdl_store_0x190000.bin", store_bytes),
@@ -360,12 +372,14 @@ class K56EHilScriptsTests(unittest.TestCase):
             mod_dir.mkdir(parents=True)
             populate_stub_modules(mod_dir)
             bm = write_mock_backup_manifest(tdir)
+            ref_pt = tdir / "trusted_ref_partition_table.bin"
             sess = MockKernelSession(safe_boot=False)
             res = run_staged_suite(
                 sess,
                 ev_dir,
                 expected_elf_sha256=AUTH_ELF_SHA,
                 backup_manifest=bm,
+                ref_partition_table=ref_pt,
                 max_stage="L2",
                 modules_dir=mod_dir,
                 mode="MOCK",
@@ -384,6 +398,7 @@ class K56EHilScriptsTests(unittest.TestCase):
             mod_dir.mkdir(parents=True)
             populate_stub_modules(mod_dir)
             bm = write_mock_backup_manifest(tdir)
+            ref_pt = tdir / "trusted_ref_partition_table.bin"
             sess = MockKernelSession()
 
             res = run_staged_suite(
@@ -391,6 +406,7 @@ class K56EHilScriptsTests(unittest.TestCase):
                 ev_dir,
                 expected_elf_sha256=AUTH_ELF_SHA,
                 backup_manifest=bm,
+                ref_partition_table=ref_pt,
                 max_stage="L3",
                 authorize_l3=False,
                 modules_dir=mod_dir,
@@ -411,6 +427,7 @@ class K56EHilScriptsTests(unittest.TestCase):
             mod_dir.mkdir(parents=True)
             populate_stub_modules(mod_dir)
             bm = write_mock_backup_manifest(tdir)
+            ref_pt = tdir / "trusted_ref_partition_table.bin"
             sess = MockKernelSession()
 
             res = run_staged_suite(
@@ -418,6 +435,7 @@ class K56EHilScriptsTests(unittest.TestCase):
                 ev_dir,
                 expected_elf_sha256=AUTH_ELF_SHA,
                 backup_manifest=bm,
+                ref_partition_table=ref_pt,
                 max_stage="L3",
                 authorize_l3=True,
                 modules_dir=mod_dir,
@@ -435,6 +453,7 @@ class K56EHilScriptsTests(unittest.TestCase):
                 ev_dir2,
                 expected_elf_sha256=AUTH_ELF_SHA,
                 backup_manifest=bm,
+                ref_partition_table=ref_pt,
                 max_stage="L3",
                 authorize_l3=True,
                 modules_dir=mod_dir,

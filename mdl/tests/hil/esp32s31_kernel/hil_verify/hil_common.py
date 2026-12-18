@@ -48,6 +48,18 @@ AUTHORIZED_BACKUP_REGIONS: dict[str, dict[str, int]] = {
     "mdl_store": {"offset": 0x00190000, "size": 0x00040000},
 }
 
+REF_PART_TABLE_SIZE = 3072
+DEFAULT_REF_PART_TABLE = (
+    REPO_ROOT_DEFAULT
+    / "mdl"
+    / "tests"
+    / "hil"
+    / "esp32s31_mdl"
+    / "build"
+    / "partition_table"
+    / "partition-table.bin"
+)
+
 
 def load_json_file(path: Path) -> Any:
     """Read and parse JSON accepting both UTF-8 with BOM (PowerShell 5.1) and UTF-8 without BOM."""
@@ -86,17 +98,35 @@ def validate_and_load_backup_evidence(
     backup_manifest: Path,
     *,
     expected_device_mac: str = "",
+    ref_partition_table: Path | None = None,
     verify_region_files: bool = True,
 ) -> dict[str, Any]:
     """Strictly validate production backup_sha256_manifest.json + mdb1_verification.json + region files.
 
     Compatible with both UTF-8 with BOM (Windows powershell.exe Set-Content -Encoding UTF8)
     and UTF-8 without BOM. Fails closed on ANY missing field, missing sibling evidence,
-    duplicate module/region, layout/hash mismatch, or inconsistency between manifest,
-    mdb1_verification.json, and mdl_store binary.
+    duplicate module/region, layout/hash mismatch, missing/mismatched trusted reference
+    partition table (3-way binding: trusted ref 3072B <-> manifest ref_partition_table_sha256
+    <-> backed-up 4096B partition_table[:3072], while retaining full 4096B region SHA256),
+    or inconsistency between manifest, mdb1_verification.json, and mdl_store binary.
     """
     if not backup_manifest.exists() or not backup_manifest.is_file():
         raise RuntimeError(f"Backup manifest not found: {backup_manifest}")
+
+    # Independent trusted reference partition table (NEVER chosen by the manifest under test!)
+    ref_pt_path = ref_partition_table if ref_partition_table is not None else DEFAULT_REF_PART_TABLE
+    if not ref_pt_path.exists() or not ref_pt_path.is_file():
+        raise RuntimeError(
+            f"Trusted reference partition table not found: {ref_pt_path} "
+            "(refusing unanchored partition table verification)"
+        )
+    ref_pt_bytes = ref_pt_path.read_bytes()
+    if len(ref_pt_bytes) != REF_PART_TABLE_SIZE:
+        raise RuntimeError(
+            f"Trusted reference partition table size invalid: expected {REF_PART_TABLE_SIZE}B, "
+            f"got {len(ref_pt_bytes)}B ({ref_pt_path})"
+        )
+    trusted_ref_pt_sha = hashlib.sha256(ref_pt_bytes).hexdigest()
 
     try:
         bm = load_json_file(backup_manifest)
@@ -130,6 +160,12 @@ def validate_and_load_backup_evidence(
     if not isinstance(ref_pt_sha, str) or not HEX64_RE.match(ref_pt_sha.strip()):
         raise RuntimeError(
             f"Backup manifest missing valid 64-hex ref_partition_table_sha256: {ref_pt_sha!r}"
+        )
+    manifest_ref_pt_sha = ref_pt_sha.strip().lower()
+    if manifest_ref_pt_sha != trusted_ref_pt_sha:
+        raise RuntimeError(
+            f"Backup manifest ref_partition_table_sha256 mismatch vs trusted reference: "
+            f"manifest={manifest_ref_pt_sha} trusted_ref={trusted_ref_pt_sha}"
         )
 
     regions = bm.get("regions")
@@ -205,6 +241,18 @@ def validate_and_load_backup_evidence(
     missing_regions = [k for k in AUTHORIZED_BACKUP_REGIONS if k not in seen_regions]
     if missing_regions:
         raise RuntimeError(f"Backup manifest missing required authorized regions: {missing_regions}")
+
+    # 3-way partition table binding: trusted ref (3072B) <-> manifest ref_sha <-> backed-up 4096B[:3072]
+    # (Full 4096B region SHA256 was already verified above.)
+    if verify_region_files:
+        bak_pt_bytes = seen_regions["partition_table"]["path"].read_bytes()
+        bak_pt_prefix = bak_pt_bytes[:REF_PART_TABLE_SIZE]
+        bak_pt_prefix_sha = hashlib.sha256(bak_pt_prefix).hexdigest()
+        if bak_pt_prefix != ref_pt_bytes or bak_pt_prefix_sha != trusted_ref_pt_sha:
+            raise RuntimeError(
+                f"Backed-up partition_table[:{REF_PART_TABLE_SIZE}] mismatch vs trusted reference: "
+                f"backup_prefix_sha={bak_pt_prefix_sha} trusted_ref={trusted_ref_pt_sha}"
+            )
 
     # 3. MDB1 summary in backup manifest
     if bm.get("mdb1_verified") is not True:
@@ -383,7 +431,9 @@ def validate_and_load_backup_evidence(
         "device_chip": "ESP32-S31",
         "device_port": raw_port.strip(),
         "partition_table_verified": True,
-        "ref_partition_table_sha256": ref_pt_sha.strip().lower(),
+        "ref_partition_table_sha256": trusted_ref_pt_sha,
+        "partition_table_full_sha256": seen_regions["partition_table"]["sha256"],
+        "ref_partition_table_path": str(ref_pt_path),
         "regions": seen_regions,
         "active_bank": sum_bank,
         "active_seq": sum_seq,
