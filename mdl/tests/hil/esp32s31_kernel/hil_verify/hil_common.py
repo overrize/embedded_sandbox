@@ -899,6 +899,7 @@ class KernelSession(Protocol):
 
 VALID_READ_MODES: tuple[str, ...] = ("adaptive", "legacy")
 ADAPTIVE_READ_SLICE_S = 0.01
+ADAPTIVE_PROMPT_QUIET_S = 0.02
 LEGACY_READ_TIMEOUT_S = 0.2
 
 
@@ -915,6 +916,113 @@ def _ends_with_console_prompt(buf: bytes | bytearray) -> bool:
     return False
 
 
+def _console_reply_semantically_complete(cmd: str, raw_buf: bytes | bytearray) -> bool:
+    """Tier-1 command completion disambiguation before accepting a trailing `> `.
+
+    Returns True ONLY when `raw_buf` ends with the line-anchored `> ` prompt AND
+    the preceding body satisfies the known firmware completion semantics for
+    `cmd` (matching `esp32s31_kernel/main/app_main.c`). When False (e.g. a fake
+    `\\r\\n> ` inside log text, a bare prompt `""`, or a non-standard error
+    reply), `console_cmd()` falls back to Tier-2 bounded short quiet confirmation
+    (`prompt_quiet_s`) and consumes any trailing bytes instead of truncating.
+
+    Protocol Limit (unframed text UART console):
+      Because the text console shares one unframed byte stream with module logs,
+      if a module prints a literal line starting with `> ` and then stalls
+      silently for longer than `prompt_quiet_s` (default 20 ms) before emitting
+      the rest of the line, or deliberately spoofs both a command's terminal
+      signature and `\\r\\n> ` followed by silence, an unframed text reader cannot
+      distinguish it from genuine command completion without stalling all replies.
+      Binary framing isolation belongs strictly to MDLC (`MDLC` + length + CRC32).
+    """
+    if not _ends_with_console_prompt(raw_buf):
+        return False
+    if raw_buf == b"> ":
+        return False
+
+    parts = cmd.strip().split()
+    if not parts:
+        return False
+
+    body = raw_buf[:-2].decode("utf-8", errors="replace")
+    non_empty = [ln.strip() for ln in body.splitlines() if ln.strip()]
+    if not non_empty:
+        return False
+    last_line = non_empty[-1]
+    verb = parts[0]
+
+    if last_line == f"unknown command: {verb}":
+        return True
+
+    if verb == "json":
+        if last_line.startswith("{") and last_line.endswith("}"):
+            try:
+                return isinstance(json.loads(last_line), dict)
+            except Exception:
+                return False
+        return False
+
+    if verb in ("slots", "status"):
+        return bool(SLOTS_SUMMARY_RE.match(last_line))
+
+    if verb == "mem":
+        return (
+            "iram_exec:" in body
+            and "dram:" in body
+            and "psram:" in body
+            and "flash_persist:" in last_line
+        )
+
+    if verb == "services":
+        return bool(re.match(r"^\d+\s+active\s+services$", last_line))
+
+    if verb == "irqs":
+        return bool(re.match(r"^\d+\s+active\s+IRQ\s+routes$", last_line))
+
+    if verb == "hb":
+        return bool(re.match(r"^hb_1khz:\s+ticks=\d+\s+min=\d+us\s+max=\d+us\s+over_1100us=\d+$", last_line))
+
+    if verb == "hb_reset":
+        return last_line == "hb reset ok"
+
+    if verb == "fault":
+        return last_line == "fault cleared" or last_line.startswith("fault:")
+
+    if verb == "unload":
+        return last_line in ("unload ok", "unload+forget ok") or last_line.startswith("error:")
+
+    if verb == "forget":
+        return last_line in ("persist erased", "persist erase failed")
+
+    if verb == "param":
+        return last_line.startswith("param ") or last_line.startswith("error:")
+
+    if verb == "help":
+        return last_line.startswith("commands:")
+
+    if verb == "k01":
+        if not CMD_RET_LINE_RE.match(last_line):
+            return False
+        return any(ln.startswith("K01_DYN:") or ln.startswith("K01_DYN_ERR:") for ln in non_empty[:-1])
+
+    if verb == "touch_led":
+        if not CMD_RET_LINE_RE.match(last_line):
+            return False
+        return any("[app_touch_led]" in ln for ln in non_empty[:-1])
+
+    if verb == "rmt_probe":
+        if not CMD_RET_LINE_RE.match(last_line):
+            return False
+        return any(
+            ln.startswith("RMT_PROBE_TX:")
+            or ln.startswith("RMT_PROBE_STAT:")
+            or ln.startswith("RMT_PROBE_ERR:")
+            for ln in non_empty[:-1]
+        )
+
+    return bool(CMD_RET_LINE_RE.match(last_line))
+
+
 class ByteStreamKernelSession:
     """Real byte-stream session speaking both text console and mdl_proto MDLC frames.
 
@@ -922,7 +1030,12 @@ class ByteStreamKernelSession:
       - `read_mode="adaptive"` (default): drains `in_waiting` immediately when
         bytes are queued and uses bounded blocking `read(1)` (10 ms slice,
         clamped to remaining absolute deadline) when idle — eliminating the
-        200 ms fixed stall on short replies with ZERO CPU busy-wait.
+        200 ms fixed stall on short replies with ZERO CPU busy-wait. Console
+        termination disambiguates fake mid-log `> ` prompts via:
+          1. Immediate drain whenever `in_waiting > 0`
+          2. Tier-1 command completion semantics (`_console_reply_semantically_complete`)
+          3. Tier-2 bounded short quiet confirmation (`prompt_quiet_s`, default 20 ms)
+             for un-disambiguated or bare prompts, consuming any trailing bytes.
       - `read_mode="legacy"`: preserves the original fixed `read(4096)` path
         (with `ser.timeout=0.2` in `SerialKernelSession`) for apples-to-apples A/B.
     """
@@ -933,14 +1046,18 @@ class ByteStreamKernelSession:
         *,
         read_mode: str = "adaptive",
         adaptive_slice_s: float = ADAPTIVE_READ_SLICE_S,
+        prompt_quiet_s: float = ADAPTIVE_PROMPT_QUIET_S,
     ) -> None:
         if read_mode not in VALID_READ_MODES:
             raise ValueError(f"Unsupported read_mode={read_mode!r}; expected one of {VALID_READ_MODES}")
         if adaptive_slice_s <= 0.0 or adaptive_slice_s > 0.2:
             raise ValueError(f"adaptive_slice_s must be in (0.0, 0.2], got {adaptive_slice_s}")
+        if prompt_quiet_s <= 0.0 or prompt_quiet_s > 0.1:
+            raise ValueError(f"prompt_quiet_s must be in (0.0, 0.1], got {prompt_quiet_s}")
         self._stream = stream
         self._read_mode = read_mode
         self._adaptive_slice_s = float(adaptive_slice_s)
+        self._prompt_quiet_s = float(prompt_quiet_s)
         self._rx_buf = bytearray()
         self.last_leading_text: bytes = b""
         self.last_mdlc_timing: dict[str, Any] = {}
@@ -1026,20 +1143,44 @@ class ByteStreamKernelSession:
                     time.sleep(min(0.002, rem))
             out = "".join(chunks)
         else:
-            while time.monotonic() < deadline:
+            quiet_deadline: float | None = None
+            while True:
+                now = time.monotonic()
+                if now >= deadline:
+                    break
+
+                if _ends_with_console_prompt(raw_buf):
+                    in_w = getattr(self._stream, "in_waiting", None)
+                    has_queued = isinstance(in_w, int) and not isinstance(in_w, bool) and in_w > 0
+                    if not has_queued:
+                        if _console_reply_semantically_complete(cmd, raw_buf):
+                            break
+                        if quiet_deadline is None:
+                            quiet_deadline = min(deadline, now + self._prompt_quiet_s)
+                        elif now >= quiet_deadline:
+                            break
+                    else:
+                        quiet_deadline = None
+
+                read_deadline = quiet_deadline if quiet_deadline is not None else deadline
+                if time.monotonic() >= read_deadline:
+                    break
+
                 t_r0 = time.monotonic()
                 read_calls += 1
-                data = self._read_chunk(deadline)
+                data = self._read_chunk(read_deadline)
                 if data:
                     raw_buf.extend(data)
-                    if _ends_with_console_prompt(raw_buf):
-                        break
+                    quiet_deadline = None
                 else:
-                    rem = deadline - time.monotonic()
+                    now_after = time.monotonic()
+                    if quiet_deadline is not None and now_after >= quiet_deadline and _ends_with_console_prompt(raw_buf):
+                        break
+                    rem = read_deadline - now_after
                     if rem <= 0.0:
                         break
                     # Anti-busy-wait guard for non-blocking streams returning b"" immediately
-                    if (time.monotonic() - t_r0) < 0.001:
+                    if (now_after - t_r0) < 0.001:
                         time.sleep(min(0.002, rem))
             out = raw_buf.decode("utf-8", errors="replace")
 

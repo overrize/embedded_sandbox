@@ -1123,3 +1123,27 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   - 全量 Harness Python 离线回归：**162/162 PASS**（22 套件）。
 - **未验证项**：
   - **`HIL_K01_LOAD_AB_NOT_RUN_ON_BOARD`**：本轮严格离线，未在 `COM7` 实板执行 `legacy` vs `adaptive` 同板 A/B 测速，亦未测量 `watch-e2e` 端到端保存到生效延迟。
+
+---
+
+## 53. K5.9-L 实板 A/B 测速数据补录与 K5.9-L1 自适应文本提示符误截断返修（2026-12-19）
+
+- **K5.9-L 实板同板 A/B 数据与限制补录（`8b4eb2b`，据 Codex 复核记录）**：
+  - `8b4eb2b` 离线单测 **8/8 PASS**。
+  - Codex 在实板 `COM7`（`SAFE_BOOT de28a8063aaf766a`，`921600 baud`，`K01` CRC `0xD2B1EAB8`）完成 `legacy` / `adaptive` 各 **50 轮**隔离 A/B 实测（全部 50/50 + 50/50 成功；卸载、存储 CRC、`uptime` 均正常；本机证据 `.agents/hil/k59l/ab_20261219T032554Z_4348d3a9`，不入 Git，本轮未读取）。
+  - **独立重算原始 JSONL 串口主机加载耗时**：
+    - `legacy`：`p50 = 232.8065 ms`，`p95 = 279.3313 ms`；
+    - `adaptive`：`p50 = 30.2075 ms`，`p95 = 71.01825 ms`（消除 `200 ms` 固定等待，主机串口加载 p50 缩短约 `202.6 ms`）。
+  - **明确限制**：该提速**仅为上位机串口读等待消除**，**非保存生效（`watch-e2e`）或 MCU 板端加载提速**。
+- **K5.9-L1 退修根因与精准修复（仅修自适应文本提示符误截断，保留 `legacy` A/B 与 MDLC）**：
+  - **退修复现问题**：原 `adaptive` 路径在 `console_cmd()` 中一旦 `raw_buf` 结尾命中 `b"\n> "` 即立即 `break`；当流逐字节弹出或恰好在伪提示符空格后短暂停顿时（如 `b"line\r\n> fake log\r\ncmd_ret=0\r\n> "`），在读完 `b"line\r\n> "` 后提前退出，截断并残留后续真实响应。
+  - **两级消歧修复**（[hil_common.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/hil_common.py)）：
+    1. **零延迟排空**：只要 `in_waiting > 0`（后续字节已到达）绝不提前退出，直接继续消费。
+    2. **Tier-1 命令完成语义优先**：新增 `_console_reply_semantically_complete(cmd, raw_buf)`，按 `esp32s31_kernel/main/app_main.c` 真实协议逐命令校验完成语义（如 `json` 需合法 JSON dict、`slots`/`mem`/`services`/`irqs`/`hb` 需各自汇总行、`k01`/`touch_led`/`rmt_probe` 及通用模块命令需各自标记与 `cmd_ret=<int>` 或 `unknown command: <verb>`）；命中即零额外等待立即返回，保持 `adaptive` 低延迟。
+    3. **Tier-2 有界短静默确认**：对未能由 Tier-1 消歧的提示符（伪提示符在日志中、裸提示 `""`、非标准错误回复 `not supported\r\n> `）启动有界短静默窗口 `prompt_quiet_s`（默认 `20 ms`，钳制于绝对 `deadline` 内，严禁重引入 `200 ms` 整包等待），窗口内只要收到任意后续字节即取消静默并继续消费至完成，确认静默后才返回且零字节残留。
+  - **明确协议极限**：因文本 UART 控制台与任意 `host->log()` 共用非成帧字节流并以裸 `> ` 结尾，若模块打印行首 `> ` 后静默超过 `prompt_quiet_s`（默认 `20 ms`）再继续输出，或恶意伪造某命令完整终止特征加 `\r\n> ` 并保持静默，非成帧文本读端无法在不拖慢所有响应的前提下进一步区分；严格抗伪造边界归属二进制成帧协议 MDLC（`MDLC` + 长度 + CRC32）。
+- **离线正反回归验证结果（`MOCK_PASS`）**：
+  - [test_k5_9l_serial_read_speed.py](../mdl/tools/harness/test_k5_9l_serial_read_speed.py) 扩展至 **10/10 PASS**：新增 T09/T10 完整复现 Codex 逐字节 `in_waiting=1` 与无 `in_waiting` 逐字节场景、空格后 10 ms 短暂停顿、伪提示符嵌入 `json`/`k01`/`touch_led` 合法日志、裸提示 `""`（含静默与迟到尾行）、非标准错误回复与无提示超时、协议极限边界，并逐项断言流内零残留字节，同时保留全部 `legacy` A/B 与 MDLC 回归。
+  - 全量 Harness Python 离线回归：**164/164 PASS**（22 套件）。
+- **未验证项**：
+  - **`HIL_K5_9L1_NOT_RETESTED_ON_BOARD`**：K5.9-L1 返修补丁严格离线验证，尚未在实板 `COM7` 复跑；K5.9-L 实板 A/B 数据系基于 `8b4eb2b` 测得（其 `legacy` A/B 与 MDLC 路径未变动）。

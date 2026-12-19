@@ -642,6 +642,11 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-19 antigravity（K5.9-L1 自适应文本提示符误截断返修与 K5.9-L 实板 A/B 数据补录）
+
+- **补录 K5.9-L 实板同板 A/B 数据与限制（`docs/mdl_audit.md` §53）**：记录 `8b4eb2b` 在 `COM7`（`SAFE_BOOT de28a8063aaf766a`，921600 baud，K01 CRC `0xD2B1EAB8`）各 50 轮全通过，主机加载 `p50` 由 `232.8065 ms` 降至 `30.2075 ms`（`p95` `279.3313 → 71.01825 ms`），卸载/存储/`uptime` 正常，并明确仅属串口读等待消除，非保存生效或 MCU 提速。
+- **返修自适应文本提示符误截断（保留 `legacy` A/B 与 MDLC）**：在 `hil_common.py` 新增 `in_waiting > 0` 即时排空 + Tier-1 命令完成语义校验 `_console_reply_semantically_complete()` + Tier-2 有界短静默确认（`prompt_quiet_s=20ms`，不重引入 200ms 整包等待，消费后续字节且明确非成帧文本协议极限）；在 `mdl/tools/harness/test_k5_9l_serial_read_speed.py` 补齐 Codex 逐字节复现、空格后短暂停顿、合法日志内伪提示符、裸提示、超时、协议极限与零残留回归（**10/10 PASS**），全量 Python 回归 **164/164 PASS**；严格离线未碰设备。
+
 ### 2026-12-19 antigravity（K5.9-L 串口短回复固定等待根因消除、同板 K01 RAM A/B 框架与 J/K 实板证据补录）
 
 - **补录 K5.9-J / K5.9-K 实板验收证据与限制（`docs/mdl_audit.md` §51）**：记录 `783d749` 在 `COM7`（`hil-20261219T031213Z-ae4fa6d0`、`SAFE_BOOT de28a8063aaf766a`）重跑 L0 17/17、L1 25/25 后，J（20/20 `touch_led`、RPC +40、TIMER ISR/投递/槽位各 +246）与 K（10/10 熄灯探针、RMT_TX 同路由 ISR/投递/槽位/模块 `bh` 各 +10、`task/sim/drop=0`）双双实板通过、堆一致、卸载清零且三原应用 CRC 不变，并列明未证明项（GDMA/GPIO IRQ/物理效果/故障恢复/完整 L2）。
