@@ -1028,6 +1028,18 @@ def _console_reply_semantically_complete(cmd: str, raw_buf: bytes | bytearray) -
             for ln in non_empty[:-1]
         )
 
+    if verb in ("conc_p", "conc_a", "conc_b"):
+        if not CMD_RET_LINE_RE.match(last_line):
+            return False
+        return any(
+            ln.startswith("CONC_PROV:")
+            or ln.startswith("CONC_ARM:")
+            or ln.startswith("CONC_STAT:")
+            or ln.startswith("CONC_STOP:")
+            or ln.startswith("CONC_ERR:")
+            for ln in non_empty[:-1]
+        )
+
     return bool(CMD_RET_LINE_RE.match(last_line))
 
 

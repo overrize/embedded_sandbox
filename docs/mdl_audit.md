@@ -1358,3 +1358,32 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   - **正常离线示例（真实 `mock_host` + RV32 构建，无 `--synthetic`）**：`check_good_exit=0`（`465.725 ms`）、`watch_good_exit=0`（`crc=0xE9AF7F5C RUNNING (RAM)`，`462.503 ms`）、`check_bad_exit=3`（`mock_host_failed`）、`watch_bad_exit=0`（`[KEEP-PREV]` 0 发包、`previous crc=none`）、`offline_files=4` 与 `hil_files=0` 严格隔离；GUID `$MockState` 示例 `push/inspect/unload` 均 `0`。
 - **未验证项**：
   - **`K59P1_README_NOT_WALKED_ON_LIVE_COM7`**：本轮仅改文档与离线验证，未触碰设备，真机交互步进以既有验收基线为准；L2 watchdog hang/外部 GPIO、L3 破坏性注入与实板 LuatOS / MicroPython K01 基线仍未执行。
+
+---
+
+## 63. K5.9-Q 核实服务总线并发：纠偏文档措辞与可逆 RAM 双消费者重叠验证套件（2026-12-19）
+
+- **前轮 K5.9-P1 验收补录与文档纠偏（`e238653`）**：
+  - 独立复核验收通过 K5.9-P1（文件保护、两次同秒 GUID 工作区隔离、7 类 `inspect` 异常拦截与真实 `mock_host`/RV32 离线回读 `0xE9AF7F5C`），同时指出 `mdl/tools/harness/README.md` §1.1 将既有 L2 实测称为“RPC 并发压力”措辞过界（K5.9-J 实际仅执行 20 轮串行 `touch_led`、40 次 RPC、`rpc_pool.hwm=1`，不能构成并发证明）。
+  - 本轮率先修正 [mdl/tools/harness/README.md](../mdl/tools/harness/README.md) §1.1/§1.2：明确标注 K5.9-J 仅为**串行** RPC 往返（`hwm=1`），将 K5.9-Q 离线套件列入“仅离线已验证”，并将 ESP32-S31 真机服务总线并发重叠实测单列为“未覆盖 / 暂未执行”。
+- **不改宿主固件的可逆 RAM 双消费者并发重叠方案（未修改任何 ESP32-S31 `SAFE_BOOT` ABI v10 宿主代码）**：
+  - 新增 3 个零外设、无忙等、无故障注入、纯计算可逆 RAM RV32 模块：
+    1. [svc_conc_prov/module.c](../mdl/tests/modules/svc_conc_prov/module.c)（命令 `conc_p`）：注册 K2 服务 `"bench.conc_calc"` v1.0，在处理器内调用 `host->delay_ms(yield_ms)`（底层为 FreeRTOS `vTaskDelay` + K1 guard park，零忙等、不触发看门狗）制造有界在途重叠窗口，回传 `client_id/seq/arg/ans/t_svc_enter_ms/t_svc_exit_ms/prov_seq`；实编 RV32 镜像 `CRC32=0x9EABD1A1`，`1680 B`。
+    2. [svc_conc_a/module.c](../mdl/tests/modules/svc_conc_a/module.c)（命令 `conc_a`，`cid=1`）与 [svc_conc_b/module.c](../mdl/tests/modules/svc_conc_b/module.c)（命令 `conc_b`，`cid=2`）：各自运行于独立槽位与独立 FreeRTOS worker 任务，仅使用片内 SoC GPTimer（`ext->irq->attach_timer(..., MDL_IRQ_BP_COALESCE, 4)`，不声明任何外部 GPIO/I2C/RMT/SPI/UART/Flash 资源，达到有界 `target` 后自动 `detach` 并在卸载时由内核回收），在 `module_event()` 内各自发起有界 RPC 调用并记录单调 `uptime_ms` 区间 `[ts, te]` 与服务端区间 `[se, sx]`；实编 RV32 镜像分别为 `CRC32=0xBAFFC7C6`（`4334 B`）与 `CRC32=0xF4FE7C8C`（`4334 B`）。
+  - 新增 [run_hil_svc_concurrency.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_svc_concurrency.py) 与 [hil_common.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/hil_common.py)（补齐 `conc_p`/`conc_a`/`conc_b` Tier-1 完成语义）：
+    - 单一串口句柄复用（`SerialKernelSession(..., read_mode="adaptive")`），沿用 K5.9-J 全部安全门控：开串口前校验真实 `HIL` L1 证据与 3 份 RV32 `.mdl`、开串口后核对 `SAFE_BOOT` 三标志（`safe_boot=True`/`auto_restore=False`/`persist_write=False`）、固件 ELF 身份、3 个目标空槽与 `mdl_store` 初始快照；仅使用 `CMD_LOAD`（绝不发 `CMD_LOAD_PERSIST`）；无论成败均按逆序（`svc_conc_b` → `svc_conc_a` → `svc_conc_prov`）具名卸载并校验槽位/服务/中断路由/`rpc_pool.in_use`/`deferred_reclaim`/堆漂移/`mdl_store` 全部归零恢复。
+    - **本次运行同时在途硬判据（绝不采信历史 `rpc_pool.hwm` 或孤立 `rpc_pool.total`）**：报告显式标记 `historical_hwm_not_used_as_proof=true`、`total_count_not_used_as_proof=true`，强制校验全部 `2*N` 次调用归属（`rcid`/`rseq`/`arg`/`ans` 确定性预言机一致、`rc==0`、`prov_seq` 双射 `1..2N`）、跨消费者切换 `recomputed_switches >= 2`、调用区间重叠 `interval_overlap_pairs >= 2`、以及严格在途排队重叠 `strict_in_flight_queue_overlaps >= 1`（`se_other <= ts_this < sx_other <= se_this`，数学证明另一消费者已在服务执行中时本消费者已发起 RPC 入队等待），同时核对 `rpc_pool` 增量 `total_delta == 2*N`、`late_delta == 0`、`exhausted_delta == 0`、`end_in_use == 0` 并同步采样运行中 `services` 快照 `in_use`。
+- **离线验证结果（`BUILD_PASS` / `MOCK_PASS`，未开串口）**：
+  - 真实 RV32 工具链 `--build-only` 构建通过：`svc_conc_prov=0x9EABD1A1(1680B)`、`svc_conc_a=0xBAFFC7C6(4334B)`、`svc_conc_b=0xF4FE7C8C(4334B)`。
+  - [test_k5_9q_svc_concurrency.py](../mdl/tools/harness/test_k5_9q_svc_concurrency.py)：**6/6 PASS**（源码零外设 + C 公式校验；真实多线程并发重叠正向模拟与逆序具名清理；反假通过：历史高 `hwm=8` 串行伪装、无重叠交替、响应串号/超时/丢单/迟到/池耗尽/`in_use` 泄漏全部拒收；开串口前 L1/ELF/二进制/参数门控与开串口后非空槽/`auto_restore=true` 门控拒收；README 纠偏与宿主固件未改动静态检查）。
+  - 全量 Python Harness 离线回归：**197/197 PASS**（26 套件）。
+- **可复现真机验证命令（待实板执行）**：
+  ```powershell
+  python mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_svc_concurrency.py `
+    --port COM7 --baud 921600 --build-modules `
+    --mdl-dir <TEMP_K59Q_MDL_DIR> `
+    --evidence-dir <EXISTING_PASSING_L1_DIR> `
+    --out-dir <NEW_ISOLATED_K59Q_OUT_DIR>
+  ```
+- **未验证项**：
+  - **`HIL_SVC_CONCURRENCY_NOT_RUN_ON_BOARD`**：本轮严格离线未打开 `COM7`，3 个 RV32 模块在真实 ESP32-S31 `SAFE_BOOT`（`de28a8063aaf766a`）上的并发重叠排队、真实 GPTimer 触发与逆序清理归零尚未实板运行；L2 watchdog hang / 外部 GPIO、L3 破坏性注入与实板 LuatOS / MicroPython K01 基线仍未执行。

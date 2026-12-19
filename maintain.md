@@ -642,6 +642,11 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-19 antigravity（K5.9-Q 核实服务总线并发：纠偏文档措辞与可逆 RAM 双消费者重叠验证套件）
+
+- **纠偏 `README.md` 措辞并补齐不改宿主的双消费者服务总线并发验证套件（`docs/mdl_audit.md` §63）**：记录前轮 K5.9-P1（`e238653`）验收通过，率先修正 `mdl/tools/harness/README.md` §1.1 将 K5.9-J 串行 40 次 RPC（`hwm=1`）错称为“RPC 并发压力”的表述；在不修改 ESP32-S31 `SAFE_BOOT` ABI v10 宿主固件、零外设、无忙等、无故障注入约束下，新增 3 个纯计算可逆 RAM RV32 模块（`svc_conc_prov` `0x9EABD1A1` 1680B、`svc_conc_a` `0xBAFFC7C6` 4334B、`svc_conc_b` `0xF4FE7C8C` 4334B）及单串口 `mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_svc_concurrency.py`（补齐 `hil_common.py` Tier-1 完成判据），以本次运行真实区间重叠与严格在途排队重叠（`strict_in_flight_queue_overlaps >= 1`、`interval_overlap_pairs >= 2`、`recomputed_switches >= 2`、全部 `2*N` 归属/双射校验）作为并发硬判据，明确拒绝采信历史 `rpc_pool.hwm` 或孤立 `rpc_pool.total`，沿用 K5.9-J L1/空槽/只读/存储与逆序具名清理归零门控。
+- **离线验证**：真实 RV32 工具链 `--build-only` 编包通过；`mdl/tools/harness/test_k5_9q_svc_concurrency.py` **6/6 PASS**（真实多线程重叠正例 + 历史高 `hwm` 串行伪装/串号/超时/池异常/门控反例全覆盖）；全量 Harness 离线回归 **197/197 PASS**（26 套件）；未开设备、待实板执行并发验证。
+
 ### 2026-12-19 antigravity（K5.9-P1 快速入门文件保护、独立预期校验与边界措辞收尾）
 
 - **返修 `mdl/tools/harness/README.md` 文件保护与验收措辞（`docs/mdl_audit.md` §62）**：将工作目录与离线 Mock 状态文件均改为 GUID 唯一路径且冲突立即 `throw` 停止（去掉 `-Force` 与所有自动 `Remove-Item` 删除工作副本/固定状态文件命令），离线输出（`out_offline`）与实机输出（`out_hil`）严格分离；步骤 4 改为独立输入 `$ExpectedElfSha` 并严格校验 `inspect` 退出码、`ok`、芯片/架构、预期 ELF、三标志及空槽后再 `watch`；明确说明 `watch --max-cycles 1` 限轮退出码 `0`、首轮坏副本无上版（不宣称已证保上版）及 L2 仅实测可逆硬件子集（不含未执行的 watchdog hang/外部 GPIO/L3）。

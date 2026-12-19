@@ -157,9 +157,9 @@ python -m mdl.tools.harness watch $ModFile `
 
 | 状态 | 覆盖范围与关键事实 | 审计依据 |
 |---|---|---|
-| **真机已实测**（ESP32-S31 `SAFE_BOOT de28a8063aaf766a`） | L0（安全启动/内存/心跳/三应用只读基线）、L1（原生 K01 + WS2812/GT1151 驱动动态化热替换/失败回滚）、**L2 可逆硬件子集**（GPTimer / RMT 硬件中断、RPC 并发压力与资源回收）、RAM 1000 轮加载卸载零失败；K01 自适应串口读 A/B（加载 `p50` `233.9 -> 30.0 ms`，板端 `load_us ~1.26 ms`）；K5.9-N 行为级保存热更 20 轮 `< 2s`（默认 `2000 ms`，保存至正确挑战应答 `p50=636.5 ms`、`max=676.4 ms`）；K5.9-O1 `watch` 限轮 3 轮真机实测（默认 Windows GBK 重定向不加 `-X utf8`，好 `E9AF7F5C` → `#error` 0 发包 → 修复 `4C5EA393` RUNNING → 按名卸载，空槽且三原应用 CRC 不变） | [docs/mdl_audit.md](../../../docs/mdl_audit.md) §52–§62 |
-| **仅离线已验证**（`BUILD_PASS` / `MOCK_PASS`） | `Ctrl+C` 空闲退出与在途推送保守拒卸、构建中并发快速多存合并、首次发送前空槽外部抢占、运行期/卸载前身份与 `SAFE_BOOT` 三标志漂移拒发/拒卸、输出路径与硬链接别名防覆盖、K5.9-N1 严格 `<2000 ms` 原始耗时边界（`1999.999/2000/2000.001`）与自定义预算隔离、K01 四端源码可比性机检与离线汇总 | [docs/mdl_audit.md](../../../docs/mdl_audit.md) §55–§62 |
-| **未覆盖 / 暂未执行** | **L2 未执行项**（watchdog hang/死循环强杀、外部硬件连线 GPIO 中断）与 **L3 破坏性异常注入**；同 SoC/主频实板 LuatOS 与 MicroPython K01 基线对比（未获刷机授权采集，不报跨运行时倍数）；生产级 `--persist` 写入与 Flash 擦除（当前 `SAFE_BOOT` 只读保护板上三原应用）；ESP32-S31 PMP 硬件写隔离（当前明确为 RV32 可信原生插件模式） | [docs/mdl_audit.md](../../../docs/mdl_audit.md) §52–§62 |
+| **真机已实测**（ESP32-S31 `SAFE_BOOT de28a8063aaf766a`） | L0（安全启动/内存/心跳/三应用只读基线）、L1（原生 K01 + WS2812/GT1151 驱动动态化热替换/失败回滚）、**L2 可逆硬件子集**（GPTimer / RMT 硬件中断、**串行** RPC 往返：K5.9-J 实测 20 轮串行 `touch_led`、40 次 RPC、`rpc_pool.hwm=1`，不构成并发证明）与资源回收、RAM 1000 轮加载卸载零失败；K01 自适应串口读 A/B（加载 `p50` `233.9 -> 30.0 ms`，板端 `load_us ~1.26 ms`）；K5.9-N 行为级保存热更 20 轮 `< 2s`（默认 `2000 ms`，保存至正确挑战应答 `p50=636.5 ms`、`max=676.4 ms`）；K5.9-O1 `watch` 限轮 3 轮真机实测（默认 Windows GBK 重定向不加 `-X utf8`，好 `E9AF7F5C` → `#error` 0 发包 → 修复 `4C5EA393` RUNNING → 按名卸载，空槽且三原应用 CRC 不变） | [docs/mdl_audit.md](../../../docs/mdl_audit.md) §52–§63 |
+| **仅离线已验证**（`BUILD_PASS` / `MOCK_PASS`） | `Ctrl+C` 空闲退出与在途推送保守拒卸、构建中并发快速多存合并、首次发送前空槽外部抢占、运行期/卸载前身份与 `SAFE_BOOT` 三标志漂移拒发/拒卸、输出路径与硬链接别名防覆盖、K5.9-N1 严格 `<2000 ms` 原始耗时边界（`1999.999/2000/2000.001`）与自定义预算隔离、K01 四端源码可比性机检与离线汇总、**K5.9-Q 服务总线双消费者有界重叠调用套件**（3 个纯计算零外设 RV32 模块编译打包 + 离线真实多线程重叠正反例通过） | [docs/mdl_audit.md](../../../docs/mdl_audit.md) §55–§63 |
+| **未覆盖 / 暂未执行** | **ESP32-S31 真机服务总线并发重叠实测**（K5.9-Q 已备齐复测命令，待真机执行）；**L2 未执行项**（watchdog hang/死循环强杀、外部硬件连线 GPIO 中断）与 **L3 破坏性异常注入**；同 SoC/主频实板 LuatOS 与 MicroPython K01 基线对比（未获刷机授权采集，不报跨运行时倍数）；生产级 `--persist` 写入与 Flash 擦除（当前 `SAFE_BOOT` 只读保护板上三原应用）；ESP32-S31 PMP 硬件写隔离（当前明确为 RV32 可信原生插件模式） | [docs/mdl_audit.md](../../../docs/mdl_audit.md) §52–§63 |
 
 ### 1.2 日常工程命令 vs 试验 / 验收脚本
 
@@ -168,7 +168,7 @@ python -m mdl.tools.harness watch $ModFile `
 | **日常工程命令** | `python -m mdl.tools.harness targets --probe` / `inspect` / `check` / `push` / `watch` / `unload` / `param` / `logs` / `dict` | ESP32-S31（及 AT32F435）日常开发、预检、连续保存 RAM 热更新与只读核查 |
 | **日常工程命令（既有 ARM）** | `python mdl/tools/watch.py ...` | 既有 ARM AT32F435 独立监听入口（保持不动） |
 | **试验 / 基准脚本** | `python -m mdl.tools.harness bench-offline`、`watch-e2e`（`save_to_effective.py`）、`mdl/tests/bench/k01_cross_runtime/summarize_k01_evidence.py` | 离线构建基准、7 节点 CRC 延迟试验、K01 跨运行时离线证据汇总审计 |
-| **HIL 验收脚本** | `mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_{l0,l1,l2,ram1000,k01_load_ab,watch_exec_e2e}.py` | 带前置证据链门控的 ESP32-S31 分级实板验收与行为级 `<2s` 临时副本验收 |
+| **HIL 验收脚本** | `mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_{l0,l1,l2,ram1000,k01_load_ab,watch_exec_e2e,svc_concurrency}.py` | 带前置证据链门控的 ESP32-S31 分级实板验收、行为级 `<2s` 验收与服务总线并发重叠验收 |
 
 完整审计证据与维护记录见 [docs/mdl_audit.md](../../../docs/mdl_audit.md) 与 [maintain.md](../../../maintain.md)。
 
