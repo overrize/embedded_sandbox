@@ -1020,6 +1020,14 @@ def _console_reply_semantically_complete(cmd: str, raw_buf: bytes | bytearray) -
             for ln in non_empty[:-1]
         )
 
+    if verb == "exec_probe":
+        if not CMD_RET_LINE_RE.match(last_line):
+            return False
+        return any(
+            ln.startswith("LIVE_EXEC_OK:") or ln.startswith("LIVE_EXEC_ERR:")
+            for ln in non_empty[:-1]
+        )
+
     return bool(CMD_RET_LINE_RE.match(last_line))
 
 

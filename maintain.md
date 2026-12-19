@@ -642,6 +642,11 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-19 antigravity（K5.9-N 行为级保存热更生效验证链路）
+
+- **补录 K5.9-M1 验收并新增行为级保存热更验收链路（`docs/mdl_audit.md` §57）**：保留既有 `save_to_effective.py` 7 节点 CRC 口径不变，新增零外设专用 RV32 探测模块 `mdl/tests/modules/live_exec_probe/module.c`、`hil_common.py` `exec_probe` Tier-1 提示符消歧规则，以及独立入口 `mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_watch_exec_e2e.py`；仅在隔离临时副本中按轮次改写 4 类真实代数逻辑，经真实文件保存监听、`MdlHarness.push()`（`mock_host` + RV32 编译打包 + RAM-only 推送 + CRC 回读）与单串口句柄 K5.9-L1 自适应控制台发起新鲜挑战，强校验 `LIVE_EXEC_OK` + `cmd_ret` + `calls==1`，单独报告 `save_to_verified_answer_ms` 并明示 `crc_is_not_execution_proof: true`，结束后仅按名 RAM 卸载 `live_exec_probe` 并复核资源与 `mdl_store`。
+- **离线实测验证（零设备/零固件改动）**：4 轮变异逻辑全部通过真实 `MdlHarness.check(..., target="esp32s31", run_mock=True)`（4 个不同 CRC32，单次 ~449–480 ms）；新增 `mdl/tools/harness/test_k5_9n_watch_exec_e2e.py` **7/7 PASS**（含主机 GCC `-Wall -Wextra -Werror` 8 轮 × 5 挑战 40 次实跑与 Python 预言机逐位一致，以及 CRC 过但行为错/假提示符/缓存旧答/超 2s/门控全覆盖）；全量 Python 回归 **180/180 PASS**；真机 `< 2s` 行为实测未执行。
+
 ### 2026-12-19 antigravity（K5.9-M1 离线证据汇总四类退修反例与非有限值加固）
 
 - **返修 K5.9-M 四类漏检并加固统计/非有限值门控（`docs/mdl_audit.md` §56）**：修改 `mdl/tests/bench/k01_cross_runtime/summarize_k01_evidence.py`，强制 `legacy`/`adaptive` 双臂齐全且 `rounds_jsonl_sha256` 有效匹配、逐行校验 `arm`/`module_name == "k01_bench"`/合法 `0xXXXXXXXX` `module_crc32`、双臂 CRC 一致（不硬编码实测 CRC）、`rounds_completed` 与 `host_load_ms`/`board_load_ms`/`cmd_ms`/`unload_ms`/`round_core_ms`/`comparison` 关键统计与 JSONL 重算一致，并全链路拒绝 `NaN`/`Infinity` 非有限值与缺字段，坏输入拒绝且不出倍数。

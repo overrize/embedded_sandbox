@@ -1217,3 +1217,38 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   - 全量 Harness Python 离线回归：**173/173 PASS**（23 套件）。
 - **未验证项**：
   - **`REAL_AGENTS_AB_REIMPORT_DEFERRED_TO_CODEX` / `LUATOS_MCU_NOT_MEASURED` / `MICROPYTHON_MCU_NOT_MEASURED`**：本轮严格离线未读 `.agents/`、未开设备；既有两批实板 A/B 数据复导待 Codex 离线复核，实板 LuatOS / MicroPython 基线仍未采集。
+
+---
+
+## 57. K5.9-N 行为级保存热更生效验证与 K5.9-M1 复核补录（2026-12-19）
+
+- **前轮 K5.9-M1 复核补录（`0081c27`，据 Codex 验收结论）**：
+  - 独立单测 **9/9 PASS**；既有 K59L（50+50）与 L1（20+20）两组实板 A/B 证据均离线复导成功；缺 SHA256、跨组 CRC、错误 `arm`、错误模块名与 `NaN` 5 个临时副本全部拒绝；两种解释器实板基线仍缺失，正确未输出跨运行时倍数；未接触设备。
+- **K5.9-N 目标与架构边界**：
+  - 现有 `watch-e2e`（[save_to_effective.py](../mdl/tools/harness/save_to_effective.py)）及其既有 7 节点 CRC32 回读口径保持完全不变；在其之外新增可选独立**行为级保存热更验收链路**，证明“修改模块 C 源码并保存 → 编译与 `mock_host` 预检 → RAM-only 热更推送 → **新代码真正在板端执行并算出唯一新鲜挑战答案**”，明确 `crc_is_not_execution_proof: true`，**绝不用 CRC32 + RUNNING 冒充行为执行**。
+- **核心改动清单**：
+  1. **零外设专用 RV32 探测模块**（[mdl/tests/modules/live_exec_probe/module.c](../mdl/tests/modules/live_exec_probe/module.c)）：声明 `live_exec_probe` 与控制台命令 `exec_probe`，零 `MDL_MODULE_RESOURCES`（不触碰 GPIO/I2C/RMT/Timer/DMA/Flash）；`module_init()` 含 `mock_host` 自检，`module_cmd()` 对输入正整数 `<challenge>` 执行 `LIVE_EXEC_LOGIC_BEGIN/END` 区间内的真实计算逻辑，输出 `LIVE_EXEC_OK: rev=<R> ch=<C> ans=<A> calls=<N>` 并以 `cmd_ret=<A>` 返回正 31 位结果。
+  2. **K5.9-L1 自适应控制台新增 `exec_probe` Tier-1 语义完结判定**（[hil_common.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/hil_common.py)）：仅当输出包含 `LIVE_EXEC_OK:` 或 `LIVE_EXEC_ERR:` 且紧接 `cmd_ret=<int>` 与行首 `> ` 时才判语义完结，继续防日志内假提示符 `> ` 截断。
+  3. **行为级保存热更入口**（[run_hil_watch_exec_e2e.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_watch_exec_e2e.py)）：
+     - 仅在隔离临时目录副本内按轮次改写 4 种真实代数计算分支（线性移位、模平方、双级仿射、奇偶分支）与参数，**绝不修改仓库源码**（结束后校验源码 SHA256 不变）；
+     - 复用真实 `wait_for_file_save()` 轮询监听、真实 `MdlHarness.push(..., target="esp32s31", persist=False, run_mock=True, synthetic=False)`（经真实 `mock_host` + RV32 编译打包 + RAM-only 推送 + CRC32 回读），并通过 `SerialTransportConsoleBridge` 复用同一已打开串口句柄执行 K5.9-L1 自适应控制台读（零二次开串口、零 DTR/RTS 复位、保护并恢复 `ser.timeout`）；
+     - 每轮生成未使用的新鲜挑战且保证新旧两版对同一挑战答案严格不同，强校验单条 `LIVE_EXEC_OK` + `cmd_ret == expected_ans > 0` + `calls == 1`，拒收旧版逻辑结果、缓存旧答案、未替换实例（`calls != 1`）、假提示符截断、`LIVE_EXEC_ERR`、重复/乱序与超时；
+     - 独立报告 `save_to_crc_verify_ms_legacy_metric` 与 `save_to_verified_answer_ms`（`p50`/`p95`/`max`、`cycles_failed`、逐轮 `< 2000 ms` 判定、`exec_cmd_ms`）；
+     - 开串口前与推送前双重失败关闭门控（同设备/同固件 HIL L1、`SAFE_BOOT` 只读、空槽/零活跃 IRQ/`mdl_store` CRC 一致），正常或失败退出均只按名 RAM 卸载 `live_exec_probe` 并复核空槽、零 IRQ、运行时间单调、堆基线及 `mdl_store` 未变。
+- **供 Codex 实板验收使用的命令（本轮未执行，未碰 COM7）**：
+  ```powershell
+  python mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_watch_exec_e2e.py `
+    --port COM7 --baud 921600 --cycles 5 --budget-ms 2000 `
+    --evidence-dir <EXISTING_PASSING_L1_DIR> `
+    --out-dir <NEW_ISOLATED_WATCH_EXEC_DIR>
+  ```
+- **离线验证结果（`BUILD_PASS` / `MOCK_PASS`）**：
+  - **真实 RV32 交叉编译 + `mock_host` 离线构建验证（`BUILD_PASS`）**：对 4 轮变异后的临时 `live_exec_probe/module.c` 全部通过 `MdlHarness.check(..., target="esp32s31", run_mock=True)`，零警告零错误，产出 4 个不同 CRC32 的合法 RV32 `.mdl`：
+    - Cycle 1 (mode 0): `0x7743A0A6` (`1128 B`, `474.6 ms`)
+    - Cycle 2 (mode 1): `0xDB46224C` (`1128 B`, `480.2 ms`)
+    - Cycle 3 (mode 2): `0xE5BF548D` (`1192 B`, `448.7 ms`)
+    - Cycle 4 (mode 3): `0x899305F1` (`1128 B`, `471.4 ms`)
+  - **主机 C 与 Python 预言机逐位一致验证 + 专项离线回归（`MOCK_PASS`）**：新增 [test_k5_9n_watch_exec_e2e.py](../mdl/tools/harness/test_k5_9n_watch_exec_e2e.py) **7/7 PASS**（含主机 GCC `-std=c11 -Wall -Wextra -Werror` 编译 8 轮变异 C 代码并执行 40 次挑战全匹配 Python 预言机、完整模拟串口/MDLC 帧正向 4 轮含假提示符消歧与命名卸载、4 类“CRC 过但行为错”反假成功测试、同 CRC 拒收、超 2s 预算拒收、开串口前/推送前安全门控及旧 `save_to_effective.py` 未改动校验）。
+  - 全量 Harness Python 离线回归：**180/180 PASS**（24 套件）。
+- **未验证项**：
+  - **`HIL_WATCH_EXEC_E2E_NOT_RUN_ON_BOARD`**：本轮严格离线，未打开 `COM7`、未执行真机热更与 `< 2000 ms` 实板行为验收，留待 Codex 使用上述命令在 ESP32-S31 `SAFE_BOOT` 上实测。
