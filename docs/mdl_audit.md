@@ -1340,3 +1340,21 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   - `test_k5_9o_dev_watch.py`：**9/9 PASS**（快速复验无回归）。
 - **未验证项**：
   - **`QUICKSTART_DOC_NOT_WALKED_ON_LIVE_COM7`**：本轮严格离线未打开 `COM7`，快速入门中的真机步进命令以已验收的 `ade18ca` 实板能力与 CLI 实现为准，未在本轮重新执行串口交互；`Ctrl+C` 与并发抢占仍仅离线验证，LuatOS / MicroPython 实板基线仍未采集。
+
+---
+
+## 62. K5.9-P1 快速入门文件保护、独立预期校验与边界措辞收尾（2026-12-19）
+
+- **前轮 K5.9-P 复核退修要点（`a2e4686`，据 Codex 复核记录）**：
+  - 独立复核确认真实 `mock_host`/RV32 `check` 0、离线 `watch` `RUNNING CRC 0xE9AF7F5C`、坏副本 `check` 3、独立坏 `watch` 0 发送且限轮退出码 0；COM7 只读 `inspect` 核对 `ESP32-S31 rv32 de28a8063aaf766a` 三标志 `True/False/False`。
+  - **退修 5 项**：① 秒级时间戳 `$WorkDir` + `-Force` 同秒重复执行会复用并覆盖编辑，固定 `TEMP/mdl_mock_demo_state.json` 亦可能覆盖/删除已有状态；② 末尾 `Remove-Item -Recurse -Force $WorkDir` 会误删用户刚编辑的唯一副本；③ 离线与实机共用输出会相互覆盖；④ 需校验 `inspect` 退出码、独立输入的 `$ExpectedElfSha`（不能把设备自报值当预期）、芯片/架构与三标志后再 `watch`；⑤ 须明确限轮退出码、首轮坏副本无上版（不能单独宣称已证“保上版”）及 L2 仅实测可逆子集（不含未跑的 watchdog hang/GPIO 触发等）。
+- **K5.9-P1 文档精准收尾（[mdl/tools/harness/README.md](../mdl/tools/harness/README.md)）**：
+  1. **GUID 独立工作区与 `$MockState`**：工作目录与 Mock 状态文件均改用 `[guid]::NewGuid().ToString("N")`，去掉 `-Force`，`Test-Path` 冲突立即 `throw` 停止；离线输出（`out_offline`）与实机输出（`out_hil`）严格分目录；移除所有自动 `Remove-Item` 删除工作副本或状态文件的命令，改为提示用户归档后手工清理。
+  2. **真机 `watch` 前严格只读门控**：要求独立输入 `$ExpectedElfSha`（不从设备自报回填），逐项校验 `$LASTEXITCODE -eq 0`、`ok=true`、`chip=="ESP32-S31"`、`arch.key=="rv32"`、`app_elf_sha256==$ExpectedElfSha`、`safe_boot/auto_restore/persist_write==True/False/False` 及目标槽位未占用，任意失败立即 `throw` 阻止启动 `watch`。
+  3. **准确边界措辞**：明确解释 `watch --max-cycles 1` 遇可恢复错误返回 `EXIT=0` 与首轮空槽坏副本仅证明“本地拦截、0 发包”（不代表“保上版”，后者由多轮好→坏→修证明）；§1.1 明确区分 **L2 可逆硬件子集**（GPTimer/RMT IRQ、RPC 压力与资源回收）与未执行的 **L2 watchdog hang / 外部 GPIO 触发 / L3 破坏性注入**。
+- **离线实跑验证结果（`BUILD_PASS` / `MOCK_PASS`，零串口）**：
+  - **两次连续建目录互不覆盖 + 冲突即停**：`A_GUID_TWO_DIRS_DISTINCT_AND_CONFLICT_STOP=PASS`（同秒生成两个独立 GUID 工作区互不污染，冲突触发 `throw`）。
+  - **模拟 `inspect` 异常停止**：`B_INSPECT_ANOMALY_STOPS=PASS (7/7 stopped)`（覆盖非零退出码、`ok=false`、独立 ELF 失配、芯片/架构失配、`auto_restore=true`、`persist_write=true`、目标槽位已占用）。
+  - **正常离线示例（真实 `mock_host` + RV32 构建，无 `--synthetic`）**：`check_good_exit=0`（`465.725 ms`）、`watch_good_exit=0`（`crc=0xE9AF7F5C RUNNING (RAM)`，`462.503 ms`）、`check_bad_exit=3`（`mock_host_failed`）、`watch_bad_exit=0`（`[KEEP-PREV]` 0 发包、`previous crc=none`）、`offline_files=4` 与 `hil_files=0` 严格隔离；GUID `$MockState` 示例 `push/inspect/unload` 均 `0`。
+- **未验证项**：
+  - **`K59P1_README_NOT_WALKED_ON_LIVE_COM7`**：本轮仅改文档与离线验证，未触碰设备，真机交互步进以既有验收基线为准；L2 watchdog hang/外部 GPIO、L3 破坏性注入与实板 LuatOS / MicroPython K01 基线仍未执行。

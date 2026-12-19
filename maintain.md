@@ -642,6 +642,11 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-19 antigravity（K5.9-P1 快速入门文件保护、独立预期校验与边界措辞收尾）
+
+- **返修 `mdl/tools/harness/README.md` 文件保护与验收措辞（`docs/mdl_audit.md` §62）**：将工作目录与离线 Mock 状态文件均改为 GUID 唯一路径且冲突立即 `throw` 停止（去掉 `-Force` 与所有自动 `Remove-Item` 删除工作副本/固定状态文件命令），离线输出（`out_offline`）与实机输出（`out_hil`）严格分离；步骤 4 改为独立输入 `$ExpectedElfSha` 并严格校验 `inspect` 退出码、`ok`、芯片/架构、预期 ELF、三标志及空槽后再 `watch`；明确说明 `watch --max-cycles 1` 限轮退出码 `0`、首轮坏副本无上版（不宣称已证保上版）及 L2 仅实测可逆硬件子集（不含未执行的 watchdog hang/外部 GPIO/L3）。
+- **离线验证**：实跑两次同秒建 GUID 目录互不覆盖与冲突即停（PASS）、模拟 7 类 `inspect` 异常全停止（7/7 PASS）、以及真实 `mock_host`+RV32 离线示例（`check` 0、`watch` `0xE9AF7F5C RUNNING` 0、坏 `check` 3、坏 `watch` 0 发包、`out_offline=4` / `out_hil=0`、GUID `$MockState` 示例全 0）；只改文档未碰设备。
+
 ### 2026-12-19 antigravity（K5.9-P ESP32-S31 RAM 热开发一页快速入门与 K5.9-O1 验收补录）
 
 - **补录 K5.9-O1（`ade18ca`）实板验收结果并重写 `mdl/tools/harness/README.md`（`docs/mdl_audit.md` §61）**：记录默认 Windows GBK 重定向不加 `-X utf8` 下 ESP32-S31 `SAFE_BOOT`（`de28a8063aaf766a`）3 轮 `watch`（好 `E9AF7F5C` → `#error` 0 发包 → 修复 `4C5EA393` RUNNING → 按名卸载、空槽、Bank 0 seq 3 三应用 CRC 不变）验收通过；在 `mdl/tools/harness/README.md` 顶部补充可直接复制的中文一页 ESP32-S31 RAM-only 热开发 PowerShell 流程（依赖检查、临时工作目录独立副本与防覆盖、无串口无 `--synthetic` 真实 `mock_host`+RV32 离线快验与明确失败诊断、只读核对设备与 ELF、默认 `mock` + 安全 `watch`、错→修与退出归属），单列已实测/仅离线/未覆盖边界并区分日常工程命令与试验/验收脚本、链接审计。
