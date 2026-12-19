@@ -1147,3 +1147,55 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   - 全量 Harness Python 离线回归：**164/164 PASS**（22 套件）。
 - **未验证项**：
   - **`HIL_K5_9L1_NOT_RETESTED_ON_BOARD`**：K5.9-L1 返修补丁严格离线验证，尚未在实板 `COM7` 复跑；K5.9-L 实板 A/B 数据系基于 `8b4eb2b` 测得（其 `legacy` A/B 与 MDLC 路径未变动）。
+
+---
+
+## 54. K5.9-L1 实板复测补录（2026-12-19，据 Codex 复核记录）
+
+- **离线复核与实板复测通过（`249b112`、`COM7`）**：
+  - 独立单测 **10/10 PASS**，独立逐字节复现原例、带日志例、裸提示均完整且无残留（确认语义不明提示仍存在 `20 ms` 静默窗口协议歧义）。
+  - Codex 在同设备固件复测 `legacy`/`adaptive` 各 **20/20** 全通过（本机证据 `.agents/hil/k59l1/ab_20261219T033711Z_e53279ed`，不入 Git，本轮未读取）：
+    - 串口主机加载 `p50`：`legacy = 233.885 ms` → `adaptive = 30.017 ms`；
+    - **板端 `load_us` 中位数**：`legacy = 1261.5 us`，`adaptive = 1260 us`（约 `1.26 ms`）。
+  - 零堆漂移阈值通过，空槽，三个既有用户应用 CRC 未变。
+
+---
+
+## 55. K5.9-M K01 同负载可比性审计与离线实测证据汇总入口（2026-12-19）
+
+- **四端源码逐项可比性复核（静态 C / LuatOS / MicroPython / 动态 MDL）**：
+  - **严格一致项**：`BATCH_N = 4096`、`SEEDS = [0, 1, 17, 8191]`、`EXPECTED = [59650, 18762, 47994, 21952]`、全过程 32 位有符号整数无溢出（`[-161783, 2091120]`）、全非负 `/`/`%` 被除数，且四端计时括号 `[t0, t1]` 均严格排除日志打印与摘要校验。
+  - **实证差异清单（7 项，已固化为机检审计）**：
+    1. `DIFF_CLIP_INLINING`：`micropython/k01_workload.py` 在 `bench_run` 内联 `clip()`，而 `luatos/k01_workload.lua` 每迭代调 2 次 `local clip()`（对 MDL 偏保守）。
+    2. `DIFF_MDL_INDIRECT_CALL`：`k01_bench/module.c` 经可变函数指针 `g_kernel` 调用（每 4096 点 1 次间接调用）。
+    3. `DIFF_TIMING_CLOCK_UNITS`：`k01_bench` 计 `esp_cpu_get_cycle_count()` 原始 CPU 周期（ESP32-S31 `SAFE_BOOT` `sdkconfig.json` 实测 `ESP_DEFAULT_CPU_FREQ_MHZ=320`，折算 `us` 必须显式核对 `cpu_mhz`）；LuatOS 用 `mcu.ticks2(1)`（桌面回退 `os.clock()`）；MicroPython 用 `time.ticks_us()`（桌面回退 `perf_counter_ns()`）。
+    4. `DIFF_MODULE_INIT_SELF_TEST`：`k01_bench:module_init()` 内执行 1 轮 seed-0 4096 点校验（320 MHz 下约 `0.58 ms`），已计入 ESP32-S31 `board_load_us`（`~1.26 ms`），而 Lua `require` / MicroPython `import` 不跑 `bench_run`（对 MDL 板端加载更保守）。
+    5. `DIFF_PRETIMED_WARMUP_AND_FAIL_COUNT`：静态 C / LuatOS / MicroPython 计时前跑 4 种子检查 + 10 暖机 = 14 轮；`k01_bench` 跑 `init` 1 轮 + 10 暖机 = 11 轮；失败计数口径略有差异（LuatOS `verify_digests` 失败折叠为 1 后抛 `error()`）。
+    6. `DIFF_PERCENTILE_METHOD`：`k01_bench` 用上取整近邻秩（`cyc[50]`/`cyc[95]`，对 MDL 略偏保守），P4 三端与上位机 JSONL 重算用线性插值（`sorted[49.5]`/`sorted[94.05]`）。
+    7. `DIFF_IMPORT_CACHE_AND_LOAD_SCOPES`：严格区分 5 类耗时（板端 `board_load_us`、串口加载往返 `serial_host_load_ms`、保存到生效 `save_to_effective_ms`、解释器 Flash FS `cold_import_us`/`warm_reload_us` 及 `.pyc`/`.mpy`/`.luac`/页缓存影响、稳态执行 `steady_state_exec_us`）。
+- **离线实测证据汇总与不可比拒报入口**：
+  - 新增 [summarize_k01_evidence.py](../mdl/tests/bench/k01_cross_runtime/summarize_k01_evidence.py)（严格离线、零串口、绝不自动读 `.agents/`）：
+    - 支持离线导入真实 `k01_load_ab_report.json` + 臂级 `rounds.jsonl`（校验 `mode=HIL`/`hil_verified`、JSONL SHA256、逐行连续性与 `p50` 独立重算）以及 LuatOS / MicroPython 原始日志或 JSON；缺失基线显式标 `NOT_MEASURED`。
+    - 强制核验摘要、样本量（`warmup>=10`、`timed>=100`）、单调性、SoC/主频/版本/时钟源；桌面解释器一律判 `DESKTOP_NON_MCU_NOT_COMPARABLE`（伪造 `is_board_mcu=true` 配桌面平台直接判 `INVALID_EVIDENCE` 并返回非零退出码）；任意一方缺失、非 MCU、跨 SoC、跨主频或缺元数据均输出 `comparable=false`、`speedup_ratio_other_over_mdl=null`、`target_verdict="NOT_EVALUATED_*"`，**严禁输出倍数或达标**。
+- **供 Codex 使用的离线汇总命令与真机基线采集方式（本轮未执行采集，未读 `.agents/`）**：
+  ```powershell
+  # 1. 仅离线导入已有 ESP32-S31 K01 A/B 实板证据（缺失 LuatOS/MPY 显式标 NOT_MEASURED，不报倍数）
+  python mdl/tests/bench/k01_cross_runtime/summarize_k01_evidence.py `
+    --mdl-ab-report <AB_DIR>\k01_load_ab_report.json `
+    --mdl-soc ESP32-S31 --mdl-cpu-mhz 320 `
+    --out <ISOLATED_OUT_DIR>\k01_evidence_summary.json
+
+  # 2. 获授权采集同 SoC/同主频实板 LuatOS / MicroPython 原始日志后并入汇总
+  python mdl/tests/bench/k01_cross_runtime/summarize_k01_evidence.py `
+    --mdl-ab-report <AB_DIR>\k01_load_ab_report.json `
+    --mdl-soc ESP32-S31 --mdl-cpu-mhz 320 `
+    --luatos-json <LUATOS_MCU_LOG> --luatos-soc ESP32-S31 --luatos-cpu-mhz 320 --luatos-script-format lua `
+    --micropython-json <MPY_MCU_LOG> --mpy-soc ESP32-S31 --mpy-cpu-mhz 320 --mpy-version <MPY_VER> --mpy-script-format mpy `
+    --out <ISOLATED_OUT_DIR>\k01_cross_runtime_summary.json
+  ```
+  - **真机基线采集规范**：未获显式刷机授权与完整备份核验前，严禁覆盖当前 ESP32-S31 `SAFE_BOOT` `factory` 或 `mdl_store`；在授权目标板部署 `luatos/k01_workload.lua` + `k01_bench_luatos.lua` 与 `micropython/k01_workload.py`（及可选 `mpy-cross` 预编译 `.mpy`）+ `k01_bench_mpy.py`，保存含 `execution_env == "BOARD_*_MCU"`、`observed_digests == [59650,18762,47994,21952]`、`fail_count == 0` 的原始串口输出，并如实记录 SoC、CPU MHz、解释器版本、时钟源、文件格式（`.lua/.luac/.py/.mpy`），上位机下载耗时与板端 `cold_import_us` 分开记录。
+- **离线验证结果（`MOCK_PASS`）**：
+  - 新增 [test_k5_9m_k01_comparability.py](../mdl/tools/harness/test_k5_9m_k01_comparability.py) **7/7 PASS**（覆盖四端源码实时审计、缺基线标 `NOT_MEASURED` 不报倍数、桌面不可冒充 MCU 与伪造 `is_board_mcu` 拒收、同 SoC/同主频五口径分离比值、跨 SoC/跨主频/缺元数据拒报比值、JSONL/SHA256/摘要/样本量/单调性篡改失败关闭，以及 CLI 退出码与零 `.agents/`/`serial` 静态检查）。
+  - 全量 Harness Python 离线回归：**171/171 PASS**（23 套件）。
+- **未验证项**：
+  - **`LUATOS_MCU_NOT_MEASURED` / `MICROPYTHON_MCU_NOT_MEASURED` / `CROSS_RUNTIME_RATIO_NOT_EVALUATED`**：本轮严格离线，未读 `.agents/`、未开设备、未刷写 LuatOS / MicroPython，尚无实板双解释器基线，不输出跨运行时倍数或达标结论。

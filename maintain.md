@@ -642,6 +642,11 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-19 antigravity（K5.9-M K01 同负载可比性审计、离线证据汇总入口与 K5.9-L1 实板复测补录）
+
+- **补录 K5.9-L1 实板复测结果（`docs/mdl_audit.md` §54）**：记录 `249b112` 独立单测 10/10 与逐字节复现全通过，Codex 同设备固件复测 `legacy`/`adaptive` 各 20/20 通过，加载 `p50` `233.885 / 30.017 ms`、板端 `load_us` 中位数 `1261.5 / 1260 us`，零堆漂移、空槽、三应用 CRC 未变。
+- **新增 K01 同负载可比性审计与离线证据汇总入口（零设备/零固件/零 `.agents/` 读取）**：新增 `mdl/tests/bench/k01_cross_runtime/summarize_k01_evidence.py`，实时审计静态 C / LuatOS / MicroPython / 动态 MDL 四端源码 7 项具体差异（`clip()` 内联、间接调用、周期 vs `us` 时钟、`module_init` seed-0 自检计入 `board_load_us`、预热/失败计数、近邻秩 vs 线性分位、`.pyc`/`.mpy`/`.luac` 导入缓存边界）；支持离线导入真实 K01 A/B JSONL+报告与两解释器日志，严格校验 SHA256/摘要/样本完整性/版本/时钟/SoC，分离板端加载、串口、保存生效、冷导入与执行 5 类口径，缺失标 `NOT_MEASURED`，桌面与不可比情形严禁输出倍数或达标；新增 `mdl/tools/harness/test_k5_9m_k01_comparability.py`（**7/7 PASS**），全量 Python 回归 **171/171 PASS**；详见 `docs/mdl_audit.md` §55。
+
 ### 2026-12-19 antigravity（K5.9-L1 自适应文本提示符误截断返修与 K5.9-L 实板 A/B 数据补录）
 
 - **补录 K5.9-L 实板同板 A/B 数据与限制（`docs/mdl_audit.md` §53）**：记录 `8b4eb2b` 在 `COM7`（`SAFE_BOOT de28a8063aaf766a`，921600 baud，K01 CRC `0xD2B1EAB8`）各 50 轮全通过，主机加载 `p50` 由 `232.8065 ms` 降至 `30.2075 ms`（`p95` `279.3313 → 71.01825 ms`），卸载/存储/`uptime` 正常，并明确仅属串口读等待消除，非保存生效或 MCU 提速。
