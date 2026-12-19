@@ -36,6 +36,16 @@ from mdl.tools.harness.save_to_effective import (  # noqa: E402
     format_e2e_human,
     run_save_to_effective,
 )
+from mdl.tools.harness.watch_dev import (  # noqa: E402
+    DEFAULT_DEBOUNCE_MS,
+    DEFAULT_POLL_MS,
+    DEFAULT_WATCH_BAUD,
+    DEFAULT_WATCH_TARGET,
+    _require_finite_float,
+    format_watch_event_human,
+    resolve_watch_source,
+    run_dev_watch,
+)
 from mdl.tools.harness.dict_codec import (  # noqa: E402
     DEFAULT_C_HEADER_PATH,
     DEFAULT_DICT_PATH,
@@ -199,6 +209,75 @@ def _build_parser() -> argparse.ArgumentParser:
     p_bo.add_argument("--warm-runs", type=int, default=10, help="Warm iterations per module (default: 10).")
     p_bo.add_argument("--no-mock", action="store_true", help="Skip native mock_host stage.")
     p_bo.add_argument("--out", default=None, help="Optional JSON report output file path.")
+
+    # watch (K5.9-O daily continuous developer hot-reload, RAM-only)
+    p_w = sub.add_parser(
+        "watch",
+        parents=[sub_common],
+        help="Continuously watch a real module.c and hot-reload RAM-only on save until Ctrl+C.",
+    )
+    p_w.add_argument("source", help="Path to real module.c or module directory (NEVER modified).")
+    p_w.add_argument(
+        "--target",
+        default=DEFAULT_WATCH_TARGET,
+        help=f"Target profile (default: {DEFAULT_WATCH_TARGET}).",
+    )
+    p_w.add_argument("--name", default=None, help="Override module name.")
+    p_w.add_argument(
+        "--no-mock",
+        action="store_true",
+        help="Disable default native mock_host precheck (enabled by default).",
+    )
+    p_w.add_argument(
+        "--no-initial-push",
+        action="store_true",
+        help="Do not push on startup; wait for the first subsequent file save.",
+    )
+    p_w.add_argument(
+        "--poll-ms",
+        type=float,
+        default=DEFAULT_POLL_MS,
+        help=f"File watcher poll interval in ms (default: {DEFAULT_POLL_MS}).",
+    )
+    p_w.add_argument(
+        "--debounce-ms",
+        type=float,
+        default=DEFAULT_DEBOUNCE_MS,
+        help=f"Debounce settle window in ms for atomic editor saves (default: {DEFAULT_DEBOUNCE_MS}).",
+    )
+    p_w.add_argument(
+        "--max-cycles",
+        type=int,
+        default=0,
+        help="Bounded test mode: stop after N non-duplicate save cycles (0 = watch until Ctrl+C).",
+    )
+    p_w.add_argument(
+        "--expected-elf-sha256",
+        default="",
+        help="Optional pinned device app_elf_sha256 identity (fail-closed if mismatched).",
+    )
+    p_w.add_argument(
+        "--require-safe-boot",
+        action="store_true",
+        help="Fail-closed unless device reports read-only SAFE_BOOT.",
+    )
+    p_w.add_argument(
+        "--require-empty-target-slot",
+        action="store_true",
+        help="Fail-closed on startup if the watched module name is already loaded in RAM.",
+    )
+    p_w.add_argument(
+        "--unload-on-exit",
+        action="store_true",
+        help="On clean Ctrl+C / max-cycles exit, RAM-unload ONLY the watched module (never --forget, never others).",
+    )
+    p_w.add_argument(
+        "--synthetic",
+        action="store_true",
+        help="Offline --mock only: use synthetic .mdl builder (strictly forbidden with --port).",
+    )
+    p_w.add_argument("--event-log", default=None, help="Optional JSONL path for structured watch events.")
+    p_w.add_argument("--out", default=None, help="Optional final JSON summary output path.")
 
     # watch-e2e
     p_we = sub.add_parser(
@@ -517,6 +596,120 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
         else:
             sys.stdout.write(format_offline_bench_human(report) + "\n")
+        return int(report["exit_code"])
+
+    # Handle `watch` (K5.9-O daily continuous developer hot-reload, strictly RAM-only)
+    if args.command == "watch":
+        use_mock = bool(getattr(args, "mock", False))
+        use_port = getattr(args, "port", None)
+        if use_mock == bool(use_port):
+            return _emit(
+                {
+                    "ok": False,
+                    "action": "watch",
+                    "timing_ms": {"total": 0.0},
+                    "error": {
+                        "code": "invalid_arguments",
+                        "exit_code": EXIT_ARG_ERROR,
+                        "message": "Specify exactly one transport: --port <PORT> (hardware) or --mock (offline simulation).",
+                        "next_action": "Pass `--port COM7` for ESP32-S31 hardware or `--mock` for offline simulation.",
+                    },
+                },
+                as_json,
+            )
+        if bool(args.synthetic) and bool(use_port):
+            return _emit(
+                {
+                    "ok": False,
+                    "action": "watch",
+                    "timing_ms": {"total": 0.0},
+                    "error": {
+                        "code": "synthetic_forbidden_on_serial",
+                        "exit_code": EXIT_ARG_ERROR,
+                        "message": "Refusing `watch --synthetic` with physical `--port`: synthetic images are restricted to offline `--mock`.",
+                        "next_action": "Omit `--synthetic` when watching against hardware `--port`.",
+                    },
+                },
+                as_json,
+            )
+        baud_explicit = any(a == "--baud" or a.startswith("--baud=") for a in raw_argv)
+        watch_baud = int(args.baud) if baud_explicit else (
+            DEFAULT_WATCH_BAUD if args.target == DEFAULT_WATCH_TARGET else int(args.baud)
+        )
+        # Validate arguments & source file strictly BEFORE constructing/opening any transport!
+        try:
+            _require_finite_float("--poll-ms", args.poll_ms, allow_zero=False)
+            _require_finite_float("--debounce-ms", args.debounce_ms, allow_zero=True)
+            if args.max_cycles < 0:
+                raise ValueError(f"--max-cycles must be >= 0, got {args.max_cycles}")
+            resolve_watch_source(args.source, name_override=args.name)
+        except (FileNotFoundError, ValueError, KeyError, OSError) as exc:
+            return _emit(
+                {
+                    "ok": False,
+                    "action": "watch",
+                    "timing_ms": {"total": 0.0},
+                    "error": {
+                        "code": "invalid_arguments",
+                        "exit_code": EXIT_ARG_ERROR,
+                        "message": str(exc),
+                        "next_action": "Verify source path, --target, --poll-ms, --debounce-ms, and --max-cycles.",
+                    },
+                },
+                as_json,
+            )
+        dw_transport: Any = None
+        try:
+            if use_mock:
+                dw_transport = MockDeviceTransport(target=args.target, dict_codec=codec)
+            else:
+                dw_transport = SerialDeviceTransport(use_port, watch_baud, target=args.target)
+            dw_harness = MdlHarness(transport=dw_transport, dict_codec=codec)
+            cli_cmd = "python -m mdl.tools.harness " + " ".join(raw_argv)
+            ev_cb = None if as_json else (lambda ev: sys.stdout.write(format_watch_event_human(ev) + "\n") or sys.stdout.flush())
+            report = run_dev_watch(
+                args.source,
+                harness=dw_harness,
+                target=args.target,
+                name=args.name,
+                run_mock=not bool(args.no_mock),
+                synthetic=bool(args.synthetic),
+                initial_push=not bool(args.no_initial_push),
+                poll_ms=args.poll_ms,
+                debounce_ms=args.debounce_ms,
+                max_cycles=args.max_cycles,
+                expected_elf_sha256=args.expected_elf_sha256,
+                require_safe_boot=bool(args.require_safe_boot),
+                require_empty_target_slot=bool(args.require_empty_target_slot),
+                unload_on_exit=bool(args.unload_on_exit),
+                event_log_path=args.event_log,
+                event_callback=ev_cb,
+                cli_command=cli_cmd.strip(),
+            )
+        except (FileNotFoundError, ValueError, KeyError, DictError, OSError) as exc:
+            return _emit(
+                {
+                    "ok": False,
+                    "action": "watch",
+                    "timing_ms": {"total": 0.0},
+                    "error": {
+                        "code": "invalid_arguments",
+                        "exit_code": EXIT_ARG_ERROR,
+                        "message": str(exc),
+                        "next_action": "Verify source path, --target, --poll-ms, --debounce-ms, and --max-cycles.",
+                    },
+                },
+                as_json,
+            )
+        finally:
+            if dw_transport is not None:
+                dw_transport.close()
+        if args.out:
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        if as_json:
+            sys.stdout.write(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
         return int(report["exit_code"])
 
     # Handle `watch-e2e` (reuses MdlHarness.push() + explicit transport selection)

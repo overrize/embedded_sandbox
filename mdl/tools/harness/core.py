@@ -380,6 +380,11 @@ class MdlHarness:
                 "arch": arch_info,
                 "abi_ver": raw.get("abi_ver"),
                 "firmware_build": raw.get("firmware_build"),
+                "app_elf_sha256": raw.get("app_elf_sha256"),
+                "safe_boot": raw.get("safe_boot"),
+                "auto_restore": raw.get("auto_restore"),
+                "persist_write": raw.get("persist_write"),
+                "named_unload_supported": raw.get("named_unload_supported"),
                 "uptime_ms": raw.get("uptime_ms"),
                 "max_slots": raw.get("max_slots"),
                 "active_slots": len(modules),
@@ -892,6 +897,7 @@ class MdlHarness:
         extra_mem: dict[str, int] | None = None,
         one_shot: bool = False,
         completion_marker: str | None = None,
+        pre_transfer_hook: Any | None = None,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         dev = self._require_transport("push", t0)
@@ -1015,6 +1021,32 @@ class MdlHarness:
             if pre_insp and pre_insp["ok"]
             else None
         )
+
+        # Optional caller pre-transfer safety gate (e.g., continuous watch identity/ownership check).
+        # Runs strictly BEFORE dev.push() sends any bytes to the device.
+        if pre_transfer_hook is not None and pre_insp is not None and pre_insp.get("ok"):
+            hook_verdict = pre_transfer_hook(pre_insp["data"], mod_name)
+            if hook_verdict is not None:
+                h_ok, h_code, h_msg = hook_verdict
+                if not h_ok:
+                    fail_timing = {
+                        "check": chk_t.get("total", 0.0),
+                        "total": _ms(time.perf_counter() - t0),
+                    }
+                    if pre_inspect_ms is not None:
+                        fail_timing["pre_inspect"] = pre_inspect_ms
+                    for k in ("prepare", "dict_encode", "toolchain_probe", "mock_host", "compile", "link", "pack"):
+                        if k in chk_t:
+                            fail_timing[k] = chk_t[k]
+                    return _err_resp(
+                        "push",
+                        code=str(h_code),
+                        message=str(h_msg),
+                        next_action="Inspect target device identity, ownership, and persisted store before retrying.",
+                        exit_code=EXIT_CONFLICT_ERROR if "ownership" in str(h_code) else EXIT_DEVICE_ERROR,
+                        timing_ms=fail_timing,
+                        details={"device_send_attempted": False, "safety_gate_blocked": True},
+                    )
 
         def _base_stage_timing() -> dict[str, float]:
             t_out: dict[str, float] = {
@@ -1319,8 +1351,11 @@ class MdlHarness:
                 "image_bytes": len(image_bytes),
                 "dict_meta_size_bytes": len(dict_meta_bytes),
                 "manifest": chk["data"]["manifest"],
+                "device": insp["data"]["device"],
                 "module": verified_mod,
                 "readback_verified": readback_verified,
+                "persisted_modules": insp["data"].get("persisted_modules"),
+                "persisted_modules_reported": insp["data"].get("persisted_modules_reported"),
                 "memory": insp["data"]["memory"],
                 "verified": True,
             },

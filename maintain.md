@@ -642,6 +642,11 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-19 antigravity（K5.9-O ESP32-S31 开发者日常连续保存热更新命令）
+
+- **新增面向开发者的连续 watch 命令（`docs/mdl_audit.md` §59）**：保留现有 ARM `mdl/tools/watch.py` 与既有 `watch-e2e`/K5.9-N 实验入口不动，基于现有 Harness 新增 `mdl/tools/harness/watch_dev.py` 并接入 `python -m mdl.tools.harness watch <module.c> --port COM7`（默认 `esp32s31`、`921600`、`run_mock=True`、RAM-only `persist=False`，保留 `--max-cycles` 限轮入口），并在 `transport.py`/`core.py` 增量透传设备身份/SAFE_BOOT 字段与 `pre_transfer_hook` 预发送门控。
+- **核心保障与离线验证**：绝不修改用户源码；支持原子替换、相同 SHA256 去重、构建中多次保存合并且不漏最新版；语法错/`mock_host` 失败 0 发包保留上版并继续等修复；串口结果不明或目标身份/复位/槽位所有权/持久化冲突/邻居异动/改模块名时立即安全停止（禁擦写/禁复位/禁卸载他人）；真实 CLI `--mock` 跑通 `mock_host` + RV32 交叉构建；新增 `mdl/tools/harness/test_k5_9o_dev_watch.py` **6/6 PASS**，全量 Python 回归 **188/188 PASS**（25 套件）；真机 `COM7` 连续热更新未执行。
+
 ### 2026-12-19 antigravity（K5.9-N1 固定 2s 原始耗时门槛加固与前轮实板有效结果补录）
 
 - **补录前轮 `31de97e` 实板默认 `2000 ms` 有效结果并返修时间门槛（`docs/mdl_audit.md` §58）**：记录 ESP32-S31 `SAFE_BOOT`（`de28a8063aaf766a`）20 轮自动保存/4 种逻辑/真实 `mock_host`+编译+推送+挑战校验全过（保存至正确应答 `p50=636.5285 / p95=663.86325 / max=676.408 ms`、零漂移、空槽、三原应用 CRC 未变）；修改 `mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_watch_exec_e2e.py`，所有 2s 命名字段（`within_2s_budget`/`cycles_under_2s`/`all_cycles_under_2s`）及 HIL 结论强制基于未四舍五入原始耗时 `save_to_verified_answer_raw_ms` 严格 `< 2000.0 ms`，自定义预算另列为 `custom_budget_ms`/`within_custom_budget`/`cycles_within_custom_budget`/`all_cycles_within_custom_budget` 且 API/CLI 均在开串口前拒绝非有限值与非正数，不可放宽固定验收。

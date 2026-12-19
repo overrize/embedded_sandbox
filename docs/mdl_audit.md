@@ -1269,3 +1269,36 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   - 全量 Harness Python 离线回归：**182/182 PASS**（24 套件）。
 - **未验证项**：
   - **`K59N1_POST_FIX_NOT_RERUN_ON_BOARD`**：本轮严格离线未打开设备、未对修改后的 `run_hil_watch_exec_e2e.py` 重新执行真机复测；上述实板 20 轮有效结果对应前轮 `31de97e` 默认 `2000 ms` 运行，且外部双解释器实板基线仍未采集。
+
+---
+
+## 59. K5.9-O 面向开发者的 ESP32-S31 日常连续保存热更新命令（2026-12-19）
+
+- **前轮 K5.9-N1 复核补录（`506b751`）**：Codex 复核 **ACCEPTED**。
+- **K5.9-O 目标与范围边界**：
+  - 既有 ARM `mdl/tools/watch.py` 与 `save_to_effective.py` / `run_hil_watch_exec_e2e.py` 保持完全不动；不修改任何固件。
+  - 基于现有 Harness（`MdlHarness.push()` / `SerialDeviceTransport` / `DictCodec`），为 ESP32-S31 新增一条面向日常开发的连续保存热更新命令：`python -m mdl.tools.harness watch <module.c> --port COM7`。
+- **核心改动清单**：
+  1. **Harness 设备态字段透传与预发送门控钩子**（[transport.py](../mdl/tools/harness/transport.py)、[core.py](../mdl/tools/harness/core.py)）：`SerialDeviceTransport.inspect()` 补充透传 `safe_boot`/`auto_restore`/`persist_write`；`MdlHarness.inspect()` 透传 `app_elf_sha256`/`safe_boot`/`persist_write`/`named_unload_supported`；`MdlHarness.push()` 新增向后兼容可选 `pre_transfer_hook`（严格位于本地 `check()` 之后、发送任何 MDLC 字节之前）并附带回读 `device`/`persisted_modules`，零二次编译、零多余串口往返。
+  2. **连续开发 watch 引擎**（[watch_dev.py](../mdl/tools/harness/watch_dev.py)）与 **CLI 入口**（[cli.py](../mdl/tools/harness/cli.py)）：
+     - **监听真实用户 `module.c` 至 `Ctrl+C`（亦保留 `--max-cycles N` 限轮测试入口）**：默认 `target=esp32s31`、`baud=921600`、`run_mock=True`、`persist=False`（RAM-only），绝不修改用户源码；全会话复用单一串口句柄并在 `finally` 释放。
+     - **原子替换、去重与构建中防漏**：容忍编辑器 `tmp -> os.replace` 瞬态读写与去抖；对相同 SHA256 的重复保存输出 `skipped_duplicate` 且零编译零串口；构建/推送期间若发生多次保存，自动合并中间版本并立即触发最新版本的跟进构建，不漏最后一版。
+     - **可恢复 vs 致命安全停止分层**：语法错 / 编译链接打包错 / `mock_host` 失败发送 0 字节、输出 `build_or_mock_failed`、保留板端上一有效版本并继续等待修复；一旦出现串口 `outcome_unknown` / 超时 / 断连 / CRC 不一致、目标身份漂移（`arch`/`abi`/`firmware_build`/`app_elf_sha256`）、意外复位（`uptime_ms` 回退）、持久化 `mdl_store` 或邻居模块异动、槽位所有权丢失、与持久化应用同名冲突、或监听中修改 `MDL_MODULE_NAME()`，立即 fail-closed **安全停止**（非零退出码，禁止盲目重试、禁止擦写 Flash、禁止复位、禁止卸载他人模块）；支持 `--unload-on-exit` 在正常 `Ctrl+C` 退出时仅按名 RAM 卸载自身模块；支持 `--event-log <jsonl>` 与 `--json` 结构化诊断输出。
+- **供 Codex 实板验收使用的命令（本轮未执行，未碰 COM7）**：
+  ```powershell
+  # 日常连续保存热更新（Ctrl+C 退出；可选 --unload-on-exit 仅按名卸载自身 RAM 模块）
+  python -m mdl.tools.harness watch <path\to\dev_module.c> --port COM7 --baud 921600 `
+    --require-safe-boot --expected-elf-sha256 de28a8063aaf766a `
+    --event-log <ISOLATED_OUT_DIR>\watch_events.jsonl
+
+  # 限轮实板验收模式（例如完成 好 -> 坏 -> 修复 共 3 轮后自动退出并仅按名卸载自身）
+  python -m mdl.tools.harness watch <path\to\temp_module.c> --port COM7 --baud 921600 `
+    --require-safe-boot --expected-elf-sha256 de28a8063aaf766a `
+    --max-cycles 3 --unload-on-exit --out <ISOLATED_OUT_DIR>\watch_summary.json
+  ```
+- **离线验证结果（`BUILD_PASS` / `MOCK_PASS`）**：
+  - **真实 CLI + `mock_host` + RV32 交叉编译打包离线验证（`BUILD_PASS`）**：`python -m mdl.tools.harness watch mdl/tests/modules/live_exec_probe/module.c --mock --max-cycles 1` 通过（`crc=0xE9AF7F5C RUNNING (RAM)`，`total=495.347 ms`，其中 `mock_host=197.245 ms`、`compile_pack=253.504 ms`）。
+  - **专项离线回归（`MOCK_PASS`）**：新增 [test_k5_9o_dev_watch.py](../mdl/tools/harness/test_k5_9o_dev_watch.py) **6/6 PASS**（覆盖真实临时 `module.c` + 模拟 ESP32-S31 单串口 MDLC 帧下的“好 → 重复保存去重 → 语法错 0 字节保留上版 → `mock_host` 失败 0 字节保留上版 → 原子替换修复”、构建中快速多存不漏最新版、`Ctrl+C` 干净退出与可选仅按名卸载自身、9 类串口不明/身份/复位/所有权/持久化冲突安全停止、CLI 默认 921600 门控与 `--mock` 实跑、以及零 `persist=True`/`--forget` 与旧 ARM `watch.py` 未改动检查）。
+  - 全量 Harness Python 离线回归：**188/188 PASS**（25 套件）。
+- **未验证项**：
+  - **`HIL_DEV_WATCH_NOT_RUN_ON_BOARD`**：本轮严格离线未打开 `COM7`，尚未在真实 ESP32-S31 `SAFE_BOOT` 板上实测 `python -m mdl.tools.harness watch` 连续热更新与 `Ctrl+C` 流程，待 Codex 使用上述命令上板验收。
