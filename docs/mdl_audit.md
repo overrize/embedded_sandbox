@@ -1387,3 +1387,34 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   ```
 - **未验证项**：
   - **`HIL_SVC_CONCURRENCY_NOT_RUN_ON_BOARD`**：本轮严格离线未打开 `COM7`，3 个 RV32 模块在真实 ESP32-S31 `SAFE_BOOT`（`de28a8063aaf766a`）上的并发重叠排队、真实 GPTimer 触发与逆序清理归零尚未实板运行；L2 watchdog hang / 外部 GPIO、L3 破坏性注入与实板 LuatOS / MicroPython K01 基线仍未执行。
+
+---
+
+## 64. K5.9-Q1 实板多路 GPTimer 回调上下文缺陷修复与隔离 SAFE_BOOT 离线验证（2026-12-19）
+
+- **前轮 K5.9-Q 实板复核暴露的真机缺陷（`4ab696c`，`.agents/hil/k59q/svc_conc_20261219T054409Z_dcedf733`）**：
+  - 实板 `ESP32-S31 SAFE_BOOT`（`de28a8063aaf766a`，COM7）执行 `run_hil_svc_concurrency.py --calls 8`（默认 `yield_ms=30`、`period_ms=35`）：Consumer A（`route_id=0`）`arm` 成功，Consumer B（`route_id=1`）`arm` 失败并报 `gptimer_register_event_callbacks(276): user context not in internal RAM`、`attach_timer failed`、`cmd_ret=-2`，**无并发通过结论**；随后 3 个测试模块均具名卸载成功，实查空槽、空服务、`rpc_pool.in_use=0`、无延迟回收、3 个原持久化应用 CRC 未变。
+  - **根因**：[mdl_irq_esp.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_irq_esp.c) 旧实现将整数 `route_id` 强转为指针 `(void *)(intptr_t)route_id` 传给 `gptimer_register_event_callbacks()`（且 GPIO 同理）。在 `CONFIG_GPTIMER_ISR_CACHE_SAFE=y` 下，ESP-IDF `esp_driver_gptimer/src/gptimer.c:275-277` 对非空 `user_data` 强制校验 `esp_ptr_internal(user_data)`：`route_id=0` 强转为 `NULL` 侥幸跳过校验，而 `route_id=1` 强转为 `(void *)0x1` 非内部 RAM 立即被 IDF 拒绝。同时旧 `hw_arm_timer()` 在 `gptimer_enable()` 成功后若 `gptimer_start()` 失败直接 `gptimer_del_timer()`（违反 IDF `GPTIMER_FSM_INIT` 删定时器约束）会造成硬件定时器泄漏；旧 [mdl_irq_router.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_irq_router.c) 在 `detach`/`on_inst_reclaim` 拆机窗口将 `active=false` 后立即解锁，缺少 `disarming` 占位保护。
+- **K5.9-Q1 离线内核修复（不关闭 `CONFIG_GPTIMER_ISR_CACHE_SAFE`、不绕过 IDF 校验、保留双消费者验收强度）**：
+  1. 新增 [mdl_irq_timer.h](../mdl/tests/hil/esp32s31_kernel/main/mdl_irq_timer.h) 与 [mdl_irq_timer.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_irq_timer.c)（纳入 [CMakeLists.txt](../mdl/tests/hil/esp32s31_kernel/main/CMakeLists.txt)）：实现每路独立上下文管理（`mdl_irq_timer_ctx_t`：`magic=0x4D544358`、`route_id`、`generation`、`volatile bool active`）、IRAM-safe 上下文校验与 `route_id` 读取（`mdl_irq_timer_isr_extract_route()`）、以及严格按 IDF GPTimer FSM 逆序回滚（`stop -> disable -> unregister_cb -> del_timer`）的部分启动失败清理与注销生命周期。
+  2. 更新 [mdl_irq_esp.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_irq_esp.c)：使用显式非零初始化的 `DRAM_ATTR` 静态内部 DRAM 数组 `s_timer_ctxs[MDL_IRQ_MAX_ROUTES]` 与 `s_gpio_ctxs[MDL_IRQ_MAX_ROUTES]`，彻底移除全部 `(void *)(intptr_t)route_id` 强转；所有路由（含 `route_id=0`）均传入稳定独立的非空内部 DRAM 指针，GPTimer 与 GPIO Top-Half ISR 均通过 `mdl_irq_timer_isr_extract_route()` 安全校验后读取真实 `route_id`。
+  3. 更新 [mdl_irq_router.c](../mdl/tests/hil/esp32s31_kernel/main/mdl_irq_router.c)：为 `irq_route_t` 增加 `disarming` 状态位，`detach`/`on_inst_reclaim` 拆机期间立即置 `active=false`（停收 ISR）并置 `disarming=true`（阻止 `alloc_route_slot()`/`route_conflict()` 在硬件未拆完前抢占复用到同一槽位/引脚），拆机清零后才允许复用。
+- **离线验证结果（`BUILD_PASS` / `MOCK_PASS`，未碰设备）**：
+  - **新增主机 C 回归（[test_k5_9q1_gptimer_ctx.c](../mdl/tests/hil/esp32s31_kernel/host_tests/test_k5_9q1_gptimer_ctx.c)）**：`-Wall -Wextra -Werror -std=c11` 编译运行 **4/4 suites ALL PASS**（模拟 IDF `esp_ptr_internal` + 非空强检拒收 `NULL`/`0x1`/栈指针；两路与三路独立并发回调零串扰；`new`/`register_cb`/`set_alarm`/`enable`/`start` 全部 5 阶段注入失败并强制断言 `del_timer` 仅在 `FSM_INIT` 调用与零泄漏；卸载后迟到 ISR 拒收、`stop` 中重入 `attach_timer` 触发 `disarming` 防抢占、卸载后 `route 0` 递增 `generation` 干净复用）。
+  - **既有 IRQ 主机 C 回归**：`test_k3_irq_router.c`（4/4 PASS）、`test_k5_4_irq_lifecycle.c`（3/3 PASS）、`test_k5_6c_irq_bus_reliability.c`（ALL PASS）。
+  - **K5.9 Python 回归**：`test_k5_9*.py` **79/79 PASS**（`38.241s`，含 `test_k5_9q_svc_concurrency.py` **6/6 PASS**，双消费者验收脚本强度未削弱）。
+  - **隔离目录 `SAFE_BOOT` 离线构建与 `.map`/ELF 符号核查（`BUILD_PASS`）**：
+    - 隔离构建目录：`C:\Users\51771\AppData\Local\Temp\esp32s31_kernel_safe_boot_k59q1`（带 `-D SDKCONFIG=<isolated>/sdkconfig`）。
+    - 配置核对：`CONFIG_GPTIMER_ISR_CACHE_SAFE=y`、`CONFIG_MDL_SAFE_BOOT=y`、`# CONFIG_MDL_AUTO_RESTORE is not set`、`# CONFIG_MDL_PERSIST_WRITE is not set`。
+    - 固件体积与哈希：`esp32s31_kernel.bin` = `286,816 B`（`0x46060`，`280.09 KiB`，SHA256 `910a243ad994c47afca77f561ab3d67b005b23096910865d2be848b471005cab`）；`esp32s31_kernel.elf` = `6,685,752 B`（SHA256 `9a37dfb0c1300a38860f73fccfb23b182c82c686a787545ebc4015dddd1f8407`，前 16 位 `9a37dfb0c1300a38`）。
+    - `.map` / ELF 内部 SRAM 区间核查（`sram_seg: 0x2f000000..0x2f07afc0`）：
+      - `s_timer_ctxs`: `0x2f00eab8`（`0x100` B，`.dram0.data` / `.dram1.0`，内部 DRAM）
+      - `s_gpio_ctxs`: `0x2f00e9b8`（`0x100` B，`.dram0.data` / `.dram1.1`，内部 DRAM）
+      - `timer_top_half_isr`: `0x2f00257c`（`0x2a` B，`.iram0.text` / `.iram1.4`，内部 IRAM）
+      - `gpio_top_half_isr`: `0x2f0025a6`（`0x48` B，`.iram0.text` / `.iram1.3`，内部 IRAM）
+      - `mdl_irq_timer_isr_extract_route`: `0x2f002822`（`0x38` B，`.iram0.text` / `.iram1.0`，内部 IRAM）
+      - `mdl_irq_router_top_half_isr`: `0x2f002788`（`0x9a` B，`.iram0.text` / `.iram1.1`，内部 IRAM）
+      - `wake_bh_from_isr`: `0x2f00253c`（`0x40` B，`.iram0.text` / `.iram1.2`，内部 IRAM）
+    - **既有已刷写固件与配置零破坏确认**：`build_safe_boot/esp32s31_kernel.bin`（`b00b114c8f69c847a83117c23bc413fc5fc34919bae28ba7bcbbb61a96edf7b0`）、`build_safe_boot/esp32s31_kernel.elf`（`de28a8063aaf766a61d9071fc923747ad350a404e4e037fa0bdfad7bc377daa0`）与 `mdl/tests/hil/esp32s31_kernel/sdkconfig`（`4af08a42fe5a42793c3db710da6e5b184d39c1905750f85fe72c1c76ace9488b`）前后 SHA256 完全一致。
+- **未验证项**：
+  - **`HIL_K59Q1_FIRMWARE_NOT_FLASHED_AND_NOT_RUN_ON_BOARD`**：本轮严格离线未连接 `COM7`、未刷写新固件，板端仍运行旧 `SAFE_BOOT`（`de28a8063aaf766a`）；修复后的多路 GPTimer 与 K5.9-Q 双消费者服务总线并发重叠需在获得刷写授权、刷入新 `SAFE_BOOT`（或正式重编产出）后上板实测验证。L2 watchdog hang / 外部 GPIO、L3 破坏性注入与实板 LuatOS / MicroPython K01 基线仍未执行。

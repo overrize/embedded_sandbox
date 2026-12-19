@@ -12,6 +12,7 @@ idf_component_register(
         "mdl_wq_lifecycle.c"
         "mdl_reclaim_mgr.c"
         "mdl_irq_router.c"
+        "mdl_irq_timer.c"
         "mdl_irq_esp.c"
         "mdl_bus_tx.c"
         "mdl_bus_esp.c"

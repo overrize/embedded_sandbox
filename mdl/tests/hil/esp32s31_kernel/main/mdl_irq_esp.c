@@ -12,6 +12,7 @@
 #include "freertos/task.h"
 #include "mdl_format.h"
 #include "mdl_irq_router.h"
+#include "mdl_irq_timer.h"
 #include "mdl_kernel_rt.h"
 
 /* Whitelisted board GPIO mapping (identical to mdl_kernel_rt.c, device-agnostic) */
@@ -21,7 +22,18 @@ static const bool s_wl_hard_owned[] = {false, false, false, false, false, true, 
 
 static TaskHandle_t s_bh_task = NULL;
 static bool s_gpio_isr_service_installed = false;
-static gptimer_handle_t s_timers[MDL_IRQ_MAX_ROUTES];
+/*
+ * K5.9-Q1: Stable, non-NULL, per-route internal DRAM callback contexts.
+ * Non-zero static initializer places both tables explicitly in `.dram1` -> `.dram0.data`
+ * (internal DRAM), satisfying ESP-IDF `CONFIG_GPTIMER_ISR_CACHE_SAFE=y` `esp_ptr_internal()`.
+ */
+static DRAM_ATTR mdl_irq_timer_ctx_t s_timer_ctxs[MDL_IRQ_MAX_ROUTES] = {
+    {.magic = MDL_IRQ_TIMER_CTX_MAGIC, .route_id = 0, .generation = 0u, .active = false},
+};
+static DRAM_ATTR mdl_irq_timer_ctx_t s_gpio_ctxs[MDL_IRQ_MAX_ROUTES] = {
+    {.magic = MDL_IRQ_TIMER_CTX_MAGIC, .route_id = 0, .generation = 0u, .active = false},
+};
+static mdl_irq_timer_mgr_t s_timer_mgr;
 static volatile int s_gdma_route_map[4] = {-1, -1, -1, -1};
 static volatile int s_rmt_tx_route_map[4] = {-1, -1, -1, -1};
 static int s_route_gpio_num[MDL_IRQ_MAX_ROUTES];
@@ -57,8 +69,10 @@ static void wake_bh_from_task(int route_id, mdl_inst_id_t owner_inst, void *ctx)
 /* GPIO ISR (void signature -> must yield explicitly if hpw == true). */
 static void IRAM_ATTR gpio_top_half_isr(void *arg)
 {
-    int route_id = (int)(intptr_t)arg;
-    if (route_id < 0 || route_id >= MDL_IRQ_MAX_ROUTES) return;
+    int route_id = -1;
+    if (!mdl_irq_timer_isr_extract_route(arg, &route_id)) {
+        return;
+    }
     int gnum = s_route_gpio_num[route_id];
     uint32_t level = (uint32_t)gpio_get_level((gpio_num_t)gnum);
     uint32_t ts_us = (uint32_t)esp_timer_get_time();
@@ -75,7 +89,10 @@ static bool IRAM_ATTR timer_top_half_isr(gptimer_handle_t timer,
                                          void *user_ctx)
 {
     (void)timer; (void)edata;
-    int route_id = (int)(intptr_t)user_ctx;
+    int route_id = -1;
+    if (!mdl_irq_timer_isr_extract_route(user_ctx, &route_id)) {
+        return false;
+    }
     uint32_t ts_us = (uint32_t)esp_timer_get_time();
     bool hpw = false;
     (void)mdl_irq_router_top_half_isr(route_id, ts_us, 1u, &hpw);
@@ -151,7 +168,14 @@ static int hw_arm_gpio(int route_id, int pin_idx, uint8_t edge, void *ctx)
     };
     if (gpio_config(&cfg) != ESP_OK) return -1;
     s_route_gpio_num[route_id] = (int)g;
-    if (gpio_isr_handler_add(g, gpio_top_half_isr, (void *)(intptr_t)route_id) != ESP_OK) {
+    s_gpio_ctxs[route_id].magic = MDL_IRQ_TIMER_CTX_MAGIC;
+    s_gpio_ctxs[route_id].route_id = route_id;
+    s_gpio_ctxs[route_id].generation++;
+    s_gpio_ctxs[route_id].active = true;
+    if (gpio_isr_handler_add(g, gpio_top_half_isr, &s_gpio_ctxs[route_id]) != ESP_OK) {
+        s_gpio_ctxs[route_id].active = false;
+        s_gpio_ctxs[route_id].generation++;
+        (void)gpio_set_intr_type(g, GPIO_INTR_DISABLE);
         return -1;
     }
     return 0;
@@ -159,53 +183,103 @@ static int hw_arm_gpio(int route_id, int pin_idx, uint8_t edge, void *ctx)
 
 static void hw_disarm_gpio(int route_id, int pin_idx, void *ctx)
 {
-    (void)route_id; (void)ctx;
+    (void)ctx;
+    if (route_id >= 0 && route_id < MDL_IRQ_MAX_ROUTES) {
+        s_gpio_ctxs[route_id].active = false;
+        s_gpio_ctxs[route_id].generation++;
+    }
     if (pin_idx < 0 || pin_idx >= WL_GPIO_COUNT || s_wl_hard_owned[pin_idx]) return;
     gpio_num_t g = (gpio_num_t)s_wl_gpio_num[pin_idx];
     gpio_set_intr_type(g, GPIO_INTR_DISABLE);
     gpio_isr_handler_remove(g);
 }
 
-static int hw_arm_timer(int route_id, uint32_t period_us, void *ctx)
+/* ---- ESP-IDF GPTimer HAL adapters for mdl_irq_timer_mgr_t ---- */
+
+static void *esp_gptimer_new(uint32_t resolution_hz, void *hal_ctx)
 {
-    (void)ctx;
-    if (route_id < 0 || route_id >= MDL_IRQ_MAX_ROUTES || s_timers[route_id] != NULL) return -1;
+    (void)hal_ctx;
     gptimer_handle_t t = NULL;
     gptimer_config_t cfg = {
         .clk_src = GPTIMER_CLK_SRC_DEFAULT,
         .direction = GPTIMER_COUNT_UP,
-        .resolution_hz = 1000000,
+        .resolution_hz = resolution_hz,
     };
-    if (gptimer_new_timer(&cfg, &t) != ESP_OK) return -1;
-    gptimer_event_callbacks_t cbs = {.on_alarm = timer_top_half_isr};
-    if (gptimer_register_event_callbacks(t, &cbs, (void *)(intptr_t)route_id) != ESP_OK) {
-        gptimer_del_timer(t);
-        return -1;
+    if (gptimer_new_timer(&cfg, &t) != ESP_OK) {
+        return NULL;
     }
+    return (void *)t;
+}
+
+static int esp_gptimer_register_cb(void *timer_handle, void *user_ctx, void *hal_ctx)
+{
+    (void)hal_ctx;
+    gptimer_event_callbacks_t cbs = {.on_alarm = timer_top_half_isr};
+    return (gptimer_register_event_callbacks((gptimer_handle_t)timer_handle, &cbs, user_ctx) == ESP_OK)
+               ? 0
+               : -1;
+}
+
+static int esp_gptimer_unregister_cb(void *timer_handle, void *hal_ctx)
+{
+    (void)hal_ctx;
+    gptimer_event_callbacks_t null_cbs = {.on_alarm = NULL};
+    return (gptimer_register_event_callbacks((gptimer_handle_t)timer_handle, &null_cbs, NULL) == ESP_OK)
+               ? 0
+               : -1;
+}
+
+static int esp_gptimer_set_alarm(void *timer_handle, uint32_t period_us, void *hal_ctx)
+{
+    (void)hal_ctx;
     gptimer_alarm_config_t alarm = {
         .alarm_count = period_us,
         .reload_count = 0,
         .flags.auto_reload_on_alarm = true,
     };
-    if (gptimer_set_alarm_action(t, &alarm) != ESP_OK ||
-        gptimer_enable(t) != ESP_OK ||
-        gptimer_start(t) != ESP_OK) {
-        gptimer_del_timer(t);
-        return -1;
-    }
-    s_timers[route_id] = t;
-    return 0;
+    return (gptimer_set_alarm_action((gptimer_handle_t)timer_handle, &alarm) == ESP_OK) ? 0 : -1;
+}
+
+static int esp_gptimer_enable(void *timer_handle, void *hal_ctx)
+{
+    (void)hal_ctx;
+    return (gptimer_enable((gptimer_handle_t)timer_handle) == ESP_OK) ? 0 : -1;
+}
+
+static int esp_gptimer_start(void *timer_handle, void *hal_ctx)
+{
+    (void)hal_ctx;
+    return (gptimer_start((gptimer_handle_t)timer_handle) == ESP_OK) ? 0 : -1;
+}
+
+static int esp_gptimer_stop(void *timer_handle, void *hal_ctx)
+{
+    (void)hal_ctx;
+    return (gptimer_stop((gptimer_handle_t)timer_handle) == ESP_OK) ? 0 : -1;
+}
+
+static int esp_gptimer_disable(void *timer_handle, void *hal_ctx)
+{
+    (void)hal_ctx;
+    return (gptimer_disable((gptimer_handle_t)timer_handle) == ESP_OK) ? 0 : -1;
+}
+
+static int esp_gptimer_del(void *timer_handle, void *hal_ctx)
+{
+    (void)hal_ctx;
+    return (gptimer_del_timer((gptimer_handle_t)timer_handle) == ESP_OK) ? 0 : -1;
+}
+
+static int hw_arm_timer(int route_id, uint32_t period_us, void *ctx)
+{
+    (void)ctx;
+    return mdl_irq_timer_arm(&s_timer_mgr, route_id, period_us);
 }
 
 static void hw_disarm_timer(int route_id, void *ctx)
 {
     (void)ctx;
-    if (route_id < 0 || route_id >= MDL_IRQ_MAX_ROUTES || s_timers[route_id] == NULL) return;
-    gptimer_handle_t t = s_timers[route_id];
-    s_timers[route_id] = NULL;
-    gptimer_stop(t);
-    gptimer_disable(t);
-    gptimer_del_timer(t);
+    mdl_irq_timer_disarm(&s_timer_mgr, route_id);
 }
 
 static int hw_arm_dma(int route_id, uint8_t dma_ch, void *ctx)
@@ -316,7 +390,25 @@ static const mdl_irq_api_t s_irq_api = {
 
 void mdl_irq_esp_init(void)
 {
-    memset(s_timers, 0, sizeof(s_timers));
+    for (int i = 0; i < MDL_IRQ_MAX_ROUTES; i++) {
+        s_gpio_ctxs[i].magic = MDL_IRQ_TIMER_CTX_MAGIC;
+        s_gpio_ctxs[i].route_id = i;
+        s_gpio_ctxs[i].generation = 0u;
+        s_gpio_ctxs[i].active = false;
+    }
+    mdl_irq_timer_hal_t timer_hal = {
+        .new_timer     = esp_gptimer_new,
+        .register_cb   = esp_gptimer_register_cb,
+        .unregister_cb = esp_gptimer_unregister_cb,
+        .set_alarm     = esp_gptimer_set_alarm,
+        .enable        = esp_gptimer_enable,
+        .start         = esp_gptimer_start,
+        .stop          = esp_gptimer_stop,
+        .disable       = esp_gptimer_disable,
+        .del_timer     = esp_gptimer_del,
+        .hal_ctx       = NULL,
+    };
+    mdl_irq_timer_mgr_init(&s_timer_mgr, s_timer_ctxs, &timer_hal);
     for (int i = 0; i < 4; i++) {
         s_gdma_route_map[i] = -1;
         s_rmt_tx_route_map[i] = -1;

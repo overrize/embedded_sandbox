@@ -642,6 +642,11 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-19 antigravity（K5.9-Q1 修复多路 GPTimer 回调内部 DRAM 上下文与生命周期缺陷）
+
+- **记录 K5.9-Q 实板失败并修复多路 GPTimer 上下文与生命周期（`docs/mdl_audit.md` §64）**：记录 `4ab696c` 在实板 `de28a8063aaf766a` 上 A 路成功而 B 路因 `mdl_irq_esp.c` 将 `route_id=1` 强转为 `(void *)0x1` 触发 IDF `CONFIG_GPTIMER_ISR_CACHE_SAFE=1` `gptimer_register_event_callbacks(276): user context not in internal RAM` 失败（清理无残留、无并发通过结论）；不关闭 cache-safe、不改双消费者验收强度，新增 `mdl_irq_timer.h/.c` 并在 `mdl_irq_esp.c` 改用显式 `DRAM_ATTR` 每路独立上下文表 `s_timer_ctxs`/`s_gpio_ctxs` 与 IRAM-safe `mdl_irq_timer_isr_extract_route()`，补齐按 IDF FSM 逆序清理（`stop -> disable -> unregister_cb -> del_timer`）及 `mdl_irq_router.c` `disarming` 防拆机窗口抢占保护。
+- **离线验证**：新增主机 C 回归 `test_k5_9q1_gptimer_ctx.c`（4/4 PASS）+ 既有 IRQ C 回归（`test_k3`/`test_k5_4`/`test_k5_6c` 全过）+ K5.9 Python 回归全过；在隔离构建目录完成 `SAFE_BOOT` 离线构建（`286,816 B`，`CONFIG_GPTIMER_ISR_CACHE_SAFE=y`、`CONFIG_MDL_SAFE_BOOT=y`）并核验 `.map`/ELF 确认 `s_timer_ctxs`（`0x2f00eab8`, `.dram0.data`）、`s_gpio_ctxs`（`0x2f00e9b8`, `.dram0.data`）及全部 Top-Half ISR/提取函数均位于内部 SRAM，且仓库既有 `build_safe_boot` 与 `sdkconfig` SHA256 零变动；尚未刷写与上板复测。
+
 ### 2026-12-19 antigravity（K5.9-Q 核实服务总线并发：纠偏文档措辞与可逆 RAM 双消费者重叠验证套件）
 
 - **纠偏 `README.md` 措辞并补齐不改宿主的双消费者服务总线并发验证套件（`docs/mdl_audit.md` §63）**：记录前轮 K5.9-P1（`e238653`）验收通过，率先修正 `mdl/tools/harness/README.md` §1.1 将 K5.9-J 串行 40 次 RPC（`hwm=1`）错称为“RPC 并发压力”的表述；在不修改 ESP32-S31 `SAFE_BOOT` ABI v10 宿主固件、零外设、无忙等、无故障注入约束下，新增 3 个纯计算可逆 RAM RV32 模块（`svc_conc_prov` `0x9EABD1A1` 1680B、`svc_conc_a` `0xBAFFC7C6` 4334B、`svc_conc_b` `0xF4FE7C8C` 4334B）及单串口 `mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_svc_concurrency.py`（补齐 `hil_common.py` Tier-1 完成判据），以本次运行真实区间重叠与严格在途排队重叠（`strict_in_flight_queue_overlaps >= 1`、`interval_overlap_pairs >= 2`、`recomputed_switches >= 2`、全部 `2*N` 归属/双射校验）作为并发硬判据，明确拒绝采信历史 `rpc_pool.hwm` 或孤立 `rpc_pool.total`，沿用 K5.9-J L1/空槽/只读/存储与逆序具名清理归零门控。

@@ -22,6 +22,7 @@ static portMUX_TYPE s_irq_mux = portMUX_INITIALIZER_UNLOCKED;
 
 typedef struct {
     bool                   active;
+    bool                   disarming;
     mdl_inst_id_t          owner_inst;
     mdl_irq_source_t       source;
     uint32_t               param;
@@ -57,7 +58,7 @@ static uint16_t clamp_depth(uint16_t d)
 static int alloc_route_slot(void)
 {
     for (int i = 0; i < MDL_IRQ_MAX_ROUTES; i++) {
-        if (!s_routes[i].active) return i;
+        if (!s_routes[i].active && !s_routes[i].disarming) return i;
     }
     return -1;
 }
@@ -66,7 +67,8 @@ static bool route_conflict(mdl_irq_source_t src, uint32_t param)
 {
     if (src == MDL_IRQ_SRC_TIMER) return false;
     for (int i = 0; i < MDL_IRQ_MAX_ROUTES; i++) {
-        if (s_routes[i].active && s_routes[i].source == src && s_routes[i].param == param) {
+        if ((s_routes[i].active || s_routes[i].disarming) &&
+            s_routes[i].source == src && s_routes[i].param == param) {
             return true;
         }
     }
@@ -230,6 +232,7 @@ int mdl_irq_router_detach(mdl_inst_id_t owner_inst, mdl_irq_handle_t handle)
     mdl_irq_source_t src = s_routes[handle].source;
     uint32_t param = s_routes[handle].param;
     s_routes[handle].active = false;
+    s_routes[handle].disarming = true;
     IRQ_UNLOCK();
 
     disarm_route_hw(handle, src, param);
@@ -391,11 +394,13 @@ void mdl_irq_router_on_inst_reclaim(mdl_inst_id_t inst)
         mdl_irq_source_t src = s_routes[i].source;
         uint32_t param = s_routes[i].param;
         if (match) {
-            /* Mark inactive immediately so any in-flight ISR rejects new pushes. */
-            s_routes[i].active = false;
-            s_routes[i].count  = 0u;
-            s_routes[i].head   = 0u;
-            s_routes[i].tail   = 0u;
+            /* Mark inactive immediately so any in-flight ISR rejects new pushes,
+             * and keep slot reserved (`disarming=true`) until hardware disarm finishes. */
+            s_routes[i].active    = false;
+            s_routes[i].disarming = true;
+            s_routes[i].count     = 0u;
+            s_routes[i].head      = 0u;
+            s_routes[i].tail      = 0u;
         }
         IRQ_UNLOCK();
 
