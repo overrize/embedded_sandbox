@@ -1320,3 +1320,23 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   - 全量 Harness Python 离线回归：**191/191 PASS**（25 套件）。
 - **未验证项与限制**：
   - **`K59O1_POST_FIX_NOT_RERUN_ON_BOARD`**：本轮严格离线未打开 `COM7`，上述真机结果来自前轮 `3ea5507`（`k59o_01`/`k59o_02`）；修复后在默认 Windows GBK 重定向下不加 `-X utf8` 的真机连续“好 → 坏 → 修复”、首次空槽抢占与卸载前复验尚未在真实 ESP32-S31 上重测。
+
+---
+
+## 61. K5.9-P ESP32-S31 RAM 热开发一页快速入门与 K5.9-O1 实板复核补录（2026-12-19）
+
+- **前轮 K5.9-O1 实板验收补录（`ade18ca`，据 Codex 复核记录）**：
+  - 独立离线单测 **9/9 PASS**；`--out`、`--mock-state`、`--event-log` 分别指向临时源码与硬链接 6 例均拒绝且源码不变。
+  - Codex 实板验收（`.agents/hil/k59o1_01`，默认 Windows 重定向不加 `-X utf8`，ESP32-S31 `SAFE_BOOT de28a8063aaf766a`）：`watch --require-safe-boot --require-empty-target-slot --max-cycles 3 --unload-on-exit`，首轮 `live_exec_probe` `0xE9AF7F5C` RUNNING，`#error` 坏轮未发包且无 GBK 编码异常，修复版 `0x4C5EA393` RUNNING，退出按名卸载成功，空槽，Bank 0 seq 3 三个原应用 CRC 不变。限轮正常退出已实板验证；`Ctrl+C` 与并发抢占仅离线验证（未在板上故意制造并发）。
+- **K5.9-P 快速入门文档交付（[mdl/tools/harness/README.md](../mdl/tools/harness/README.md)）**：
+  - 新增中文一页 **ESP32-S31 RAM 热开发快速入门**，以真实 CLI（`python -m mdl.tools.harness`）与已验证零外设模块 `mdl/tests/modules/live_exec_probe/module.c` 为准，提供可直接复制的 Windows PowerShell 流程：依赖与工具链检查、独立临时工作目录副本与防覆盖路径隔离、离线快速验证（无串口/无 `--synthetic`、真实 `mock_host` + RV32 构建与明确失败诊断）、只读核对设备 `SAFE_BOOT` 三标志与 ELF 身份、默认 `mock_host` + 安全门控连续 `watch`、观察错误拦截（0 发包保留上版）后修复、安全退出与资源归属复核；不默认刷写/擦除/持久化，并将既有模拟持久化示例明确标注为离线演示。
+  - 简列**已实测 / 仅离线 / 未覆盖**三态诚实边界，明确区分**日常工程命令**与**试验/基准/HIL 验收脚本**，并链接至本审计文档与 `maintain.md`。
+- **离线快速验证实跑结果（`BUILD_PASS` / `MOCK_PASS`，零串口、零 `--synthetic`）**：
+  - `targets --probe`：`esp32s31` `runnable=True`（`C:\esp-tools\tools\riscv32-esp-elf\esp-15.2.0_20251204\riscv32-esp-elf\bin\riscv32-esp-elf-gcc.exe`），`EXIT=0`。
+  - 正向 `check $ModFile --target esp32s31 --mock-run`：`[OK] check (476.251 ms) checked 'live_exec_probe' target=esp32s31 mode=real_toolchain`，`EXIT=0`。
+  - 正向 `watch $ModFile --mock --max-cycles 1`：`[OK] cycle=1 live_exec_probe crc=0xE9AF7F5C RUNNING (RAM) total=472.348ms mock=201.793ms build=234.791ms`，`EXIT=0`。
+  - 负向 `check $BadFile --target esp32s31 --mock-run`（追加 `#error K59P_DEMO_SYNTAX_FAIL`）：明确输出 `[ERROR] (mock_host_failed, exit=3): ... #error K59P_DEMO_SYNTAX_FAIL`，`EXIT=3`。
+  - 负向 `watch $BadFile --mock --max-cycles 1`：明确输出 `[KEEP-PREV] cycle=1 mock_host_failed: ... (0 bytes sent; previous crc=none preserved; waiting for fix)`，`pushes_ok=0 build_fails=1`，`EXIT=0`。
+  - `test_k5_9o_dev_watch.py`：**9/9 PASS**（快速复验无回归）。
+- **未验证项**：
+  - **`QUICKSTART_DOC_NOT_WALKED_ON_LIVE_COM7`**：本轮严格离线未打开 `COM7`，快速入门中的真机步进命令以已验收的 `ade18ca` 实板能力与 CLI 实现为准，未在本轮重新执行串口交互；`Ctrl+C` 与并发抢占仍仅离线验证，LuatOS / MicroPython 实板基线仍未采集。

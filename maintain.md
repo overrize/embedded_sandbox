@@ -642,6 +642,11 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-19 antigravity（K5.9-P ESP32-S31 RAM 热开发一页快速入门与 K5.9-O1 验收补录）
+
+- **补录 K5.9-O1（`ade18ca`）实板验收结果并重写 `mdl/tools/harness/README.md`（`docs/mdl_audit.md` §61）**：记录默认 Windows GBK 重定向不加 `-X utf8` 下 ESP32-S31 `SAFE_BOOT`（`de28a8063aaf766a`）3 轮 `watch`（好 `E9AF7F5C` → `#error` 0 发包 → 修复 `4C5EA393` RUNNING → 按名卸载、空槽、Bank 0 seq 3 三应用 CRC 不变）验收通过；在 `mdl/tools/harness/README.md` 顶部补充可直接复制的中文一页 ESP32-S31 RAM-only 热开发 PowerShell 流程（依赖检查、临时工作目录独立副本与防覆盖、无串口无 `--synthetic` 真实 `mock_host`+RV32 离线快验与明确失败诊断、只读核对设备与 ELF、默认 `mock` + 安全 `watch`、错→修与退出归属），单列已实测/仅离线/未覆盖边界并区分日常工程命令与试验/验收脚本、链接审计。
+- **离线实跑验证**：无串口、无 `--synthetic` 完整执行快速入门中的离线 5 步流（`targets --probe` `runnable=True`、正向 `check` `476.3 ms` `EXIT=0`、正向 `watch --mock --max-cycles 1` `crc=0xE9AF7F5C RUNNING (RAM)` `472.3 ms` `EXIT=0`、负向 `#error` `check` `mock_host_failed` `EXIT=3`、负向 `watch` `[KEEP-PREV]` 0 发包），`test_k5_9o_dev_watch.py` 9/9 PASS；未开设备未推送。
+
 ### 2026-12-19 antigravity（K5.9-O1 连续 watch GBK 安全输出、路径冲突拦截与全周期所有权复验）
 
 - **补录前轮 `3ea5507` 真机复核并关闭四类 watch 阻塞（`docs/mdl_audit.md` §60）**：记录 `k59o_01`（默认 GBK 重定向因 `U+2717` 触发 `UnicodeEncodeError` 被误报 `invalid_arguments`，旧版 `rev1 21501` 仍运行）与 `k59o_02`（`-X utf8` 实板跑通好→坏→修复 3 轮、`rev2 21143`、具名卸载、三原应用不变）；修改 `mdl/tools/harness/watch_dev.py` 与 `mdl/tools/harness/cli.py`，实现 GBK/重定向安全诊断输出与合法 JSON 回退、开串口/写文件前全别名路径冲突拦截（`--out`/`--event-log`/`--mock-state`/源码/目录/硬链接/大小写/相对路径），并在启动、首次发送前（防空槽抢占 `slot_preempted`）、每轮发送前、推送后及退出卸载前统一复验身份、`SAFE_BOOT` 三标志（`safe_boot`/`auto_restore`/`persist_write`）、单调 `uptime_ms`、存储、邻居与预期槽位/CRC 所有权，`Ctrl+C` 中断在途传输保守拒卸。
