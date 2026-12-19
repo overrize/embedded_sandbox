@@ -642,6 +642,14 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-19 antigravity（K5.9-K 独立动态 RMT TX 完成中断验证模块与可逆入口）
+
+- **补录 K5.9-J 离线复核与 COM7 实板阻塞记录（`docs/mdl_audit.md` §49）**：记录 `77ce0d0` 离线单测 7/7 通过、原 `ws2812_drv` 不计为 RMT 完成中断验证，以及 Codex 10:52 读 `COM7` 待机恢复后三次 `json` 返回空、未加载未复位、K5.9-J 尚无真机通过结论。
+- **补齐动态 RMT TX 完成中断可验证路径（零宿主/原驱动/L1/J 改动）**：
+  - 经 `build_safe_boot/esp32s31_kernel.map` 证实 `28cef87` 现役 `SAFE_BOOT` ABI 已暴露 `attach_rmt_tx_done`、`mdl_irq_esp_notify_rmt_tx_done_isr` 与 `pulse_tx(..., rmt_irq_ch=0)`。
+  - 新增独立最小 RV32 模块 `mdl/tests/modules/rmt_irq_probe/module.c`（`init` 仅挂 `attach_rmt_tx_done(0)` 零发波，仅显式 `rmt_probe tx [1..8]` 发 GPIO37 24-symbol 全零熄灯波形并在 `module_event()` 计数），真实 `riscv32-esp-elf-gcc` 离线构建通过（`3210 B`, CRC32 `0x72E71067`, `evt_off=392`, `res=1`）。
+  - 新增独立可逆验收入口 `mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_l2_rmt_irq.py`（沿用 J 同设备/固件/run L1、只读 `SAFE_BOOT`、空资源/存储与按名清理门控，多源互证同一路由真实 ISR、路由投递、槽事件、模块计数增量、零 `task/sim` 来源、零误报 GDMA 与卸载回收）及离线正反回归 `mdl/tools/harness/test_k5_9k_rmt_tx_irq.py`（**7/7 PASS**），全量 Python 回归 **154/154 PASS**；严格离线未碰设备（`HIL_L2_RMT_IRQ_NOT_RUN_ON_BOARD`），详见 `docs/mdl_audit.md` §50。
+
 ### 2026-12-19 antigravity（K5.9-J 独立可逆 L2 IRQ/RPC 验收入口与 Codex 真机千轮复核补录）
 
 - **补录 Codex K5.9-I 实板 RAM 1000 轮复核结果与局限（`docs/mdl_audit.md` §47）**：记录 `60b2965` 在 `COM7 SAFE_BOOT de28a8063aaf766a`（沿用 L1 `hil-20261218T172122Z-8c5c0f5f`）1000 轮 RAM `k01_bench`（100 trials/轮）1000/1000 PASS、0 失败、12/12 检查通过、加载 `p50/p95=232.986/278.851 ms`、整轮 `653.214/698.525 ms`（最大 `716.679 ms`）、41 检查点 7 项堆指标零漂移（`--max-heap-drift-bytes 0`）、三原应用 CRC 不变及本机 JSONL SHA256，并明确其仅代表该工作负载、不代表 L2/物理外设/跨运行时基准。

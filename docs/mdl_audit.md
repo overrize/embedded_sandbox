@@ -1027,3 +1027,48 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
 - **未验证项**：
   - **`HIL_L2_IRQ_RPC_NOT_RUN_ON_BOARD`**：本轮严格离线，未连接或操作 `COM7`、未在实板执行可逆 L2 IRQ/RPC，亦未触碰固件、旧应用、原 `run_hil_l2.py` 或 `.agents/`。
   - **结构性未验证边界**：`rmt_tx_hw_irq_route`（当前未改动的 `ws2812_drv.mdl` 走同步 `rmt_irq_ch=-1` 未挂 `attach_rmt_tx`）、`gdma_hw_irq_completion`（RMT 非 DMA 模式）、`gpio_hw_irq_route`、物理 RGB 色彩与触摸精度、L2 看门狗 hang 注入恢复及 L3 故障隔离恢复。
+
+---
+
+## 49. K5.9-J 离线复核与 COM7 实板阻塞记录补录（2026-12-19，据 Codex 复核记录）
+
+- **离线复核通过（`77ce0d0`）**：独立单测 **7/7 PASS**，复核 L1 门控、三模块白名单、`persist=False`、`touch_led` 严格判据与逆序具名卸载；确认原 `ws2812_drv` 未挂 `RMT_TX` 路由，不计为 RMT 完成中断验证。
+- **COM7 实板受阻（无真机通过结论）**：Codex 于 `10:52` 读取 `COM7`，CP210x 序列号匹配，但主机待机恢复后三次 `json` 查询均返回空，无法确认实时运行固件，未执行模块加载、未触发复位；**K5.9-J 尚无真机通过结论**。
+
+---
+
+## 50. K5.9-K 独立动态 RMT TX 完成中断验证模块与可逆入口（2026-12-19）
+
+- **现有 `SAFE_BOOT` ABI 可达性核查（零宿主改动）**：
+  - 核查已构建并刷入的 `28cef87` `SAFE_BOOT` 符号表 [esp32s31_kernel.map](../mdl/tests/hil/esp32s31_kernel/build_safe_boot/esp32s31_kernel.map) 与宿主源码：`mdl_irq_api_t.attach_rmt_tx_done`（`.text.api_attach_rmt_tx_done`、`mdl_irq_router_attach_rmt_tx @ 0x40011e2c`）、`mdl_irq_esp_notify_rmt_tx_done_isr @ 0x2f0025e2`（IRAM）、`mdl_bus_api_t.pulse_tx(..., rmt_irq_ch=0)` 与 `module_event()` 分发链路均已存在于现役 `SAFE_BOOT` ABI 中，100% 可达，无需改动宿主固件、原 `ws2812_drv` 或 L1/L2/J 脚本。
+- **独立最小 RV32 测试模块**：
+  - 新增 [mdl/tests/modules/rmt_irq_probe/module.c](../mdl/tests/modules/rmt_irq_probe/module.c)（`MDL_MODULE_NAME("rmt_irq_probe")`、`MDL_MODULE_COMMAND("rmt_probe")`、`MDL_MODULE_RESOURCES(MDL_RES_GPIO(0))`、`MDL_MODULE_EVENTS(8, 50)`）：
+    - `module_init()` 仅调用 `attach_rmt_tx_done(0, MDL_IRQ_BP_DROP_NEWEST, 8)`，**零波形发送**，提供加载后 `t0` 零触发基线。
+    - **仅在显式命令** `rmt_probe tx [1..8]` 时经 `pulse_tx` 发送有限 24-symbol 全零 WS2812B 熄灯波形（`R=0, G=0, B=0`，10 MHz 300ns/900ns + 320us 低电平锁存，`rmt_irq_ch=0`）。
+    - `module_event()` 仅对 `evt->source == MDL_EVT_SRC_RMT_TX_DONE && evt->id == 0` 递增模块下半部计数 `bh` 并记录 `syms`，其余事件记入 `bh_other`；只读命令 `rmt_probe stat` 输出 `route`/`tx_ok`/`tx_err`/`bh`/`bh_other`/`syms`/`isr`/`task`/`sim`/`deliv`/`drop`。
+- **独立可逆验证入口（零改动原驱动/宿主/L1/L2/J）**：
+  - 新增 [run_hil_l2_rmt_irq.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_l2_rmt_irq.py)（支持 `--build-only` 离线编译打包）：
+    - 沿用 J 的串口前失败关闭门控（同设备 MAC、同固件 `app_elf_sha256`、同 `run_id` 的 `mode="HIL"` L1 报告、L1 持久化快照、有界 `--tx-rounds` `1..32` 与 `verify_probe_mdl_binary` 强校验 `evt_off > 0`/`evt_queue_depth > 0`/`res_count >= 1`）及加载前只读 `SAFE_BOOT`/空槽/零 IRQ/`mdl_store` 门控。
+    - 仅允许 RAM-only（`persist=False`）加载 `rmt_irq_probe`；核验 `t0` 零触发基线后执行有界 `rmt_probe tx 1` 循环（首错即停），再跨 `irqs`、`rmt_probe stat` 与 `json` 严格互证：同一 `(route_id, slot, gen, param=0)` 下 `hw_isr_delta == fired_delta == router_deliv_delta == slot_events_delivered_delta == module_bh_delta == tx_rounds`、`task == 0`、`sim == 0`、`bh_other == 0`、`syms > 0`、零误报 `GDMA`（显式标 `UNVERIFIED_NON_DMA_PATH`）。
+    - 具名卸载 `rmt_irq_probe`（严禁空名全卸与 `--forget`），复核 `0 active IRQ routes`、空槽/服务/延迟回收、`uptime_ms` 单调、堆水位与 `mdl_store` CRC 不变；`MOCK` 产出 `MOCK_L2_RMT_IRQ_NOT_HIL` 绝不冒充 HIL。
+- **实板引脚与外设风险说明（ESP32-S31-Korvo-1_V1.0）**：
+  - 仅申请 `MDL_RES_GPIO(0)` = **GPIO37**（RMT TX 10 MHz 非 DMA），且仅在显式 `rmt_probe tx` 命令时发送 24-bit 全零熄灯波形（驱动板载 RGB LED 熄灭，无高电流点亮，无 I2C/SPI/UART/GDMA 活动）；卸载后关闭 RMT 通道、解绑 ISR 与路由并释放 GPIO37；UART0（GPIO58/59）、Flash/PSRAM 与只读 `mdl_store` 不受修改。
+- **获授权后可复现离线构建与真机命令（本轮严禁执行真机命令）**：
+  ```powershell
+  # 1. 离线构建并校验 RV32 模块（零串口）
+  python mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_l2_rmt_irq.py `
+    --build-only --modules-dir <RV32_MODULES_DIR>
+
+  # 2. 获授权且 COM7 恢复响应后执行可逆真机验收
+  python mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_l2_rmt_irq.py `
+    --port COM7 --baud 921600 --tx-rounds 8 --irq-wait-s 0.15 `
+    --run-id <L1_RUN_ID> --device-mac <DEVICE_MAC> --expected-elf-sha256 de28a8063aaf766a `
+    --modules-dir <RV32_MODULES_DIR> --evidence-dir <L1_EVIDENCE_DIR>
+  ```
+- **离线构建与测试结果（`RV32_MODULE_BUILD_PASS` + `MOCK_PASS`）**：
+  - 真实 `riscv32-esp-elf-gcc`（esp-15.2.0）离线编译打包 `rmt_irq_probe.mdl` 通过：`3210 B`、载荷 CRC32 `0x72E71067`、SHA256 前缀 `5f95e5a2099d`、`evt_off=392`、`res_count=1`、`ABI=10`、`arch=2 (RV32)`。
+  - 新增 [test_k5_9k_rmt_tx_irq.py](../mdl/tools/harness/test_k5_9k_rmt_tx_irq.py) **7/7 PASS**（源码零 init 发波契约与二进制头校验、串口前门控、加载前门控、离线端到端正例、14 类防伪判反例、第 3 次 `tx` 首错即停与具名清理、AST 静态安全与原 `ws2812_drv` 完好性检查）。
+  - 全量 Harness Python 离线回归：**154/154 PASS**（21 套件）。
+- **未验证项**：
+  - **`HIL_L2_RMT_IRQ_NOT_RUN_ON_BOARD`**：本轮严格离线，未连接或操作 `COM7`、未在实板执行 `rmt_irq_probe`；且 §49 记录 `COM7` 待机恢复后无响应，K5.9-J 与 K5.9-K 均尚无真机通过结论。
+  - **结构性未验证范围**：`gdma_hw_irq_completion`（RMT 非 DMA 模式）、`gpio_hw_irq_route`、物理灯珠光学确认、L2 看门狗 hang 注入与 L3 故障隔离恢复。
