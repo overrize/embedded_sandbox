@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import sys
 import threading
@@ -115,6 +116,113 @@ def resolve_watch_source(source: str | Path, *, name_override: str | None = None
             f"Resolved module name {mod_name!r} is invalid; expected 1..15 chars of [A-Za-z0-9_.-]."
         )
     return c_file.resolve(), mod_name
+
+
+def encode_safe_for_stream(text: str, stream: Any) -> str:
+    """Make text guaranteed-encodable for `stream` (e.g. Windows GBK redirected stdout)."""
+    enc = getattr(stream, "encoding", None)
+    if not enc:
+        return text
+    try:
+        text.encode(enc, errors="strict")
+        return text
+    except (UnicodeEncodeError, LookupError):
+        try:
+            return text.encode(enc, errors="backslashreplace").decode(enc, errors="replace")
+        except LookupError:
+            return text.encode("ascii", errors="backslashreplace").decode("ascii")
+
+
+def safe_write_text(stream: Any, text: str) -> None:
+    """Write text to stream without ever raising UnicodeEncodeError on GBK/legacy encodings."""
+    safe = encode_safe_for_stream(text, stream)
+    stream.write(safe)
+    flush = getattr(stream, "flush", None)
+    if callable(flush):
+        flush()
+
+
+def safe_dump_json_for_stream(obj: Any, stream: Any) -> str:
+    """Serialize JSON that is strictly encodable by `stream` AND always valid JSON."""
+    text = json.dumps(obj, ensure_ascii=False, indent=2)
+    enc = getattr(stream, "encoding", None)
+    if not enc:
+        return text
+    try:
+        text.encode(enc, errors="strict")
+        return text
+    except (UnicodeEncodeError, LookupError):
+        return json.dumps(obj, ensure_ascii=True, indent=2)
+
+
+def _canonical_path_key(p: Path) -> str:
+    """Canonical case-normalized path key resolving parent symlinks/junctions even if leaf missing."""
+    try:
+        expanded = Path(os.path.abspath(str(p)))
+        if expanded.exists():
+            resolved = os.path.realpath(str(expanded))
+        else:
+            parent_real = os.path.realpath(str(expanded.parent))
+            resolved = os.path.join(parent_real, expanded.name)
+    except OSError:
+        resolved = os.path.abspath(str(p))
+    return os.path.normcase(os.path.normpath(resolved))
+
+
+def _paths_collide(a: Path, b: Path) -> bool:
+    if _canonical_path_key(a) == _canonical_path_key(b):
+        return True
+    try:
+        if a.exists() and b.exists() and os.path.samefile(a, b):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def validate_watch_output_paths(
+    source_file: Path,
+    *,
+    source_input: str | Path | None = None,
+    out_path: str | Path | None = None,
+    event_log_path: str | Path | None = None,
+    mock_state_path: str | Path | None = None,
+) -> None:
+    """Fail-closed BEFORE opening serial or writing files if any output collides with source or another output."""
+    outputs: list[tuple[str, Path]] = []
+    for label, raw in (
+        ("--out", out_path),
+        ("--event-log", event_log_path),
+        ("--mock-state", mock_state_path),
+    ):
+        if raw is None or str(raw).strip() == "":
+            continue
+        p = Path(raw)
+        if p.exists() and p.is_dir():
+            raise ValueError(f"{label} path '{p}' is an existing directory; refusing to overwrite directory.")
+        outputs.append((label, p))
+
+    protected: list[tuple[str, Path]] = [("source", source_file)]
+    if source_input is not None:
+        sp = Path(source_input)
+        if not _paths_collide(sp, source_file):
+            protected.append(("source_input", sp))
+
+    for o_label, o_path in outputs:
+        for s_label, s_path in protected:
+            if _paths_collide(o_path, s_path):
+                raise ValueError(
+                    f"Refusing path collision: {o_label} ('{o_path}') aliases watched {s_label} ('{s_path}')."
+                )
+
+    for i in range(len(outputs)):
+        for j in range(i + 1, len(outputs)):
+            l1, p1 = outputs[i]
+            l2, p2 = outputs[j]
+            if _paths_collide(p1, p2):
+                raise ValueError(
+                    f"Refusing path collision: {l1} ('{p1}') and {l2} ('{p2}') refer to the same file."
+                )
 
 
 def _safe_read_snapshot(path: Path) -> tuple[int, int, str] | None:
@@ -264,6 +372,8 @@ def run_dev_watch(
     require_empty_target_slot: bool = False,
     unload_on_exit: bool = False,
     event_log_path: str | Path | None = None,
+    out_path: str | Path | None = None,
+    mock_state_path: str | Path | None = None,
     event_callback: Callable[[dict[str, Any]], None] | None = None,
     stop_event: threading.Event | None = None,
     cli_command: str = "",
@@ -281,6 +391,13 @@ def run_dev_watch(
 
     profile = get_target(target)
     source_file, mod_name = resolve_watch_source(source, name_override=name)
+    validate_watch_output_paths(
+        source_file,
+        source_input=source,
+        out_path=out_path,
+        event_log_path=event_log_path,
+        mock_state_path=mock_state_path,
+    )
 
     dev = harness.transport
     if dev is None:
@@ -306,7 +423,11 @@ def run_dev_watch(
                 fh.write(json.dumps(ev_full, ensure_ascii=False) + "\n")
                 fh.flush()
         if event_callback is not None:
-            event_callback(ev_full)
+            try:
+                event_callback(ev_full)
+            except UnicodeEncodeError:
+                # Never abort continuous watch due to downstream terminal/file encoding limits.
+                pass
 
     # Mutable session state
     pushes_succeeded = 0
@@ -316,7 +437,11 @@ def run_dev_watch(
     processed_cycles = 0
     last_attempted_sha: str | None = None
     last_owned_crc32: str | None = None
+    expected_own_present = False
+    expected_own_crc32: str | None = None
     module_owned_by_session = False
+    push_in_flight = False
+    interrupted_during_push = False
     safety_stopped = False
     stop_reason = "completed"
     stop_error: dict[str, Any] | None = None
@@ -327,6 +452,9 @@ def run_dev_watch(
     baseline_abi_ver: int | None = None
     baseline_fw_build: str | None = None
     baseline_elf_sha: str | None = None
+    baseline_safe_boot: Any = None
+    baseline_auto_restore: Any = None
+    baseline_persist_write: Any = None
     last_uptime_ms: int | None = None
     baseline_persisted: tuple[bool, tuple[tuple[str, str, int], ...]] | None = None
     baseline_neighbors: dict[str, tuple[str, str, bool]] | None = None
@@ -368,8 +496,41 @@ def run_dev_watch(
             }
         )
 
+    def _check_safe_boot_flags(dev_info: dict[str, Any], *, stage: str) -> tuple[bool, str, str]:
+        sb = dev_info.get("safe_boot")
+        ar = dev_info.get("auto_restore")
+        pw = dev_info.get("persist_write")
+        if require_safe_boot:
+            if not (sb is True and ar is False and pw is False):
+                return (
+                    False,
+                    "safe_boot_required",
+                    f"Device failed read-only SAFE_BOOT 3-flag gate at {stage} "
+                    f"(safe_boot={sb!r}, auto_restore={ar!r}, persist_write={pw!r}; expected True/False/False).",
+                )
+        if stage != "startup":
+            if baseline_safe_boot is not None and sb is not baseline_safe_boot:
+                return (
+                    False,
+                    "safe_boot_changed",
+                    f"Device safe_boot drifted at {stage} ({baseline_safe_boot!r} -> {sb!r}).",
+                )
+            if baseline_auto_restore is not None and ar is not baseline_auto_restore:
+                return (
+                    False,
+                    "safe_boot_changed",
+                    f"Device auto_restore drifted at {stage} ({baseline_auto_restore!r} -> {ar!r}).",
+                )
+            if baseline_persist_write is not None and pw is not baseline_persist_write:
+                return (
+                    False,
+                    "safe_boot_changed",
+                    f"Device persist_write drifted at {stage} ({baseline_persist_write!r} -> {pw!r}).",
+                )
+        return True, "ok", ""
+
     def _verify_device_invariants(insp_data: dict[str, Any], *, stage: str) -> tuple[bool, str, str]:
-        """Verify target identity, monotonic uptime, Flash store, neighbors, and slot ownership."""
+        """Verify target identity, SAFE_BOOT 3 flags, monotonic uptime, Flash store, neighbors, and slot ownership."""
         dev_info = insp_data.get("device") or {}
         arch_id = int((dev_info.get("arch") or {}).get("id", -1))
         abi_ver = dev_info.get("abi_ver")
@@ -401,25 +562,39 @@ def run_dev_watch(
                 "target_identity_changed",
                 f"Target app_elf_sha256 changed mid-watch ({baseline_elf_sha} -> {elf_sha}) at {stage}.",
             )
-        if (
-            last_uptime_ms is not None
-            and isinstance(uptime_ms, int)
-            and not isinstance(uptime_ms, bool)
-            and uptime_ms < last_uptime_ms
-        ):
-            return (
-                False,
-                "unexpected_device_reset",
-                f"Device uptime_ms went backwards ({last_uptime_ms} -> {uptime_ms}) at {stage}; unexpected reset detected.",
-            )
+
+        sb_ok, sb_code, sb_msg = _check_safe_boot_flags(dev_info, stage=stage)
+        if not sb_ok:
+            return False, sb_code, sb_msg
+
+        if last_uptime_ms is not None:
+            if not isinstance(uptime_ms, int) or isinstance(uptime_ms, bool):
+                return (
+                    False,
+                    "target_identity_changed",
+                    f"Device uptime_ms became unknown ({uptime_ms!r}) at {stage}.",
+                )
+            if uptime_ms < last_uptime_ms:
+                return (
+                    False,
+                    "unexpected_device_reset",
+                    f"Device uptime_ms went backwards ({last_uptime_ms} -> {uptime_ms}) at {stage}; unexpected reset detected.",
+                )
 
         cur_persisted = _persisted_signature(insp_data)
-        if baseline_persisted is not None and cur_persisted != baseline_persisted:
-            return (
-                False,
-                "persisted_store_changed",
-                f"Device persisted_modules changed unexpectedly at {stage} (before={baseline_persisted}, after={cur_persisted}).",
-            )
+        if baseline_persisted is not None:
+            if baseline_persisted[0] and not cur_persisted[0]:
+                return (
+                    False,
+                    "persisted_store_unknown",
+                    f"Device omitted persisted_modules at {stage}; store state is unknown.",
+                )
+            if cur_persisted != baseline_persisted:
+                return (
+                    False,
+                    "persisted_store_changed",
+                    f"Device persisted_modules changed unexpectedly at {stage} (before={baseline_persisted}, after={cur_persisted}).",
+                )
         for pname, _, _ in cur_persisted[1]:
             if pname == mod_name:
                 return (
@@ -428,39 +603,100 @@ def run_dev_watch(
                     f"Module '{mod_name}' is present in Flash persisted_modules; refusing to overwrite persisted app.",
                 )
 
-        cur_neighbors = _neighbor_signature(insp_data, exclude_name=mod_name)
-        if baseline_neighbors is not None and cur_neighbors != baseline_neighbors:
-            return (
-                False,
-                "neighbor_changed",
-                f"Unrelated neighbor module(s) changed unexpectedly at {stage} (before={baseline_neighbors}, after={cur_neighbors}).",
-            )
+        if stage != "post_push":
+            cur_neighbors = _neighbor_signature(insp_data, exclude_name=mod_name)
+            if baseline_neighbors is not None and cur_neighbors != baseline_neighbors:
+                return (
+                    False,
+                    "neighbor_changed",
+                    f"Unrelated neighbor module(s) changed unexpectedly at {stage} (before={baseline_neighbors}, after={cur_neighbors}).",
+                )
 
-        own_slot = _find_module_entry(insp_data, mod_name)
-        if own_slot is not None and bool(own_slot.get("persisted", False)):
-            return (
-                False,
-                "ownership_conflict_persisted_module",
-                f"Active slot '{mod_name}' is marked persisted=True; refusing to overwrite persisted module.",
-            )
-        if stage == "pre_transfer" and module_owned_by_session and last_owned_crc32 is not None:
-            if own_slot is None:
+            own_slot = _find_module_entry(insp_data, mod_name)
+            if own_slot is not None and bool(own_slot.get("persisted", False)):
                 return (
                     False,
-                    "slot_ownership_lost",
-                    f"Previously pushed module '{mod_name}' (crc={last_owned_crc32}) vanished from RAM before next push.",
+                    "ownership_conflict_persisted_module",
+                    f"Active slot '{mod_name}' is marked persisted=True; refusing to overwrite persisted module.",
                 )
-            slot_crc = _norm_hex_crc(own_slot.get("crc32"))
-            if slot_crc != last_owned_crc32:
-                return (
-                    False,
-                    "slot_ownership_lost",
-                    f"Active slot '{mod_name}' CRC changed externally ({last_owned_crc32} -> {slot_crc}) before next push.",
-                )
+            if stage in ("pre_transfer", "pre_unload"):
+                if not expected_own_present:
+                    if own_slot is not None:
+                        return (
+                            False,
+                            "slot_preempted",
+                            f"Expected slot '{mod_name}' to be empty at {stage}, but it was preempted "
+                            f"(state={own_slot.get('state')!r}, crc={own_slot.get('crc32')!r}).",
+                        )
+                else:
+                    if own_slot is None:
+                        return (
+                            False,
+                            "slot_ownership_lost",
+                            f"Expected module '{mod_name}' (crc={expected_own_crc32}) vanished from RAM at {stage}.",
+                        )
+                    slot_crc = _norm_hex_crc(own_slot.get("crc32"))
+                    if slot_crc is None or slot_crc != expected_own_crc32:
+                        return (
+                            False,
+                            "slot_ownership_lost",
+                            f"Active slot '{mod_name}' CRC changed or became unknown at {stage} "
+                            f"(expected={expected_own_crc32}, observed={slot_crc!r}).",
+                        )
         return True, "ok", ""
 
     # 1. Startup pre-watch device inspection & safety gates (single open serial handle)
-    startup_insp = harness.inspect()
+    try:
+        startup_insp = harness.inspect()
+    except KeyboardInterrupt:
+        startup_insp = None
+        stop_reason = "keyboard_interrupt"
+        exit_code = EXIT_OK
+        safety_stopped = False
+        _emit_event(
+            {
+                "event": "watch_stopped",
+                "module": mod_name,
+                "stop_reason": stop_reason,
+                "pushes_succeeded": 0,
+                "build_or_mock_failures": 0,
+                "duplicates_skipped": 0,
+                "coalesced_rechecks": 0,
+                "last_owned_crc32": None,
+                "unload_on_exit_result": None,
+            }
+        )
+        tele = transport_open_telemetry(dev)
+        return {
+            "schema_version": "k5.9-o-dev-watch-v1",
+            "ok": True,
+            "action": "watch",
+            "exit_code": EXIT_OK,
+            "stop_reason": stop_reason,
+            "safety_stopped": False,
+            "error": None,
+            "cli_command": cli_command,
+            "module": mod_name,
+            "target": profile.name,
+            "source_path": str(source_file),
+            "persist": False,
+            "run_mock": bool(run_mock),
+            "transport_class": classify_transport(dev),
+            "transport_telemetry": tele,
+            "device_baseline": {},
+            "counts": {
+                "processed_cycles": 0,
+                "pushes_succeeded": 0,
+                "build_or_mock_failures": 0,
+                "duplicates_skipped": 0,
+                "coalesced_rechecks": 0,
+            },
+            "last_owned_crc32": None,
+            "unload_on_exit_result": None,
+            "timing_ms": {"total": round((time.perf_counter() - t_session0) * 1000.0, 3)},
+            "events": events,
+        }
+
     if not startup_insp.get("ok"):
         err = startup_insp.get("error") or {}
         _trigger_safety_stop(
@@ -477,12 +713,16 @@ def run_dev_watch(
         baseline_abi_ver = sdev.get("abi_ver")
         baseline_fw_build = str(sdev.get("firmware_build") or "")
         baseline_elf_sha = str(sdev.get("app_elf_sha256") or "").strip().lower() or None
+        baseline_safe_boot = sdev.get("safe_boot")
+        baseline_auto_restore = sdev.get("auto_restore")
+        baseline_persist_write = sdev.get("persist_write")
         raw_up = sdev.get("uptime_ms")
         last_uptime_ms = int(raw_up) if isinstance(raw_up, int) and not isinstance(raw_up, bool) else None
         baseline_persisted = _persisted_signature(sdata)
         baseline_neighbors = _neighbor_signature(sdata, exclude_name=mod_name)
 
         exp_elf_norm = expected_elf_sha256.strip().lower()
+        sb_ok, sb_code, sb_msg = _check_safe_boot_flags(sdev, stage="startup")
         if baseline_arch_id != profile.arch_id:
             _trigger_safety_stop(
                 "target_arch_mismatch",
@@ -497,11 +737,11 @@ def run_dev_watch(
                 next_action="Verify connected board and firmware build before starting watch.",
                 err_exit_code=EXIT_DEVICE_ERROR,
             )
-        elif require_safe_boot and not (sdev.get("safe_boot") is True and sdev.get("persist_write") is False):
+        elif not sb_ok:
             _trigger_safety_stop(
-                "safe_boot_required",
-                f"Device does not report read-only SAFE_BOOT (safe_boot={sdev.get('safe_boot')!r}, persist_write={sdev.get('persist_write')!r}).",
-                next_action="Boot ESP32-S31 SAFE_BOOT firmware or omit --require-safe-boot.",
+                sb_code,
+                sb_msg,
+                next_action="Boot ESP32-S31 SAFE_BOOT firmware (safe_boot=True, auto_restore=False, persist_write=False) or omit --require-safe-boot.",
                 err_exit_code=EXIT_DEVICE_ERROR,
             )
         elif any(pname == mod_name for pname, _, _ in baseline_persisted[1]):
@@ -527,13 +767,29 @@ def run_dev_watch(
                     next_action=f"Unload '{mod_name}' manually or omit --require-empty-target-slot.",
                     err_exit_code=EXIT_CONFLICT_ERROR,
                 )
+            elif existing is not None:
+                ex_crc = _norm_hex_crc(existing.get("crc32"))
+                if ex_crc is None:
+                    _trigger_safety_stop(
+                        "slot_ownership_unknown",
+                        f"Pre-existing RAM slot '{mod_name}' has missing/ambiguous CRC32 ({existing.get('crc32')!r}); refusing to overwrite.",
+                        next_action=f"Inspect and manually unload '{mod_name}' before starting watch.",
+                        err_exit_code=EXIT_CONFLICT_ERROR,
+                    )
+                else:
+                    expected_own_present = True
+                    expected_own_crc32 = ex_crc
+            else:
+                expected_own_present = False
+                expected_own_crc32 = None
 
     def _pre_transfer_gate(pre_insp_data: dict[str, Any], _mod: str) -> tuple[bool, str, str]:
         return _verify_device_invariants(pre_insp_data, stage="pre_transfer")
 
     def _process_snapshot(snap: tuple[int, int, str], *, trigger: str, detect_ms: float) -> None:
         nonlocal pushes_succeeded, build_or_mock_failures, processed_cycles
-        nonlocal last_attempted_sha, last_owned_crc32, module_owned_by_session, last_uptime_ms
+        nonlocal last_attempted_sha, last_owned_crc32, expected_own_present, expected_own_crc32
+        nonlocal module_owned_by_session, last_uptime_ms, push_in_flight
 
         target_sha = snap[2]
         last_attempted_sha = target_sha
@@ -558,15 +814,22 @@ def run_dev_watch(
             )
             return
 
-        push_res = harness.push(
-            source_file,
-            target=profile.name,
-            name=mod_name,
-            persist=False,
-            run_mock=run_mock,
-            synthetic=synthetic,
-            pre_transfer_hook=_pre_transfer_gate,
-        )
+        push_in_flight = True
+        try:
+            push_res = harness.push(
+                source_file,
+                target=profile.name,
+                name=mod_name,
+                persist=False,
+                run_mock=run_mock,
+                synthetic=synthetic,
+                pre_transfer_hook=_pre_transfer_gate,
+            )
+        finally:
+            # Note: if KeyboardInterrupt fires inside push(), the outer except handler
+            # inspects `push_in_flight` BEFORE we clear it — wait: clear only on normal return!
+            pass
+        push_in_flight = False
 
         t_raw = dict(push_res.get("timing_ms") or {})
         t_raw["detect"] = round(float(detect_ms), 3)
@@ -629,7 +892,7 @@ def run_dev_watch(
             )
             return
 
-        # Verify post-push device identity, monotonic uptime, and unchanged persisted store
+        # Verify post-push device identity, SAFE_BOOT 3 flags, monotonic uptime, and unchanged persisted store
         post_dev = pdata.get("device") or {}
         post_insp_like = {
             "device": post_dev,
@@ -637,46 +900,17 @@ def run_dev_watch(
             "persisted_modules": pdata.get("persisted_modules"),
             "persisted_modules_reported": pdata.get("persisted_modules_reported"),
         }
-        # Only check identity + uptime + persisted_store (neighbor integrity already checked by MdlHarness.push)
-        post_arch = int((post_dev.get("arch") or {}).get("id", baseline_arch_id if baseline_arch_id is not None else -1))
-        post_fw = str(post_dev.get("firmware_build") or baseline_fw_build or "")
-        post_elf = str(post_dev.get("app_elf_sha256") or "").strip().lower() or None
-        post_up = post_dev.get("uptime_ms")
-        post_persisted = _persisted_signature(post_insp_like)
+        post_ok, post_code, post_msg = _verify_device_invariants(post_insp_like, stage="post_push")
+        if not post_ok:
+            _trigger_safety_stop(
+                post_code,
+                post_msg,
+                next_action="Inspect target device identity, SAFE_BOOT flags, and persisted store immediately.",
+                err_exit_code=EXIT_CONFLICT_ERROR if "ownership" in post_code else EXIT_DEVICE_ERROR,
+                device_send_attempted=True,
+            )
+            return
         post_mod = pdata.get("module") if isinstance(pdata.get("module"), dict) else {}
-
-        if post_arch != baseline_arch_id or post_fw != baseline_fw_build or (baseline_elf_sha is not None and post_elf != baseline_elf_sha):
-            _trigger_safety_stop(
-                "target_identity_changed",
-                f"Post-push device identity drifted (arch={post_arch}, fw={post_fw!r}, elf={post_elf!r}).",
-                next_action="Inspect connected board before resuming watch.",
-                err_exit_code=EXIT_DEVICE_ERROR,
-                device_send_attempted=True,
-            )
-            return
-        if (
-            last_uptime_ms is not None
-            and isinstance(post_up, int)
-            and not isinstance(post_up, bool)
-            and post_up < last_uptime_ms
-        ):
-            _trigger_safety_stop(
-                "unexpected_device_reset",
-                f"Device reset detected during push (uptime_ms {last_uptime_ms} -> {post_up}).",
-                next_action="Inspect device logs/fault record before resuming watch.",
-                err_exit_code=EXIT_DEVICE_ERROR,
-                device_send_attempted=True,
-            )
-            return
-        if baseline_persisted is not None and post_persisted != baseline_persisted:
-            _trigger_safety_stop(
-                "persisted_store_changed",
-                f"Persisted Flash store changed unexpectedly during RAM-only watch push.",
-                next_action="Inspect Flash persist store immediately.",
-                err_exit_code=EXIT_DEVICE_ERROR,
-                device_send_attempted=True,
-            )
-            return
         if bool(post_mod.get("persisted", False)) or bool(pdata.get("persisted", False)):
             _trigger_safety_stop(
                 "unexpected_persist",
@@ -687,10 +921,13 @@ def run_dev_watch(
             )
             return
 
+        post_up = post_dev.get("uptime_ms")
         if isinstance(post_up, int) and not isinstance(post_up, bool):
             last_uptime_ms = post_up
         prev_crc = last_owned_crc32
         last_owned_crc32 = rb_crc
+        expected_own_present = True
+        expected_own_crc32 = rb_crc
         module_owned_by_session = True
         pushes_succeeded += 1
 
@@ -786,32 +1023,120 @@ def run_dev_watch(
                     if after_snap is not None and after_snap[2] != settled[2]:
                         coalesced_rechecks += 1
         except KeyboardInterrupt:
-            stop_reason = "keyboard_interrupt"
-            exit_code = EXIT_OK
+            if push_in_flight:
+                push_in_flight = False
+                interrupted_during_push = True
+                _trigger_safety_stop(
+                    "interrupted_during_push",
+                    f"Ctrl+C interrupted an in-flight build/transfer for '{mod_name}'; "
+                    f"device state is treated as UNKNOWN (conservative stop, automatic unload refused).",
+                    next_action="Run `python -m mdl.tools.harness inspect --port <PORT>` before unloading or pushing again.",
+                    err_exit_code=EXIT_DEVICE_ERROR,
+                    device_send_attempted=True,
+                    outcome_unknown=True,
+                )
+                stop_reason = "keyboard_interrupt_during_push"
+            else:
+                stop_reason = "keyboard_interrupt"
+                exit_code = EXIT_OK
 
     # 3. Optional safe strictly-named RAM-only unload of ONLY our own module (never others, never erase Flash)
-    if unload_on_exit and module_owned_by_session and not safety_stopped:
-        try:
-            ures = harness.unload(mod_name, forget_persist=False)
+    #    MUST re-verify identity, SAFE_BOOT 3 flags, store, neighbors, and exact slot/CRC ownership BEFORE unload!
+    if unload_on_exit:
+        if interrupted_during_push:
             unload_result = {
-                "attempted": True,
-                "module": mod_name,
-                "forget_persist": False,
-                "ok": bool(ures.get("ok")),
-                "error": ures.get("error") if not ures.get("ok") else None,
-            }
-            if not ures.get("ok"):
-                err = ures.get("error") or {}
-                exit_code = int(err.get("exit_code") or EXIT_DEVICE_ERROR)
-        except Exception as exc:
-            unload_result = {
-                "attempted": True,
+                "attempted": False,
+                "refused": True,
                 "module": mod_name,
                 "forget_persist": False,
                 "ok": False,
-                "error": {"code": "unload_exception", "message": str(exc)},
+                "reason_code": "interrupted_during_push",
+                "message": "Refused automatic unload because Ctrl+C interrupted an in-flight push (outcome unknown).",
             }
-            exit_code = EXIT_DEVICE_ERROR
+        elif module_owned_by_session and not safety_stopped and expected_own_present and expected_own_crc32 is not None:
+            try:
+                pre_u_insp = harness.inspect()
+            except KeyboardInterrupt:
+                pre_u_insp = None
+                _trigger_safety_stop(
+                    "interrupted_during_pre_unload",
+                    f"Ctrl+C interrupted pre-unload verification for '{mod_name}'; refusing to send unload.",
+                    next_action="Run `inspect` before unloading manually.",
+                    err_exit_code=EXIT_DEVICE_ERROR,
+                    outcome_unknown=True,
+                )
+                unload_result = {
+                    "attempted": False,
+                    "refused": True,
+                    "module": mod_name,
+                    "forget_persist": False,
+                    "ok": False,
+                    "reason_code": "interrupted_during_pre_unload",
+                    "message": "Interrupted before pre-unload ownership verification completed.",
+                }
+            if pre_u_insp is not None:
+                if not pre_u_insp.get("ok"):
+                    uerr = pre_u_insp.get("error") or {}
+                    ucode = str(uerr.get("code") or "pre_unload_inspect_failed")
+                    umsg = f"Pre-unload inspect failed (unload refused): {uerr.get('message', '')}"
+                    _trigger_safety_stop(
+                        ucode,
+                        umsg,
+                        next_action=str(uerr.get("next_action") or "Run `inspect` to verify device state before unloading."),
+                        err_exit_code=int(uerr.get("exit_code") or EXIT_DEVICE_ERROR),
+                        outcome_unknown=True,
+                    )
+                    unload_result = {
+                        "attempted": False,
+                        "refused": True,
+                        "module": mod_name,
+                        "forget_persist": False,
+                        "ok": False,
+                        "reason_code": ucode,
+                        "message": umsg,
+                    }
+                else:
+                    u_ok, u_code, u_msg = _verify_device_invariants(pre_u_insp["data"], stage="pre_unload")
+                    if not u_ok:
+                        _trigger_safety_stop(
+                            u_code,
+                            f"Refusing exit unload for '{mod_name}': {u_msg}",
+                            next_action="Inspect target device identity, SAFE_BOOT flags, and slot ownership manually.",
+                            err_exit_code=EXIT_CONFLICT_ERROR if ("ownership" in u_code or "preempted" in u_code) else EXIT_DEVICE_ERROR,
+                        )
+                        unload_result = {
+                            "attempted": False,
+                            "refused": True,
+                            "module": mod_name,
+                            "forget_persist": False,
+                            "ok": False,
+                            "reason_code": u_code,
+                            "message": u_msg,
+                        }
+                    else:
+                        try:
+                            ures = harness.unload(mod_name, forget_persist=False)
+                            unload_result = {
+                                "attempted": True,
+                                "refused": False,
+                                "module": mod_name,
+                                "forget_persist": False,
+                                "ok": bool(ures.get("ok")),
+                                "error": ures.get("error") if not ures.get("ok") else None,
+                            }
+                            if not ures.get("ok"):
+                                err = ures.get("error") or {}
+                                exit_code = int(err.get("exit_code") or EXIT_DEVICE_ERROR)
+                        except (Exception, KeyboardInterrupt) as exc:
+                            unload_result = {
+                                "attempted": True,
+                                "refused": False,
+                                "module": mod_name,
+                                "forget_persist": False,
+                                "ok": False,
+                                "error": {"code": "unload_exception", "message": str(exc)},
+                            }
+                            exit_code = EXIT_DEVICE_ERROR
 
     _emit_event(
         {

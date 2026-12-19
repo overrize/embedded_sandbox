@@ -1302,3 +1302,21 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   - 全量 Harness Python 离线回归：**188/188 PASS**（25 套件）。
 - **未验证项**：
   - **`HIL_DEV_WATCH_NOT_RUN_ON_BOARD`**：本轮严格离线未打开 `COM7`，尚未在真实 ESP32-S31 `SAFE_BOOT` 板上实测 `python -m mdl.tools.harness watch` 连续热更新与 `Ctrl+C` 流程，待 Codex 使用上述命令上板验收。
+
+---
+
+## 60. K5.9-O1 连续 watch 编码安全、路径冲突门控与全周期所有权复验（2026-12-19）
+
+- **前轮 K5.9-O 实板复核结果与暴露阻塞（`3ea5507`，据 Codex 复核记录）**：
+  - **`k59o_01`（默认 Windows 重定向 stdout）**：首轮 `push_ok` 成功后向临时源码追加 `#error K59O_INVALID`，`build_or_mock_failed` 未发包且板端旧版继续正常运行（`exec_probe 123 -> rev1 21501`），但输出 `mock_host` 错误中的 `U+2717`（`✗`）触发 GBK `UnicodeEncodeError`，被 `cli.py` 按 `ValueError` 误报 `invalid_arguments` 并中止监听。
+  - **`k59o_02`（`-X utf8` 重测）**：实板跑通“好 → 坏 → 修复”3 轮（2 次 `push_ok`、中间坏轮 0 发送、修复版 `rev2` 返回 `21143`），逐次核对 CRC 后具名卸载成功，3 个原持久化应用 CRC 未变。
+  - **其余阻塞**：`--out`/`--event-log` 指向被监听 `module.c` 时覆盖/追加源码；首次发送前未复检启动时空槽是否已被抢占；`SAFE_BOOT` 三标志仅启动检查部分字段；退出卸载前未重新校验设备身份、三标志、存储与预期槽位/CRC 所有权。
+- **K5.9-O1 精准修复（[watch_dev.py](../mdl/tools/harness/watch_dev.py)、[cli.py](../mdl/tools/harness/cli.py)）**：
+  1. **GBK 重定向输出安全**：新增 `encode_safe_for_stream()`、`safe_write_text()`、`safe_dump_json_for_stream()`；文本事件对当前流不可编码字符自动 `backslashreplace`（`--json` 在受限编码下自动切换 `ensure_ascii=True` 保证有效 JSON），并在 `watch_dev.py` 内隔离回调 `UnicodeEncodeError`，绝不因诊断编码失败中止监听。
+  2. **输出路径与别名冲突拦截**：新增 `validate_watch_output_paths()`，在开串口及写任何文件前（CLI 与 API 双层）拒绝 `--out`/`--event-log`/`--mock-state` 与源码、源码目录或相互重合（覆盖相对/上级路径、Windows 大小写、符号链接/目录连接与 `os.path.samefile` 硬链接别名）。
+  3. **全周期身份、`SAFE_BOOT` 三标志、存储与预期槽位/CRC 复验**：启动、首次发送前（防空槽抢占 `slot_preempted`）、每轮发送前、推送后及退出卸载前均复验 `arch`/`abi`/`firmware_build`/`app_elf_sha256`、`SAFE_BOOT` 全部三标志（`safe_boot=True`/`auto_restore=False`/`persist_write=False` 且不可漂移或缺失）、单调 `uptime_ms`、`persisted_modules`、邻居模块及预期槽位/CRC；任意未知或漂移均拒绝发送/卸载并安全停止；`Ctrl+C` 中断在途传输按保守 `outcome_unknown` 停止并拒绝自动卸载。
+- **离线验证结果（`MOCK_PASS`）**：
+  - [test_k5_9o_dev_watch.py](../mdl/tools/harness/test_k5_9o_dev_watch.py) 扩展至 **9/9 PASS**（`1.254 s`）：新增严格 GBK `TextIOWrapper` 含 `U+2717` 诊断与 `--json` 解析断言、真实 `mock_host` `#error K59O_INVALID` + `PYTHONIOENCODING=gbk:strict` 重定向文件子进程验证、`--out`/`--event-log`/`--mock-state` 全组合冲突与相对/大小写/硬链接别名拒收、首次发送前空槽抢占、`SAFE_BOOT` 三标志启动/发送前/卸载前漂移、退出卸载前 6 类漂移拒卸及 `Ctrl+C` 中断在途推送保守拒卸。
+  - 全量 Harness Python 离线回归：**191/191 PASS**（25 套件）。
+- **未验证项与限制**：
+  - **`K59O1_POST_FIX_NOT_RERUN_ON_BOARD`**：本轮严格离线未打开 `COM7`，上述真机结果来自前轮 `3ea5507`（`k59o_01`/`k59o_02`）；修复后在默认 Windows GBK 重定向下不加 `-X utf8` 的真机连续“好 → 坏 → 修复”、首次空槽抢占与卸载前复验尚未在真实 ESP32-S31 上重测。

@@ -642,6 +642,11 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-19 antigravity（K5.9-O1 连续 watch GBK 安全输出、路径冲突拦截与全周期所有权复验）
+
+- **补录前轮 `3ea5507` 真机复核并关闭四类 watch 阻塞（`docs/mdl_audit.md` §60）**：记录 `k59o_01`（默认 GBK 重定向因 `U+2717` 触发 `UnicodeEncodeError` 被误报 `invalid_arguments`，旧版 `rev1 21501` 仍运行）与 `k59o_02`（`-X utf8` 实板跑通好→坏→修复 3 轮、`rev2 21143`、具名卸载、三原应用不变）；修改 `mdl/tools/harness/watch_dev.py` 与 `mdl/tools/harness/cli.py`，实现 GBK/重定向安全诊断输出与合法 JSON 回退、开串口/写文件前全别名路径冲突拦截（`--out`/`--event-log`/`--mock-state`/源码/目录/硬链接/大小写/相对路径），并在启动、首次发送前（防空槽抢占 `slot_preempted`）、每轮发送前、推送后及退出卸载前统一复验身份、`SAFE_BOOT` 三标志（`safe_boot`/`auto_restore`/`persist_write`）、单调 `uptime_ms`、存储、邻居与预期槽位/CRC 所有权，`Ctrl+C` 中断在途传输保守拒卸。
+- **离线验证**：扩展 `mdl/tools/harness/test_k5_9o_dev_watch.py` 至 **9/9 PASS**（含真实 `mock_host` `#error K59O_INVALID` + `PYTHONIOENCODING=gbk:strict` 重定向文件子进程、全路径别名拒收、首次抢占、三标志与卸载前漂移拒卸、`Ctrl+C` 中断在途推送保守拒卸）；全量 Python 回归 **191/191 PASS**（25 套件）；修复后尚未重新上板实测。
+
 ### 2026-12-19 antigravity（K5.9-O ESP32-S31 开发者日常连续保存热更新命令）
 
 - **新增面向开发者的连续 watch 命令（`docs/mdl_audit.md` §59）**：保留现有 ARM `mdl/tools/watch.py` 与既有 `watch-e2e`/K5.9-N 实验入口不动，基于现有 Harness 新增 `mdl/tools/harness/watch_dev.py` 并接入 `python -m mdl.tools.harness watch <module.c> --port COM7`（默认 `esp32s31`、`921600`、`run_mock=True`、RAM-only `persist=False`，保留 `--max-cycles` 限轮入口），并在 `transport.py`/`core.py` 增量透传设备身份/SAFE_BOOT 字段与 `pre_transfer_hook` 预发送门控。

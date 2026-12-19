@@ -18,9 +18,12 @@ UART (real MDLC binary frames + `json` console on a single open handle):
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import os
 import re
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -132,12 +135,14 @@ class SimulatedEsp32S31UART:
         *,
         elf_sha: str = ELF_SHA_A,
         safe_boot: bool = True,
+        auto_restore: bool = False,
         persist_write: bool = False,
         initial_slots: list[dict[str, Any]] | None = None,
         persisted_modules: list[dict[str, Any]] | None = None,
     ) -> None:
         self.elf_sha = elf_sha
         self.safe_boot = safe_boot
+        self.auto_restore = auto_restore
         self.persist_write = persist_write
         self.persisted_modules = [dict(x) for x in (persisted_modules if persisted_modules is not None else PERSISTED_APPS)]
         self.slots: dict[str, dict[str, Any]] = {}
@@ -253,7 +258,7 @@ class SimulatedEsp32S31UART:
                 "build": "esp32s31-k5-microkernel-safe-boot",
                 "app_elf_sha256": self.elf_sha,
                 "safe_boot": self.safe_boot,
-                "auto_restore": False,
+                "auto_restore": self.auto_restore,
                 "persist_write": self.persist_write,
                 "named_unload": True,
                 "uptime_ms": self.uptime_ms,
@@ -323,7 +328,7 @@ def _make_watch_harness(
                 "error": {
                     "code": "compile_error",
                     "exit_code": EXIT_BUILD_ERROR,
-                    "message": "Simulated C syntax error in module.c",
+                    "message": "\u2717 Simulated C syntax error \u2192 #error K59O_INVALID",
                     "next_action": "Fix syntax error and save again.",
                     "details": {},
                 },
@@ -336,7 +341,7 @@ def _make_watch_harness(
                 "error": {
                     "code": "mock_host_failed",
                     "exit_code": EXIT_BUILD_ERROR,
-                    "message": "Simulated mock_host self-check failure",
+                    "message": "\u2717 Simulated mock_host failure (U+2717 check)",
                     "next_action": "Fix runtime bug caught by mock_host and save again.",
                     "details": {},
                 },
@@ -821,6 +826,371 @@ class TestK59ODevWatch(unittest.TestCase):
         # Legacy ARM watch.py still present and intact
         arm_watch = REPO_ROOT / "mdl" / "tools" / "watch.py"
         self.assertTrue(arm_watch.is_file())
+
+    def test_07_gbk_redirected_stdout_never_aborts_watch_or_breaks_json(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="k59o_gbk_") as td:
+            tdp = Path(td)
+            mod_file = tdp / "module.c"
+            src_v1 = _make_source("gbk_mod", 1)
+            src_bad = _make_source("gbk_mod", 2, broken_syntax=True)
+            src_v3 = _make_source("gbk_mod", 3)
+            mod_file.write_text(src_v1, encoding="utf-8", newline="\n")
+            exp_crc_v3 = parse_mdl_image(_pack_source_to_mdl(src_v3, "gbk_mod"))["crc32"]
+
+            uart = SimulatedEsp32S31UART()
+            harness, transport, _ = _make_watch_harness(uart)
+
+            # Strict GBK redirected stdout (exact Windows `> out.txt` without -X utf8!)
+            raw_buf = io.BytesIO()
+            gbk_stdout = io.TextIOWrapper(raw_buf, encoding="gbk", errors="strict")
+
+            step_ev = threading.Event()
+
+            def _cb(ev: dict[str, Any]) -> None:
+                watch_dev.safe_write_text(gbk_stdout, watch_dev.format_watch_event_human(ev) + "\n")
+                if ev.get("event") in ("push_ok", "build_or_mock_failed"):
+                    step_ev.set()
+
+            def _driver() -> None:
+                assert step_ev.wait(timeout=5.0)
+                step_ev.clear()
+                # Triggers U+2717 ('✗') and U+2192 ('→') diagnostic message on strict GBK stdout!
+                _atomic_write_text(mod_file, src_bad)
+                assert step_ev.wait(timeout=5.0)
+                step_ev.clear()
+                _atomic_write_text(mod_file, src_v3)
+
+            wt = threading.Thread(target=_driver, daemon=True)
+            wt.start()
+            try:
+                rep = watch_dev.run_dev_watch(
+                    mod_file,
+                    harness=harness,
+                    target="esp32s31",
+                    initial_push=True,
+                    poll_ms=5.0,
+                    debounce_ms=5.0,
+                    max_cycles=3,
+                    event_callback=_cb,
+                )
+            finally:
+                wt.join(timeout=5.0)
+                transport.close()
+
+            self.assertTrue(rep["ok"], f"GBK stdout must NOT abort watch! error={rep['error']}")
+            self.assertEqual(rep["counts"]["pushes_succeeded"], 2)
+            self.assertEqual(rep["counts"]["build_or_mock_failures"], 1)
+            self.assertEqual(rep["last_owned_crc32"], exp_crc_v3)
+            self.assertEqual(len(uart.mdlc_cmds), 2)
+
+            gbk_stdout.flush()
+            decoded = raw_buf.getvalue().decode("gbk")
+            self.assertIn("\\u2717", decoded)
+            self.assertIn("[KEEP-PREV]", decoded)
+
+            # JSON output to strict GBK stdout with U+2717 MUST stay valid parseable JSON!
+            json_buf = io.BytesIO()
+            gbk_json_out = io.TextIOWrapper(json_buf, encoding="gbk", errors="strict")
+            dumped = watch_dev.safe_dump_json_for_stream(rep, gbk_json_out)
+            watch_dev.safe_write_text(gbk_json_out, dumped + "\n")
+            gbk_json_out.flush()
+            parsed_back = json.loads(json_buf.getvalue().decode("gbk"))
+            self.assertTrue(parsed_back["ok"])
+
+            # Real subprocess with PYTHONIOENCODING=gbk:strict redirected to a file:
+            # run real mock_host on `#error K59O_INVALID` (emits literal U+2717 '✗') and
+            # pass it through cli.main(['watch', ...]) redirected to a strict GBK file!
+            broken_file = tdp / "broken_gbk.c"
+            broken_file.write_text(
+                '#include "host_api.h"\n'
+                'MDL_MODULE_ABI_DECLARE();\n'
+                'MDL_MODULE_NAME("broken_gbk");\n'
+                '#error K59O_INVALID\n',
+                encoding="utf-8",
+                newline="\n",
+            )
+            redir_file = tdp / "gbk_redir.txt"
+            env = dict(os.environ)
+            env["PYTHONIOENCODING"] = "gbk:strict"
+            child_code = (
+                "import sys; "
+                "from mdl.tools.mock_host.run import run_mock_host; "
+                "from mdl.tools.harness import cli, core; "
+                "r = run_mock_host(sys.argv[1]); "
+                "assert r.returncode != 0 and '\\u2717' in (r.stderr + r.stdout), (r.returncode, r.stderr, r.stdout); "
+                "orig = core.MdlHarness.check; "
+                "core.MdlHarness.check = lambda self, *a, **kw: {"
+                "'ok': False, 'action': 'check', 'timing_ms': {'mock_host': 1.0, 'total': 1.0}, "
+                "'error': {'code': 'mock_host_failed', 'exit_code': 3, 'message': (r.stderr or r.stdout).strip(), 'next_action': 'fix', 'details': {}}}; "
+                "sys.exit(cli.main(['watch', sys.argv[1], '--mock', '--max-cycles', '1']))"
+            )
+            with redir_file.open("wb") as out_f:
+                proc = subprocess.run(
+                    [sys.executable, "-c", child_code, str(broken_file)],
+                    cwd=str(REPO_ROOT),
+                    env=env,
+                    stdout=out_f,
+                    stderr=subprocess.PIPE,
+                    text=False,
+                )
+            self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr.decode('gbk', errors='replace')}")
+            redir_text = redir_file.read_bytes().decode("gbk")
+            self.assertIn("[KEEP-PREV]", redir_text)
+            self.assertIn("mock_host_failed", redir_text)
+            self.assertIn("\\u2717", redir_text)
+            self.assertNotIn("invalid_arguments", redir_text)
+
+    def test_08_output_path_collisions_and_aliases_rejected_before_serial_or_writes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="k59o_paths_") as td:
+            tdp = Path(td)
+            sub = tdp / "sub"
+            sub.mkdir()
+            mod_file = tdp / "module.c"
+            orig_src = _make_source("path_guard", 1)
+            mod_file.write_text(orig_src, encoding="utf-8", newline="\n")
+
+            # Create a hardlink alias to module.c (tests OS-level samefile collision detection)
+            hardlink_alias = tdp / "alias_link.c"
+            try:
+                os.link(mod_file, hardlink_alias)
+                has_hardlink = True
+            except OSError:
+                has_hardlink = False
+
+            dotdot_alias = sub / ".." / "module.c"
+            case_alias = tdp / "MODULE.C"
+            shared_out = tdp / "shared.out"
+            shared_out_alias = sub / ".." / "SHARED.OUT"
+
+            collision_argvs = [
+                # Codex exact repro: --out == module.c
+                ["watch", str(mod_file), "--mock", "--synthetic", "--no-mock", "--max-cycles", "1", "--out", str(mod_file)],
+                ["watch", str(mod_file), "--port", "COM7", "--out", str(dotdot_alias)],
+                ["watch", str(mod_file), "--port", "COM7", "--event-log", str(mod_file)],
+                ["watch", str(mod_file), "--port", "COM7", "--event-log", str(dotdot_alias)],
+                ["watch", str(mod_file), "--mock", "--mock-state", str(mod_file)],
+                ["watch", str(mod_file), "--port", "COM7", "--out", str(tdp)],  # existing dir
+                ["watch", str(mod_file), "--port", "COM7", "--out", str(shared_out), "--event-log", str(shared_out)],
+                ["watch", str(mod_file), "--mock", "--out", str(shared_out), "--mock-state", str(shared_out)],
+                ["watch", str(mod_file), "--mock", "--event-log", str(shared_out), "--mock-state", str(shared_out)],
+            ]
+            if os.name == "nt":
+                collision_argvs.append(["watch", str(mod_file), "--port", "COM7", "--out", str(case_alias)])
+                collision_argvs.append(
+                    ["watch", str(mod_file), "--port", "COM7", "--out", str(shared_out), "--event-log", str(shared_out_alias)]
+                )
+            if has_hardlink:
+                collision_argvs.append(["watch", str(mod_file), "--port", "COM7", "--out", str(hardlink_alias)])
+                collision_argvs.append(["watch", str(mod_file), "--port", "COM7", "--event-log", str(hardlink_alias)])
+
+            with (
+                mock.patch.object(harness_cli, "SerialDeviceTransport", side_effect=AssertionError("MUST NOT OPEN SERIAL")),
+                mock.patch.object(harness_cli, "MockDeviceTransport", side_effect=AssertionError("MUST NOT OPEN MOCK")),
+            ):
+                for argv in collision_argvs:
+                    with self.subTest(argv=argv):
+                        rc = harness_cli.main(argv + ["--json"])
+                        self.assertEqual(rc, EXIT_ARG_ERROR)
+
+            # Watched module.c MUST remain 100% untouched, and no colliding files created!
+            self.assertEqual(mod_file.read_text(encoding="utf-8"), orig_src)
+            self.assertFalse(shared_out.exists())
+
+            # Direct Python API must ALSO reject path collisions before calling inspect()
+            uart = SimulatedEsp32S31UART()
+            h, t, opens = _make_watch_harness(uart)
+            try:
+                with self.assertRaises(ValueError):
+                    watch_dev.run_dev_watch(mod_file, harness=h, out_path=mod_file, max_cycles=1)
+                with self.assertRaises(ValueError):
+                    watch_dev.run_dev_watch(mod_file, harness=h, event_log_path=dotdot_alias, max_cycles=1)
+                with self.assertRaises(ValueError):
+                    watch_dev.run_dev_watch(mod_file, harness=h, out_path=shared_out, event_log_path=shared_out, max_cycles=1)
+            finally:
+                t.close()
+            self.assertEqual(opens["opens"], 0)
+            self.assertEqual(mod_file.read_text(encoding="utf-8"), orig_src)
+
+    def test_09_first_send_preemption_safe_boot_three_flags_pre_unload_and_ctrlc_mid_push(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="k59o_own_") as td:
+            tdp = Path(td)
+            mf = tdp / "module.c"
+            mf.write_text(_make_source("own_mod", 1), encoding="utf-8", newline="\n")
+
+            # 9a: Startup sees empty slot, but BEFORE first CMD_LOAD another actor preempts `own_mod`!
+            uart_pre = SimulatedEsp32S31UART()
+
+            def _preempt_during_first_check(_src: str) -> None:
+                uart_pre.slots["own_mod"] = {
+                    "i": 0,
+                    "name": "own_mod",
+                    "state": "running",
+                    "crc32": "0xFEEDFACE",
+                    "persisted": False,
+                }
+
+            h_pre, t_pre, _ = _make_watch_harness(uart_pre, on_check_hook=_preempt_during_first_check)
+            try:
+                rep_pre = watch_dev.run_dev_watch(mf, harness=h_pre, initial_push=True, max_cycles=1)
+            finally:
+                t_pre.close()
+            self.assertFalse(rep_pre["ok"])
+            self.assertTrue(rep_pre["safety_stopped"])
+            self.assertEqual(rep_pre["error"]["code"], "slot_preempted")
+            self.assertEqual(uart_pre.mdlc_cmds, [])  # ZERO bytes sent!
+
+            # 9b: SAFE_BOOT 3-flag enforcement at startup (auto_restore=True MUST be rejected!)
+            uart_ar = SimulatedEsp32S31UART(safe_boot=True, auto_restore=True, persist_write=False)
+            h_ar, t_ar, _ = _make_watch_harness(uart_ar)
+            try:
+                rep_ar = watch_dev.run_dev_watch(mf, harness=h_ar, require_safe_boot=True, max_cycles=1)
+            finally:
+                t_ar.close()
+            self.assertFalse(rep_ar["ok"])
+            self.assertEqual(rep_ar["error"]["code"], "safe_boot_required")
+            self.assertEqual(uart_ar.mdlc_cmds, [])
+
+            # 9c: SAFE_BOOT drift at pre_transfer (auto_restore or persist_write flips before cycle 2)
+            for flag_name, flag_val in (("safe_boot", False), ("auto_restore", True), ("persist_write", True)):
+                with self.subTest(mid_safe_boot_flip=flag_name):
+                    mf2 = tdp / f"sb_{flag_name}.c"
+                    mf2.write_text(_make_source("own_mod", 1), encoding="utf-8", newline="\n")
+                    uart_sb = SimulatedEsp32S31UART(safe_boot=True, auto_restore=False, persist_write=False)
+                    h_sb, t_sb, _ = _make_watch_harness(uart_sb)
+                    p1 = threading.Event()
+
+                    def _cb_sb(ev: dict[str, Any]) -> None:
+                        if ev.get("event") == "push_ok":
+                            p1.set()
+
+                    def _flip_sb() -> None:
+                        assert p1.wait(timeout=5.0)
+                        setattr(uart_sb, flag_name, flag_val)
+                        _atomic_write_text(mf2, _make_source("own_mod", 2))
+
+                    ft = threading.Thread(target=_flip_sb, daemon=True)
+                    ft.start()
+                    try:
+                        rep_sb = watch_dev.run_dev_watch(
+                            mf2,
+                            harness=h_sb,
+                            require_safe_boot=True,
+                            initial_push=True,
+                            poll_ms=5.0,
+                            debounce_ms=5.0,
+                            max_cycles=2,
+                            event_callback=_cb_sb,
+                        )
+                    finally:
+                        ft.join(timeout=5.0)
+                        t_sb.close()
+                    self.assertFalse(rep_sb["ok"])
+                    self.assertTrue(rep_sb["safety_stopped"])
+                    self.assertEqual(rep_sb["error"]["code"], "safe_boot_required")
+                    self.assertEqual(len(uart_sb.mdlc_cmds), 1)  # Cycle 2 blocked BEFORE send!
+
+            # 9d: Pre-unload re-verification refuses exit unload if slot/CRC/identity/SAFE_BOOT/store drifted!
+            pre_unload_faults = [
+                ("slot_crc_changed", "slot_ownership_lost"),
+                ("slot_crc_unknown", "slot_ownership_lost"),
+                ("slot_vanished", "slot_ownership_lost"),
+                ("elf_drifted", "target_identity_changed"),
+                ("safe_boot_drifted", "safe_boot_required"),
+                ("store_drifted", "persisted_store_changed"),
+            ]
+            for fault, exp_code in pre_unload_faults:
+                with self.subTest(pre_unload_fault=fault):
+                    uart_u = SimulatedEsp32S31UART(safe_boot=True, auto_restore=False, persist_write=False)
+                    h_u, t_u, _ = _make_watch_harness(uart_u)
+
+                    def _mutate_after_push(ev: dict[str, Any]) -> None:
+                        if ev.get("event") != "push_ok":
+                            return
+                        if fault == "slot_crc_changed":
+                            uart_u.slots["own_mod"]["crc32"] = "0xBAD0BEEF"
+                        elif fault == "slot_crc_unknown":
+                            uart_u.slots["own_mod"]["crc32"] = None
+                        elif fault == "slot_vanished":
+                            del uart_u.slots["own_mod"]
+                        elif fault == "elf_drifted":
+                            uart_u.elf_sha = ELF_SHA_B
+                        elif fault == "safe_boot_drifted":
+                            uart_u.auto_restore = True
+                        elif fault == "store_drifted":
+                            uart_u.persisted_modules.append({"name": "extra", "stored_bytes": 64, "crc32": "0x44444444"})
+
+                    try:
+                        rep_u = watch_dev.run_dev_watch(
+                            mf,
+                            harness=h_u,
+                            require_safe_boot=True,
+                            initial_push=True,
+                            max_cycles=1,
+                            unload_on_exit=True,
+                            event_callback=_mutate_after_push,
+                        )
+                    finally:
+                        t_u.close()
+
+                    self.assertFalse(rep_u["ok"], f"{fault} MUST fail and refuse unload!")
+                    self.assertTrue(rep_u["safety_stopped"])
+                    self.assertEqual(rep_u["error"]["code"], exp_code)
+                    self.assertEqual([c for c in uart_u.console_cmds if c.startswith("unload")], [])
+                    self.assertTrue(rep_u["unload_on_exit_result"]["refused"])
+                    self.assertFalse(rep_u["unload_on_exit_result"]["attempted"])
+
+            # 9e: Conservative Ctrl+C during in-flight push refuses automatic unload and marks outcome_unknown!
+            uart_ic = SimulatedEsp32S31UART()
+            h_ic, t_ic, _ = _make_watch_harness(uart_ic)
+            orig_push = h_ic.push
+            push_calls = {"n": 0}
+
+            def _interrupt_on_second_push(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                push_calls["n"] += 1
+                if push_calls["n"] == 2:
+                    raise KeyboardInterrupt()
+                return orig_push(*args, **kwargs)
+
+            h_ic.push = _interrupt_on_second_push  # type: ignore[method-assign]
+            mf_ic = tdp / "ic.c"
+            mf_ic.write_text(_make_source("own_mod", 1), encoding="utf-8", newline="\n")
+            p1_ic = threading.Event()
+
+            def _cb_ic(ev: dict[str, Any]) -> None:
+                if ev.get("event") == "push_ok":
+                    p1_ic.set()
+
+            def _save_for_interrupt() -> None:
+                assert p1_ic.wait(timeout=5.0)
+                _atomic_write_text(mf_ic, _make_source("own_mod", 2))
+
+            it = threading.Thread(target=_save_for_interrupt, daemon=True)
+            it.start()
+            try:
+                rep_ic = watch_dev.run_dev_watch(
+                    mf_ic,
+                    harness=h_ic,
+                    initial_push=True,
+                    poll_ms=5.0,
+                    debounce_ms=5.0,
+                    max_cycles=0,
+                    unload_on_exit=True,
+                    event_callback=_cb_ic,
+                )
+            finally:
+                it.join(timeout=5.0)
+                t_ic.close()
+
+            self.assertFalse(rep_ic["ok"])
+            self.assertTrue(rep_ic["safety_stopped"])
+            self.assertEqual(rep_ic["stop_reason"], "keyboard_interrupt_during_push")
+            self.assertEqual(rep_ic["error"]["code"], "interrupted_during_push")
+            self.assertTrue(rep_ic["error"]["outcome_unknown"])
+            self.assertEqual(rep_ic["exit_code"], EXIT_DEVICE_ERROR)
+            # MUST NOT send unload when Ctrl+C interrupted an in-flight transfer!
+            self.assertEqual([c for c in uart_ic.console_cmds if c.startswith("unload")], [])
+            self.assertTrue(rep_ic["unload_on_exit_result"]["refused"])
+            self.assertFalse(rep_ic["unload_on_exit_result"]["attempted"])
 
 
 if __name__ == "__main__":

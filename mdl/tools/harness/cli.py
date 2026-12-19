@@ -45,6 +45,9 @@ from mdl.tools.harness.watch_dev import (  # noqa: E402
     format_watch_event_human,
     resolve_watch_source,
     run_dev_watch,
+    safe_dump_json_for_stream,
+    safe_write_text,
+    validate_watch_output_paths,
 )
 from mdl.tools.harness.dict_codec import (  # noqa: E402
     DEFAULT_C_HEADER_PATH,
@@ -410,9 +413,9 @@ def _format_human(result: dict[str, Any]) -> str:
 
 def _emit(result: dict[str, Any], as_json: bool) -> int:
     if as_json:
-        sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+        safe_write_text(sys.stdout, safe_dump_json_for_stream(result, sys.stdout) + "\n")
     else:
-        sys.stdout.write(_format_human(result) + "\n")
+        safe_write_text(sys.stdout, _format_human(result) + "\n")
     if result.get("ok"):
         return EXIT_OK
     return int(result.get("error", {}).get("exit_code", EXIT_DEVICE_ERROR))
@@ -636,13 +639,21 @@ def main(argv: list[str] | None = None) -> int:
         watch_baud = int(args.baud) if baud_explicit else (
             DEFAULT_WATCH_BAUD if args.target == DEFAULT_WATCH_TARGET else int(args.baud)
         )
-        # Validate arguments & source file strictly BEFORE constructing/opening any transport!
+        # Validate arguments, source file, and output path collisions strictly BEFORE constructing/opening any transport!
+        raw_mock_state = getattr(args, "mock_state", None)
         try:
             _require_finite_float("--poll-ms", args.poll_ms, allow_zero=False)
             _require_finite_float("--debounce-ms", args.debounce_ms, allow_zero=True)
             if args.max_cycles < 0:
                 raise ValueError(f"--max-cycles must be >= 0, got {args.max_cycles}")
-            resolve_watch_source(args.source, name_override=args.name)
+            resolved_src, _ = resolve_watch_source(args.source, name_override=args.name)
+            validate_watch_output_paths(
+                resolved_src,
+                source_input=args.source,
+                out_path=args.out,
+                event_log_path=args.event_log,
+                mock_state_path=raw_mock_state,
+            )
         except (FileNotFoundError, ValueError, KeyError, OSError) as exc:
             return _emit(
                 {
@@ -653,20 +664,25 @@ def main(argv: list[str] | None = None) -> int:
                         "code": "invalid_arguments",
                         "exit_code": EXIT_ARG_ERROR,
                         "message": str(exc),
-                        "next_action": "Verify source path, --target, --poll-ms, --debounce-ms, and --max-cycles.",
+                        "next_action": "Verify source path, output paths, --target, --poll-ms, --debounce-ms, and --max-cycles.",
                     },
                 },
                 as_json,
             )
         dw_transport: Any = None
+        dw_state_path = Path(raw_mock_state) if raw_mock_state else None
         try:
             if use_mock:
-                dw_transport = MockDeviceTransport(target=args.target, dict_codec=codec)
+                if dw_state_path and dw_state_path.is_file():
+                    dw_state = json.loads(dw_state_path.read_text(encoding="utf-8"))
+                    dw_transport = MockDeviceTransport.from_device_state(dw_state, dict_codec=codec)
+                else:
+                    dw_transport = MockDeviceTransport(target=args.target, dict_codec=codec)
             else:
                 dw_transport = SerialDeviceTransport(use_port, watch_baud, target=args.target)
             dw_harness = MdlHarness(transport=dw_transport, dict_codec=codec)
             cli_cmd = "python -m mdl.tools.harness " + " ".join(raw_argv)
-            ev_cb = None if as_json else (lambda ev: sys.stdout.write(format_watch_event_human(ev) + "\n") or sys.stdout.flush())
+            ev_cb = None if as_json else (lambda ev: safe_write_text(sys.stdout, format_watch_event_human(ev) + "\n"))
             report = run_dev_watch(
                 args.source,
                 harness=dw_harness,
@@ -683,9 +699,13 @@ def main(argv: list[str] | None = None) -> int:
                 require_empty_target_slot=bool(args.require_empty_target_slot),
                 unload_on_exit=bool(args.unload_on_exit),
                 event_log_path=args.event_log,
+                out_path=args.out,
+                mock_state_path=raw_mock_state,
                 event_callback=ev_cb,
                 cli_command=cli_cmd.strip(),
             )
+            if use_mock and dw_state_path is not None and report.get("ok"):
+                _save_mock_state(dw_transport, dw_state_path)
         except (FileNotFoundError, ValueError, KeyError, DictError, OSError) as exc:
             return _emit(
                 {
@@ -696,7 +716,7 @@ def main(argv: list[str] | None = None) -> int:
                         "code": "invalid_arguments",
                         "exit_code": EXIT_ARG_ERROR,
                         "message": str(exc),
-                        "next_action": "Verify source path, --target, --poll-ms, --debounce-ms, and --max-cycles.",
+                        "next_action": "Verify source path, output paths, --target, --poll-ms, --debounce-ms, and --max-cycles.",
                     },
                 },
                 as_json,
@@ -709,7 +729,7 @@ def main(argv: list[str] | None = None) -> int:
             out_p.parent.mkdir(parents=True, exist_ok=True)
             out_p.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         if as_json:
-            sys.stdout.write(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+            safe_write_text(sys.stdout, safe_dump_json_for_stream(report, sys.stdout) + "\n")
         return int(report["exit_code"])
 
     # Handle `watch-e2e` (reuses MdlHarness.push() + explicit transport selection)
