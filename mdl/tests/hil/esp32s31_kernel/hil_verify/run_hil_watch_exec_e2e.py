@@ -40,6 +40,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -101,6 +102,42 @@ DEFAULT_CYCLES = 5
 MAX_CYCLES = 50
 DEFAULT_POLL_MS = 20.0
 DEFAULT_EXEC_TIMEOUT_S = 2.0
+FIXED_2S_BUDGET_MS = float(BUDGET_E2E_MS)
+
+
+def _require_positive_finite(name: str, value: Any) -> float:
+    """Strictly require a finite float > 0; reject bool, NaN, +/-Inf, 0, and negatives."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number > 0, got {value!r}")
+    fval = float(value)
+    if not math.isfinite(fval) or fval <= 0.0:
+        raise ValueError(f"{name} must be a finite number > 0, got {value!r}")
+    return fval
+
+
+def evaluate_round_latency_gates(raw_elapsed_ms: float, custom_budget_ms: float) -> dict[str, Any]:
+    """Evaluate fixed strict <2000ms acceptance independently from optional custom budget.
+
+    Rules:
+      - `within_2s_budget` ALWAYS uses unrounded `raw_elapsed_ms < 2000.0` (strictly `<`).
+      - `custom_budget_ms` MUST be finite and `> 0`; evaluated separately in `within_custom_budget`
+        and NEVER relaxes or substitutes for the fixed 2s acceptance threshold.
+    """
+    cb = _require_positive_finite("budget_ms", custom_budget_ms)
+    raw_ok = (
+        not isinstance(raw_elapsed_ms, bool)
+        and isinstance(raw_elapsed_ms, (int, float))
+        and math.isfinite(float(raw_elapsed_ms))
+        and float(raw_elapsed_ms) >= 0.0
+    )
+    raw_val = float(raw_elapsed_ms) if raw_ok else None
+    return {
+        "raw_elapsed_ms": raw_val,
+        "fixed_2s_budget_ms": FIXED_2S_BUDGET_MS,
+        "within_2s_budget": bool(raw_val is not None and raw_val < FIXED_2S_BUDGET_MS),
+        "custom_budget_ms": cb,
+        "within_custom_budget": bool(raw_val is not None and raw_val < cb),
+    }
 
 LIVE_EXEC_OK_RE = re.compile(
     r"^LIVE_EXEC_OK:\s+rev=(?P<rev>\d+)\s+ch=(?P<ch>\d+)\s+ans=(?P<ans>\d+)\s+calls=(?P<calls>\d+)$"
@@ -378,10 +415,14 @@ def run_watch_exec_e2e(
     challenge_salt: int | None = None,
 ) -> dict[str, Any]:
     """Execute behavioral save-to-verified-answer hot-swap acceptance in an isolated directory."""
-    if not (1 <= cycles <= MAX_CYCLES):
-        raise ValueError(f"cycles must be in [1, {MAX_CYCLES}], got {cycles}")
-    if poll_ms <= 0:
-        raise ValueError(f"poll_ms must be > 0, got {poll_ms}")
+    if isinstance(cycles, bool) or not isinstance(cycles, int) or not (1 <= cycles <= MAX_CYCLES):
+        raise ValueError(f"cycles must be an int in [1, {MAX_CYCLES}], got {cycles!r}")
+    poll_ms = _require_positive_finite("poll_ms", poll_ms)
+    save_timeout_s = _require_positive_finite("save_timeout_s", save_timeout_s)
+    exec_timeout_s = _require_positive_finite("exec_timeout_s", exec_timeout_s)
+    custom_budget_ms = _require_positive_finite("budget_ms", budget_ms)
+    if isinstance(max_heap_drift_bytes, bool) or not isinstance(max_heap_drift_bytes, int) or max_heap_drift_bytes < 0:
+        raise ValueError(f"max_heap_drift_bytes must be an int >= 0, got {max_heap_drift_bytes!r}")
     if not source_path.is_file():
         raise FileNotFoundError(f"Probe module source not found: {source_path}")
 
@@ -595,13 +636,14 @@ def run_watch_exec_e2e(
                             fh.flush()
                         for attempt in range(40):
                             try:
+                                save_perf_box["t"] = time.perf_counter()
                                 tmp_w.replace(tmp_mod)
                                 break
                             except PermissionError:
+                                save_perf_box["t"] = None
                                 if attempt == 39:
                                     raise
                                 time.sleep(0.005)
-                        save_perf_box["t"] = time.perf_counter()
                     except Exception as wexc:
                         save_perf_box["err"] = str(wexc)
 
@@ -617,6 +659,13 @@ def run_watch_exec_e2e(
                 wt.join(timeout=2.0)
                 if save_perf_box["err"]:
                     raise RuntimeError(f"cycle {cyc} temp source write failed: {save_perf_box['err']}")
+                if save_ev is not None and save_ev.get("save_perf_s") is None and save_perf_box["t"] is not None:
+                    save_ev = dict(save_ev)
+                    save_ev["save_perf_s"] = float(save_perf_box["t"])
+                    save_ev["detect_ms"] = max(
+                        0.0,
+                        round((float(save_ev["detect_perf_s"]) - float(save_perf_box["t"])) * 1000.0, 3),
+                    )
 
                 row: dict[str, Any] = {
                     "cycle": cyc,
@@ -634,7 +683,10 @@ def run_watch_exec_e2e(
                     "crc_changed": False,
                     "push_ok": False,
                     "behavior_verified": False,
+                    "fixed_2s_budget_ms": FIXED_2S_BUDGET_MS,
                     "within_2s_budget": False,
+                    "custom_budget_ms": custom_budget_ms,
+                    "within_custom_budget": False,
                     "detect_ms": None,
                     "mock_ms": None,
                     "compile_pack_ms": None,
@@ -642,6 +694,7 @@ def run_watch_exec_e2e(
                     "verify_ms": None,
                     "save_to_crc_verify_ms": None,
                     "exec_cmd_ms": None,
+                    "save_to_verified_answer_raw_ms": None,
                     "save_to_verified_answer_ms": None,
                     "parsed_exec": None,
                     "ok": False,
@@ -714,8 +767,11 @@ def run_watch_exec_e2e(
                 t_exec0 = time.perf_counter()
                 raw_exec = console_bridge.console_cmd(f"{PROBE_CMD_NAME} {challenge}", timeout_s=exec_timeout_s)
                 exec_done_perf_s = time.perf_counter()
-                row["exec_cmd_ms"] = round((exec_done_perf_s - t_exec0) * 1000.0, 3)
-                row["save_to_verified_answer_ms"] = round((exec_done_perf_s - save_perf_s) * 1000.0, 3)
+                raw_exec_cmd_ms = (exec_done_perf_s - t_exec0) * 1000.0
+                raw_answer_ms = (exec_done_perf_s - save_perf_s) * 1000.0
+                row["exec_cmd_ms"] = round(raw_exec_cmd_ms, 3)
+                row["save_to_verified_answer_raw_ms"] = raw_answer_ms
+                row["save_to_verified_answer_ms"] = round(raw_answer_ms, 3)
 
                 ok_exec, reason_exec, parsed_exec = validate_live_exec_output(
                     raw_exec,
@@ -734,8 +790,10 @@ def run_watch_exec_e2e(
                     rounds_records.append(row)
                     raise RuntimeError(row["error"])
 
+                gates = evaluate_round_latency_gates(raw_answer_ms, custom_budget_ms)
                 row["behavior_verified"] = True
-                row["within_2s_budget"] = float(row["save_to_verified_answer_ms"]) < float(budget_ms)
+                row["within_2s_budget"] = gates["within_2s_budget"]
+                row["within_custom_budget"] = gates["within_custom_budget"]
                 row["ok"] = True
                 jf.write(json.dumps(row, ensure_ascii=False) + "\n")
                 jf.flush()
@@ -835,6 +893,7 @@ def run_watch_exec_e2e(
     passed_cycles = sum(1 for r in rounds_records if r["ok"] and r["behavior_verified"])
     failed_cycles = cycles - passed_cycles
     under_2s_cycles = sum(1 for r in rounds_records if r["ok"] and r["within_2s_budget"])
+    within_custom_cycles = sum(1 for r in rounds_records if r["ok"] and r["within_custom_budget"])
     all_functional_ok = (
         error_text == ""
         and len(rep.checks) > 0
@@ -842,6 +901,7 @@ def run_watch_exec_e2e(
         and passed_cycles == cycles
     )
     all_under_2s = all_functional_ok and (under_2s_cycles == cycles)
+    all_within_custom = all_functional_ok and (within_custom_cycles == cycles)
 
     tele = transport_open_telemetry(dev)
     hil_verified = bool(
@@ -871,15 +931,20 @@ def run_watch_exec_e2e(
         "transport_class": tclass,
         "transport_telemetry": tele,
         "crc_is_not_execution_proof": True,
+        "custom_budget_cannot_relax_2s_acceptance": True,
         "hil_verified": hil_verified,
         "hil_watch_exec_under_2s_accepted": hil_under_2s_accepted,
         "acceptance_verdict": verdict,
-        "budget_ms": budget_ms,
+        "fixed_2s_budget_ms": FIXED_2S_BUDGET_MS,
+        "custom_budget_ms": custom_budget_ms,
+        "budget_ms": custom_budget_ms,
         "cycles_target": cycles,
         "cycles_behavior_passed": passed_cycles,
         "cycles_failed": failed_cycles,
         "cycles_under_2s": under_2s_cycles,
         "all_cycles_under_2s": all_under_2s,
+        "cycles_within_custom_budget": within_custom_cycles,
+        "all_cycles_within_custom_budget": all_within_custom,
         "latency_metrics_ms": {
             "save_to_crc_verify_ms_legacy_metric": summarize_distribution(save_to_crc_list),
             "save_to_verified_answer_ms": summarize_distribution(save_to_answer_list),
@@ -925,8 +990,15 @@ def main(argv: list[str] | None = None) -> int:
     if not (1 <= args.cycles <= MAX_CYCLES):
         print(f"[WATCH_EXEC_E2E] REFUSED: --cycles {args.cycles} out of range [1, {MAX_CYCLES}].")
         return 2
-    if args.poll_ms <= 0 or args.budget_ms <= 0:
-        print("[WATCH_EXEC_E2E] REFUSED: --poll-ms and --budget-ms must be > 0.")
+    try:
+        _require_positive_finite("--poll-ms", args.poll_ms)
+        _require_positive_finite("--budget-ms", args.budget_ms)
+        _require_positive_finite("--exec-timeout-s", args.exec_timeout_s)
+    except ValueError as exc:
+        print(f"[WATCH_EXEC_E2E] REFUSED: {exc}")
+        return 2
+    if args.max_heap_drift_bytes < 0:
+        print(f"[WATCH_EXEC_E2E] REFUSED: --max-heap-drift-bytes must be >= 0, got {args.max_heap_drift_bytes}.")
         return 2
 
     # Pre-serial fail-closed gate (NEVER opens COM7 without passing HIL L1 & valid source template!)
@@ -978,6 +1050,8 @@ def main(argv: list[str] | None = None) -> int:
         f"[WATCH_EXEC_E2E] verdict={report['acceptance_verdict']} passed={report['passed']} "
         f"cycles={report['cycles_behavior_passed']}/{report['cycles_target']} "
         f"under_2s={report['cycles_under_2s']}/{report['cycles_target']} "
+        f"within_custom={report['cycles_within_custom_budget']}/{report['cycles_target']}"
+        f"(budget={report['custom_budget_ms']}ms) "
         f"save_to_answer_p50={st.get('p50')}ms p95={st.get('p95')}ms max={st.get('max')}ms "
         f"out={report['isolated_output_dir']} error={report['error']!r}"
     )

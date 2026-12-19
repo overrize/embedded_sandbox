@@ -642,6 +642,11 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-19 antigravity（K5.9-N1 固定 2s 原始耗时门槛加固与前轮实板有效结果补录）
+
+- **补录前轮 `31de97e` 实板默认 `2000 ms` 有效结果并返修时间门槛（`docs/mdl_audit.md` §58）**：记录 ESP32-S31 `SAFE_BOOT`（`de28a8063aaf766a`）20 轮自动保存/4 种逻辑/真实 `mock_host`+编译+推送+挑战校验全过（保存至正确应答 `p50=636.5285 / p95=663.86325 / max=676.408 ms`、零漂移、空槽、三原应用 CRC 未变）；修改 `mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_watch_exec_e2e.py`，所有 2s 命名字段（`within_2s_budget`/`cycles_under_2s`/`all_cycles_under_2s`）及 HIL 结论强制基于未四舍五入原始耗时 `save_to_verified_answer_raw_ms` 严格 `< 2000.0 ms`，自定义预算另列为 `custom_budget_ms`/`within_custom_budget`/`cycles_within_custom_budget`/`all_cycles_within_custom_budget` 且 API/CLI 均在开串口前拒绝非有限值与非正数，不可放宽固定验收。
+- **离线验证**：扩展 `mdl/tools/harness/test_k5_9n_watch_exec_e2e.py` 至 **9/9 PASS**（新增 `10/5000 ms` 自定义预算隔离、`exec_delay_s=2.1` 复现、`1999.999/1999.9996/2000/2000.0004/2000.001 ms` 边界与 HIL 离线模拟及 CLI 退出码/坏参断言）；全量 Python 回归 **182/182 PASS**（24 套件）；严格离线未开设备，修改后脚本未重新上板复测。
+
 ### 2026-12-19 antigravity（K5.9-N 行为级保存热更生效验证链路）
 
 - **补录 K5.9-M1 验收并新增行为级保存热更验收链路（`docs/mdl_audit.md` §57）**：保留既有 `save_to_effective.py` 7 节点 CRC 口径不变，新增零外设专用 RV32 探测模块 `mdl/tests/modules/live_exec_probe/module.c`、`hil_common.py` `exec_probe` Tier-1 提示符消歧规则，以及独立入口 `mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_watch_exec_e2e.py`；仅在隔离临时副本中按轮次改写 4 类真实代数逻辑，经真实文件保存监听、`MdlHarness.push()`（`mock_host` + RV32 编译打包 + RAM-only 推送 + CRC 回读）与单串口句柄 K5.9-L1 自适应控制台发起新鲜挑战，强校验 `LIVE_EXEC_OK` + `cmd_ret` + `calls==1`，单独报告 `save_to_verified_answer_ms` 并明示 `crc_is_not_execution_proof: true`，结束后仅按名 RAM 卸载 `live_exec_probe` 并复核资源与 `mdl_store`。

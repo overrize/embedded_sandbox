@@ -734,7 +734,7 @@ class TestK59NWatchExecE2E(unittest.TestCase):
                 self.assertTrue(rep["cleanup_on_failure"]["unloaded_ok"])
                 self.assertTrue(rep["cleanup_on_failure"]["mdl_store_unchanged"])
 
-    def test_05_same_crc_across_cycles_and_over_2s_budget_rejected(self) -> None:
+    def test_05_same_crc_and_custom_budgets_10ms_and_5000ms_never_alter_2s_gate(self) -> None:
         # 5a: Identical CRC32 across cycles MUST fail
         with tempfile.TemporaryDirectory(prefix="k59n_samecrc_") as td:
             ev_dir = Path(td) / "evidence"
@@ -762,8 +762,8 @@ class TestK59NWatchExecE2E(unittest.TestCase):
             self.assertIn("crc32 did not change", rep["error"].lower())
             self.assertEqual(uart.slots, {})
 
-        # 5b: Over-budget round marks all_cycles_under_2s=False even when behavior passes
-        with tempfile.TemporaryDirectory(prefix="k59n_budget_") as td:
+        # 5b: Stricter custom budget (10ms) with ~45ms elapsed MUST NOT corrupt 2s fields!
+        with tempfile.TemporaryDirectory(prefix="k59n_budget10_") as td:
             ev_dir = Path(td) / "evidence"
             out_dir = Path(td) / "out"
             _write_passing_l1(ev_dir, mode="MOCK")
@@ -787,10 +787,67 @@ class TestK59NWatchExecE2E(unittest.TestCase):
             finally:
                 transport.close()
             self.assertTrue(rep["passed"])
+            self.assertEqual(rep["fixed_2s_budget_ms"], 2000.0)
+            self.assertEqual(rep["custom_budget_ms"], 10.0)
+            self.assertTrue(rep["custom_budget_cannot_relax_2s_acceptance"])
             self.assertEqual(rep["cycles_behavior_passed"], 2)
+            # Both rounds took ~45ms (< 2000ms) -> 2s metrics MUST reflect <2000ms!
+            self.assertEqual(rep["cycles_under_2s"], 2)
+            self.assertTrue(rep["all_cycles_under_2s"])
+            # Custom 10ms budget tracked separately
+            self.assertEqual(rep["cycles_within_custom_budget"], 0)
+            self.assertFalse(rep["all_cycles_within_custom_budget"])
+            self.assertFalse(rep["hil_watch_exec_under_2s_accepted"])
+            self.assertEqual(rep["acceptance_verdict"], "MOCK_WATCH_EXEC_E2E_NOT_HIL")
+            rows = [json.loads(ln) for ln in Path(rep["rounds_jsonl"]).read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(rows), 2)
+            for row in rows:
+                self.assertLess(row["save_to_verified_answer_raw_ms"], 2000.0)
+                self.assertGreaterEqual(row["save_to_verified_answer_raw_ms"], 10.0)
+                self.assertTrue(row["within_2s_budget"])
+                self.assertFalse(row["within_custom_budget"])
+
+        # 5c: Looser custom budget (5000ms) with exec_delay_s=2.1 (>2000ms) MUST NEVER pass 2s gate!
+        with tempfile.TemporaryDirectory(prefix="k59n_budget5000_") as td:
+            ev_dir = Path(td) / "evidence"
+            out_dir = Path(td) / "out"
+            _write_passing_l1(ev_dir, mode="MOCK")
+            uart = InMemoryKernelUART(exec_delay_s=2.1)
+            harness, bridge, transport = _make_harness_with_sim_uart(uart)
+            try:
+                rep = k59n.run_watch_exec_e2e(
+                    harness,
+                    bridge,
+                    ev_dir,
+                    out_dir,
+                    cycles=1,
+                    poll_ms=5.0,
+                    exec_timeout_s=5.0,
+                    budget_ms=5000.0,
+                    run_id=FIXED_RUN_ID,
+                    device_mac=FIXED_MAC,
+                    expected_elf_sha256=FIXED_ELF_SHA,
+                    port="SIM_COM7",
+                    mode="MOCK",
+                )
+            finally:
+                transport.close()
+            self.assertTrue(rep["passed"])
+            self.assertEqual(rep["fixed_2s_budget_ms"], 2000.0)
+            self.assertEqual(rep["custom_budget_ms"], 5000.0)
+            self.assertEqual(rep["cycles_behavior_passed"], 1)
+            # Raw elapsed > 2000ms -> ALL 2s fields MUST be False/0 regardless of budget_ms=5000!
             self.assertEqual(rep["cycles_under_2s"], 0)
             self.assertFalse(rep["all_cycles_under_2s"])
             self.assertFalse(rep["hil_watch_exec_under_2s_accepted"])
+            # Separate custom budget records 1/1 within 5000ms
+            self.assertEqual(rep["cycles_within_custom_budget"], 1)
+            self.assertTrue(rep["all_cycles_within_custom_budget"])
+            rows = [json.loads(ln) for ln in Path(rep["rounds_jsonl"]).read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(rows), 1)
+            self.assertGreaterEqual(rows[0]["save_to_verified_answer_raw_ms"], 2000.0)
+            self.assertFalse(rows[0]["within_2s_budget"])
+            self.assertTrue(rows[0]["within_custom_budget"])
 
     def test_06_pre_serial_and_pre_run_fail_closed_gates(self) -> None:
         with tempfile.TemporaryDirectory(prefix="k59n_gates_") as td:
@@ -863,6 +920,206 @@ class TestK59NWatchExecE2E(unittest.TestCase):
         self.assertEqual(save_to_effective.BUDGET_E2E_MS, 2000.0)
         self.assertEqual(len(save_to_effective.REQUIRED_E2E_NODES), 7)
         self.assertTrue(callable(save_to_effective.wait_for_file_save))
+
+    def test_08_strict_2s_boundaries_raw_precision_and_hil_verdict_isolation(self) -> None:
+        # 8a: Direct boundary matrix for evaluate_round_latency_gates (1999.999 / 1999.9996 / 2000 / 2000.0004 / 2000.001)
+        boundary_cases = [
+            # (raw_ms, custom_budget_ms, exp_2s, exp_custom)
+            (1999.999, 2000.0, True, True),
+            (1999.999, 10.0, True, False),
+            (1999.999, 5000.0, True, True),
+            (1999.9996, 2000.0, True, True),   # rounds to 2000.0 at 3dp, raw is strictly < 2000.0
+            (2000.0, 2000.0, False, False),    # strict < 2000.0
+            (2000.0, 5000.0, False, True),     # custom 5000ms cannot relax 2s!
+            (2000.0004, 5000.0, False, True),  # rounds to 2000.0 at 3dp, raw > 2000.0
+            (2000.001, 2000.0, False, False),
+            (2000.001, 5000.0, False, True),
+            (2000.001, 10.0, False, False),
+            (float("nan"), 5000.0, False, False),
+            (float("inf"), 5000.0, False, False),
+            (float("-inf"), 5000.0, False, False),
+            (-0.001, 5000.0, False, False),
+        ]
+        for raw_ms, cb_ms, exp_2s, exp_cb in boundary_cases:
+            with self.subTest(raw_ms=raw_ms, custom_budget_ms=cb_ms):
+                g = k59n.evaluate_round_latency_gates(raw_ms, cb_ms)
+                self.assertEqual(g["fixed_2s_budget_ms"], 2000.0)
+                self.assertEqual(g["custom_budget_ms"], cb_ms)
+                self.assertEqual(g["within_2s_budget"], exp_2s)
+                self.assertEqual(g["within_custom_budget"], exp_cb)
+
+        # 8b: End-to-end offline simulation asserting exact raw 1999.999 / 1999.9996 / 2000.0 / 2000.001 ms
+        #     on HIL-mode verdict path (without touching any physical serial port!).
+        sim_cases = [
+            # (raw_ms, budget_ms, exp_under_2s, exp_custom, exp_hil_accepted, exp_verdict)
+            (1999.999, 10.0, True, False, True, "HIL_WATCH_EXEC_E2E_PASS_UNDER_2S"),
+            (1999.9996, 2000.0, True, True, True, "HIL_WATCH_EXEC_E2E_PASS_UNDER_2S"),
+            (2000.0, 5000.0, False, True, False, "HIL_WATCH_EXEC_E2E_OVER_2S"),
+            (2000.001, 5000.0, False, True, False, "HIL_WATCH_EXEC_E2E_OVER_2S"),
+        ]
+        for target_raw_ms, cb_ms, exp_2s, exp_cb, exp_hil_acc, exp_verdict in sim_cases:
+            with self.subTest(sim_raw_ms=target_raw_ms, budget_ms=cb_ms), tempfile.TemporaryDirectory(prefix="k59n_bnd_") as td:
+                ev_dir = Path(td) / "evidence"
+                out_dir = Path(td) / "out"
+                _write_passing_l1(ev_dir, mode="HIL")
+
+                uart = InMemoryKernelUART()
+                harness, bridge, transport = _make_harness_with_sim_uart(uart)
+                orig_wait = k59n.wait_for_file_save
+                orig_console_cmd = bridge.console_cmd
+                save_anchor_s = 1000.0
+
+                def _controlled_wait(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                    ev = orig_wait(*args, **kwargs)
+                    assert ev is not None
+                    ev = dict(ev)
+                    ev["save_perf_s"] = save_anchor_s
+                    return ev
+
+                # Ensure exec_done_perf_s - save_anchor_s == target_raw_ms / 1000.0 exactly
+                real_pc = time.perf_counter
+                state = {"override_next_exec_done": False}
+
+                def _wrapped_console_cmd(cmd: str, timeout_s: float = 2.0) -> str:
+                    res = orig_console_cmd(cmd, timeout_s=timeout_s)
+                    if cmd.startswith(k59n.PROBE_CMD_NAME):
+                        state["override_next_exec_done"] = True
+                    return res
+
+                def _controlled_perf_counter() -> float:
+                    if state["override_next_exec_done"]:
+                        state["override_next_exec_done"] = False
+                        return save_anchor_s + (target_raw_ms / 1000.0)
+                    return real_pc()
+
+                bridge.console_cmd = _wrapped_console_cmd  # type: ignore[method-assign]
+                try:
+                    with (
+                        mock.patch.object(k59n, "wait_for_file_save", side_effect=_controlled_wait),
+                        mock.patch.object(k59n.time, "perf_counter", side_effect=_controlled_perf_counter),
+                        mock.patch.object(k59n, "classify_transport", return_value="physical_serial"),
+                        mock.patch.object(
+                            k59n,
+                            "transport_open_telemetry",
+                            return_value={"transport_class": "physical_serial", "serial_port_opened": True},
+                        ),
+                    ):
+                        rep = k59n.run_watch_exec_e2e(
+                            harness,
+                            bridge,
+                            ev_dir,
+                            out_dir,
+                            cycles=1,
+                            poll_ms=5.0,
+                            budget_ms=cb_ms,
+                            run_id=FIXED_RUN_ID,
+                            device_mac=FIXED_MAC,
+                            expected_elf_sha256=FIXED_ELF_SHA,
+                            port="SIM_COM7",
+                            mode="HIL",
+                        )
+                finally:
+                    transport.close()
+
+                self.assertTrue(rep["passed"], f"Unexpected error: {rep['error']}")
+                self.assertEqual(rep["cycles_under_2s"], 1 if exp_2s else 0)
+                self.assertEqual(rep["all_cycles_under_2s"], exp_2s)
+                self.assertEqual(rep["cycles_within_custom_budget"], 1 if exp_cb else 0)
+                self.assertEqual(rep["all_cycles_within_custom_budget"], exp_cb)
+                self.assertEqual(rep["hil_watch_exec_under_2s_accepted"], exp_hil_acc)
+                self.assertEqual(rep["acceptance_verdict"], exp_verdict)
+                rows = [json.loads(ln) for ln in Path(rep["rounds_jsonl"]).read_text(encoding="utf-8").splitlines() if ln.strip()]
+                self.assertEqual(len(rows), 1)
+                self.assertAlmostEqual(rows[0]["save_to_verified_answer_raw_ms"], target_raw_ms, places=9)
+                self.assertEqual(rows[0]["within_2s_budget"], exp_2s)
+                self.assertEqual(rows[0]["within_custom_budget"], exp_cb)
+                if target_raw_ms == 1999.9996:
+                    # Rounded display value is 2000.0, yet raw < 2000.0 strictly passes!
+                    self.assertEqual(rows[0]["save_to_verified_answer_ms"], 2000.0)
+
+    def test_09_reject_non_finite_and_non_positive_budgets_api_and_cli(self) -> None:
+        bad_floats: list[Any] = [0, 0.0, -0.0, -1, -2000.0, float("nan"), float("inf"), float("-inf"), True, False]
+        with tempfile.TemporaryDirectory(prefix="k59n_badbudget_") as td:
+            tdp = Path(td)
+            ev_dir = tdp / "ev"
+            out_dir = tdp / "out"
+            _write_passing_l1(ev_dir, mode="HIL")
+            uart = InMemoryKernelUART()
+            harness, bridge, transport = _make_harness_with_sim_uart(uart)
+            try:
+                for bad in bad_floats:
+                    with self.subTest(api_budget=bad):
+                        with self.assertRaises(ValueError):
+                            k59n.evaluate_round_latency_gates(100.0, bad)
+                        with self.assertRaises(ValueError):
+                            k59n.run_watch_exec_e2e(
+                                harness, bridge, ev_dir, out_dir, cycles=1, budget_ms=bad, mode="MOCK"
+                            )
+                for kw in ("poll_ms", "save_timeout_s", "exec_timeout_s"):
+                    for bad in (0.0, -1.0, float("nan"), float("inf"), float("-inf")):
+                        with self.subTest(api_kw=kw, val=bad):
+                            with self.assertRaises(ValueError):
+                                k59n.run_watch_exec_e2e(
+                                    harness, bridge, ev_dir, out_dir, cycles=1, mode="MOCK", **{kw: bad}
+                                )
+            finally:
+                transport.close()
+            # Ensure out_dir was NEVER even created on rejected calls
+            self.assertFalse(out_dir.exists())
+
+            # CLI MUST reject non-finite / non-positive --budget-ms, --poll-ms, --exec-timeout-s with rc=2 BEFORE serial
+            with mock.patch.object(k59n, "SerialDeviceTransport", side_effect=AssertionError("MUST NOT OPEN SERIAL")):
+                for flag in ("--budget-ms", "--poll-ms", "--exec-timeout-s"):
+                    for bad_str in ("0", "-1", "-0.001", "nan", "NaN", "inf", "-inf", "Infinity", "-Infinity"):
+                        with self.subTest(cli_flag=flag, val=bad_str):
+                            rc = k59n.main([
+                                f"{flag}={bad_str}",
+                                "--evidence-dir", str(ev_dir),
+                                "--out-dir", str(out_dir),
+                            ])
+                            self.assertEqual(rc, 2)
+
+            # CLI exit code MUST follow strict <2000ms acceptance (NEVER relaxed by --budget-ms 5000,
+            # NEVER falsified by --budget-ms 10)
+            cli_verdict_cases = [
+                # (budget_str, hil_under_2s_accepted, verdict, under_2s, within_custom, expected_rc)
+                ("5000", False, "HIL_WATCH_EXEC_E2E_OVER_2S", 0, 1, 1),
+                ("10", True, "HIL_WATCH_EXEC_E2E_PASS_UNDER_2S", 1, 0, 0),
+            ]
+            for b_str, hil_acc, verdict, u2s, wcb, exp_rc in cli_verdict_cases:
+                with self.subTest(cli_budget=b_str, verdict=verdict):
+                    fake_transport = mock.MagicMock()
+                    fake_report = {
+                        "acceptance_verdict": verdict,
+                        "passed": True,
+                        "cycles_behavior_passed": 1,
+                        "cycles_target": 1,
+                        "cycles_under_2s": u2s,
+                        "cycles_within_custom_budget": wcb,
+                        "custom_budget_ms": float(b_str),
+                        "hil_watch_exec_under_2s_accepted": hil_acc,
+                        "isolated_output_dir": str(out_dir / "sim"),
+                        "error": "",
+                        "latency_metrics_ms": {
+                            "save_to_verified_answer_ms": {"p50": 2100.0 if not hil_acc else 600.0, "p95": 2100.0 if not hil_acc else 600.0, "max": 2100.0 if not hil_acc else 600.0}
+                        },
+                    }
+                    with (
+                        mock.patch.object(k59n, "SerialDeviceTransport", return_value=fake_transport),
+                        mock.patch.object(k59n, "run_watch_exec_e2e", return_value=fake_report) as m_run,
+                    ):
+                        rc = k59n.main([
+                            "--cycles", "1",
+                            "--budget-ms", b_str,
+                            "--evidence-dir", str(ev_dir),
+                            "--out-dir", str(out_dir),
+                            "--run-id", FIXED_RUN_ID,
+                            "--device-mac", FIXED_MAC,
+                            "--expected-elf-sha256", FIXED_ELF_SHA,
+                        ])
+                        self.assertEqual(rc, exp_rc)
+                        self.assertEqual(m_run.call_args.kwargs["budget_ms"], float(b_str))
+                        fake_transport.close.assert_called_once()
 
 
 if __name__ == "__main__":

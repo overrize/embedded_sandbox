@@ -1252,3 +1252,20 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   - 全量 Harness Python 离线回归：**180/180 PASS**（24 套件）。
 - **未验证项**：
   - **`HIL_WATCH_EXEC_E2E_NOT_RUN_ON_BOARD`**：本轮严格离线，未打开 `COM7`、未执行真机热更与 `< 2000 ms` 实板行为验收，留待 Codex 使用上述命令在 ESP32-S31 `SAFE_BOOT` 上实测。
+
+---
+
+## 58. K5.9-N1 固定 2s 原始耗时门槛加固与前轮真机有效结果补录（2026-12-19）
+
+- **前轮 K5.9-N 复核与真机默认预算有效结果补录（`31de97e`，据 Codex 复核记录）**：
+  - 独立单测 **7/7 PASS**；实板 ESP32-S31 `SAFE_BOOT`（`de28a8063aaf766a`，证据目录 `.agents/hil/k59n/watch_exec_20261219T041714Z_b9032998`），默认 `2000 ms` 预算，临时源码自动保存 20 次、覆盖 4 种计算逻辑、真实 `mock_host` / RV32 构建 / RAM 推送 / 行为校验，独立重算 20 个不同挑战的答案、`cmd_ret`、CRC 及旧版差异均正确；**保存至正确应答实测 `p50 = 636.5285 ms`、`p95 = 663.86325 ms`、`max = 676.408 ms`**，20/20 全过，零堆漂移、空槽、三个原应用 CRC 未变。
+  - **复现退修边界缺陷**：原实现用 `budget_ms` 判定 `within_2s_budget` 与 `cycles_under_2s`/`all_cycles_under_2s`/HIL 结论，复现 `InMemoryKernelUART(exec_delay_s=2.1)` + `cycles=1` + `budget_ms=5000` 实测 `2108.293 ms` 却误报 `cycles_under_2s=1`、`all_cycles_under_2s=True`；同时旧 `10 ms` 自定义预算也会污染 2s 命名指标。
+- **K5.9-N1 精准修复（[run_hil_watch_exec_e2e.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_watch_exec_e2e.py)）**：
+  1. **固定 `< 2000 ms` 原始耗时门槛**：新增 `FIXED_2S_BUDGET_MS = 2000.0` 与 `evaluate_round_latency_gates(raw_elapsed_ms, custom_budget_ms)`，记录未四舍五入的原始耗时 `save_to_verified_answer_raw_ms`；所有 2s 命名字段（逐轮 `within_2s_budget`、汇总 `cycles_under_2s`/`all_cycles_under_2s`）及 HIL 验收结论（`hil_watch_exec_under_2s_accepted`、`acceptance_verdict`、CLI 退出码）**强制使用原始耗时严格 `< 2000.0 ms`**。
+  2. **自定义预算完全分离且不可放宽固定验收**：另列 `custom_budget_ms`、`within_custom_budget`、`cycles_within_custom_budget`、`all_cycles_within_custom_budget` 与 `custom_budget_cannot_relax_2s_acceptance: true`；自定义预算（如 `10 ms` 或 `5000 ms`）绝不替代 2s 指标，也绝不可放宽固定 `< 2000 ms` HIL 验收。
+  3. **非有限值与非正数门控**：新增 `_require_positive_finite()`，在 API 与 CLI 开串口前拒绝 `NaN`/`Infinity`/`-Infinity`/`0`/负数/布尔值（CLI 返回退出码 `2` 且零串口打开）。
+- **离线验证结果（`MOCK_PASS`）**：
+  - [test_k5_9n_watch_exec_e2e.py](../mdl/tools/harness/test_k5_9n_watch_exec_e2e.py) 扩展至 **9/9 PASS**：覆盖 `10 ms`（`~45 ms` 时 `under_2s=2/2` 且 `within_custom=0/2`）与 `5000 ms`（`exec_delay_s=2.1` 时 `under_2s=0/1`、`all_cycles_under_2s=False` 且 `within_custom=1/1`）、`1999.999 / 1999.9996 / 2000.0 / 2000.0004 / 2000.001 ms` 精确边界与 HIL 结论离线模拟、API/CLI 非有限与非正参数拒收及退出码断言。
+  - 全量 Harness Python 离线回归：**182/182 PASS**（24 套件）。
+- **未验证项**：
+  - **`K59N1_POST_FIX_NOT_RERUN_ON_BOARD`**：本轮严格离线未打开设备、未对修改后的 `run_hil_watch_exec_e2e.py` 重新执行真机复测；上述实板 20 轮有效结果对应前轮 `31de97e` 默认 `2000 ms` 运行，且外部双解释器实板基线仍未采集。
