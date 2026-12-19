@@ -53,6 +53,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from build_l1_rv32_modules import L1_MODULE_SPECS, verify_mdl_against_spec  # noqa: E402
 from hil_common import (  # noqa: E402
+    VALID_READ_MODES,
     KernelSession,
     SerialKernelSession,
     StageReport,
@@ -253,6 +254,7 @@ def run_ram1000(
     device_mac: str = "",
     expected_elf_sha256: str = "",
     modules_dir: Path | None = None,
+    out_dir: Path | None = None,
     port: str = "COM7",
     mode: str = "HIL",
     verify_module_header: bool = True,
@@ -268,10 +270,11 @@ def run_ram1000(
     if checkpoint_every < 1:
         raise ValueError(f"checkpoint_every must be >= 1, got {checkpoint_every}")
 
-    evidence_dir.mkdir(parents=True, exist_ok=True)
-    out_path = evidence_dir / "hil_ram1000_report.json"
-    rounds_jsonl_path = evidence_dir / "ram1000_rounds.jsonl"
-    checkpoint_path = evidence_dir / "ram1000_checkpoint.json"
+    artifact_dir = out_dir if out_dir is not None else evidence_dir
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    out_path = artifact_dir / "hil_ram1000_report.json"
+    rounds_jsonl_path = artifact_dir / "ram1000_rounds.jsonl"
+    checkpoint_path = artifact_dir / "ram1000_checkpoint.json"
 
     rep = StageReport(
         stage="RAM1000",
@@ -751,6 +754,7 @@ def run_ram1000(
     report_dict: dict[str, Any] = {
         **rep.__dict__,
         "schema_version": "k5.9-i-ram1000-v1",
+        "read_mode": getattr(session, "read_mode", "unknown"),
         "hil_verified": (mode == "HIL" and all_checks_ok),
         "full_1000_rounds_completed": full_1000,
         "hil_1000_accepted": hil_1000_accepted,
@@ -813,6 +817,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--expected-elf-sha256", default="")
     ap.add_argument("--modules-dir", type=Path, default=None)
     ap.add_argument("--evidence-dir", type=Path, default=REPO_ROOT / "docs" / "evidence" / "hil_runs")
+    ap.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="Optional isolated output directory (reads L1 from --evidence-dir without overwriting it)",
+    )
+    ap.add_argument("--read-mode", choices=VALID_READ_MODES, default="adaptive")
     args = ap.parse_args(argv)
 
     # Gate 0: Refuse accidental short runs unless explicitly acknowledged
@@ -864,7 +875,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[RAM1000] PRECONDITION FAILED (serial NOT opened): {exc}")
         return 1
 
-    sess = SerialKernelSession(port=args.port, baud=args.baud)
+    sess = SerialKernelSession(port=args.port, baud=args.baud, read_mode=args.read_mode)
     try:
         report = run_ram1000(
             sess,
@@ -877,6 +888,7 @@ def main(argv: list[str] | None = None) -> int:
             device_mac=args.device_mac,
             expected_elf_sha256=args.expected_elf_sha256,
             modules_dir=args.modules_dir,
+            out_dir=args.out_dir,
             port=args.port,
             mode="HIL",
         )

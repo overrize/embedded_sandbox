@@ -897,13 +897,58 @@ class KernelSession(Protocol):
     def close(self) -> None: ...
 
 
-class ByteStreamKernelSession:
-    """Real byte-stream session speaking both text console and mdl_proto MDLC frames."""
+VALID_READ_MODES: tuple[str, ...] = ("adaptive", "legacy")
+ADAPTIVE_READ_SLICE_S = 0.01
+LEGACY_READ_TIMEOUT_S = 0.2
 
-    def __init__(self, stream: ByteStream) -> None:
+
+def _ends_with_console_prompt(buf: bytes | bytearray) -> bool:
+    """Strictly match ESP32-S31 console prompt `> ` at start of the final line.
+
+    Rejects mid-line `->`, `-> `, `a > `, split `\\r\\n>` (before trailing space),
+    and `\\n> text\\r\\n` false prompt matches during incremental byte reads.
+    """
+    if buf == b"> ":
+        return True
+    if len(buf) >= 3 and buf.endswith(b"\n> "):
+        return True
+    return False
+
+
+class ByteStreamKernelSession:
+    """Real byte-stream session speaking both text console and mdl_proto MDLC frames.
+
+    Supports two selectable read paths for same-board A/B latency comparison:
+      - `read_mode="adaptive"` (default): drains `in_waiting` immediately when
+        bytes are queued and uses bounded blocking `read(1)` (10 ms slice,
+        clamped to remaining absolute deadline) when idle — eliminating the
+        200 ms fixed stall on short replies with ZERO CPU busy-wait.
+      - `read_mode="legacy"`: preserves the original fixed `read(4096)` path
+        (with `ser.timeout=0.2` in `SerialKernelSession`) for apples-to-apples A/B.
+    """
+
+    def __init__(
+        self,
+        stream: ByteStream,
+        *,
+        read_mode: str = "adaptive",
+        adaptive_slice_s: float = ADAPTIVE_READ_SLICE_S,
+    ) -> None:
+        if read_mode not in VALID_READ_MODES:
+            raise ValueError(f"Unsupported read_mode={read_mode!r}; expected one of {VALID_READ_MODES}")
+        if adaptive_slice_s <= 0.0 or adaptive_slice_s > 0.2:
+            raise ValueError(f"adaptive_slice_s must be in (0.0, 0.2], got {adaptive_slice_s}")
         self._stream = stream
+        self._read_mode = read_mode
+        self._adaptive_slice_s = float(adaptive_slice_s)
         self._rx_buf = bytearray()
         self.last_leading_text: bytes = b""
+        self.last_mdlc_timing: dict[str, Any] = {}
+        self.last_console_timing: dict[str, Any] = {}
+
+    @property
+    def read_mode(self) -> str:
+        return self._read_mode
 
     def close(self) -> None:
         self._stream.close()
@@ -912,23 +957,103 @@ class ByteStreamKernelSession:
         self._rx_buf.clear()
         self._stream.reset_input_buffer()
 
+    def _clamp_stream_timeout(self, remaining: float) -> None:
+        if not hasattr(self._stream, "timeout"):
+            return
+        target = (
+            self._adaptive_slice_s
+            if remaining >= self._adaptive_slice_s
+            else max(0.001, round(remaining, 4))
+        )
+        cur = getattr(self._stream, "timeout", None)
+        if cur != target:
+            try:
+                setattr(self._stream, "timeout", target)
+            except Exception:
+                pass
+
+    def _read_chunk(self, deadline: float) -> bytes:
+        if self._read_mode == "legacy":
+            return self._stream.read(4096)
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return b""
+
+        in_w = getattr(self._stream, "in_waiting", None)
+        if isinstance(in_w, int) and not isinstance(in_w, bool):
+            if in_w > 0:
+                return self._stream.read(min(in_w, 4096))
+            self._clamp_stream_timeout(remaining)
+            first = self._stream.read(1)
+            if not first:
+                return b""
+            extra_w = getattr(self._stream, "in_waiting", 0)
+            if isinstance(extra_w, int) and not isinstance(extra_w, bool) and extra_w > 0:
+                more = self._stream.read(min(extra_w, 4096))
+                if more:
+                    return first + more
+            return first
+
+        return self._stream.read(4096)
+
     def console_cmd(self, cmd: str, timeout_s: float = 3.0) -> str:
         self.clear_rx()
+        t_start = time.perf_counter()
         self._stream.write((cmd.strip() + "\r\n").encode("utf-8"))
         self._stream.flush()
-        chunks: list[str] = []
+        t_after_tx = time.perf_counter()
+
+        raw_buf = bytearray()
+        read_calls = 0
         deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
-            data = self._stream.read(4096)
-            if data:
-                txt = data.decode("utf-8", errors="replace")
-                chunks.append(txt)
-                joined = "".join(chunks)
-                if "\n> " in joined or joined.rstrip().endswith(">"):
-                    break
-            else:
-                time.sleep(0.002)
-        return "".join(chunks)
+
+        if self._read_mode == "legacy":
+            chunks: list[str] = []
+            while time.monotonic() < deadline:
+                read_calls += 1
+                data = self._stream.read(4096)
+                if data:
+                    txt = data.decode("utf-8", errors="replace")
+                    chunks.append(txt)
+                    joined = "".join(chunks)
+                    if "\n> " in joined or joined.rstrip().endswith(">"):
+                        break
+                else:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    time.sleep(min(0.002, rem))
+            out = "".join(chunks)
+        else:
+            while time.monotonic() < deadline:
+                t_r0 = time.monotonic()
+                read_calls += 1
+                data = self._read_chunk(deadline)
+                if data:
+                    raw_buf.extend(data)
+                    if _ends_with_console_prompt(raw_buf):
+                        break
+                else:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    # Anti-busy-wait guard for non-blocking streams returning b"" immediately
+                    if (time.monotonic() - t_r0) < 0.001:
+                        time.sleep(min(0.002, rem))
+            out = raw_buf.decode("utf-8", errors="replace")
+
+        t_end = time.perf_counter()
+        self.last_console_timing = {
+            "cmd": cmd.strip(),
+            "tx_write_flush_ms": round((t_after_tx - t_start) * 1000.0, 3),
+            "rx_wait_ms": round((t_end - t_after_tx) * 1000.0, 3),
+            "total_ms": round((t_end - t_start) * 1000.0, 3),
+            "rx_bytes": len(out.encode("utf-8", errors="replace")),
+            "read_calls": read_calls,
+            "read_mode": self._read_mode,
+        }
+        return out
 
     def query_json(self, timeout_s: float = 3.0) -> dict[str, Any]:
         raw = self.console_cmd("json", timeout_s=timeout_s)
@@ -938,15 +1063,16 @@ class ByteStreamKernelSession:
                 return json.loads(s)
         raise RuntimeError(f"No valid JSON object returned from 'json' command. Raw={raw!r}")
 
-    def _read_next_mdlc_frame(self, timeout_s: float) -> tuple[int, bytes, bytes]:
+    def _read_next_mdlc_frame(self, timeout_s: float) -> tuple[int, bytes, bytes, int]:
         deadline = time.monotonic() + timeout_s
+        read_calls = 0
         while True:
             parsed = mdl_proto.parse_frame(bytes(self._rx_buf))
             if parsed is not None:
                 resp_code, payload, consumed, leading_text = parsed
                 del self._rx_buf[:consumed]
                 self.last_leading_text = leading_text
-                return resp_code, payload, leading_text
+                return resp_code, payload, leading_text, read_calls
 
             if time.monotonic() >= deadline:
                 raise TimeoutError(
@@ -954,17 +1080,36 @@ class ByteStreamKernelSession:
                     f"(buffered={len(self._rx_buf)}B)"
                 )
 
-            chunk = self._stream.read(4096)
+            t_r0 = time.monotonic()
+            read_calls += 1
+            chunk = self._read_chunk(deadline)
             if chunk:
                 self._rx_buf.extend(chunk)
             else:
-                time.sleep(0.002)
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    continue
+                if self._read_mode == "legacy" or (time.monotonic() - t_r0) < 0.001:
+                    time.sleep(min(0.002, rem))
 
     def mdlc_exchange(self, cmd: int, payload: bytes, timeout_s: float = 10.0) -> tuple[int, bytes]:
         frame = mdl_proto.build_frame(cmd, payload)
+        t_start = time.perf_counter()
         self._stream.write(frame)
         self._stream.flush()
-        resp_code, resp_payload, _ = self._read_next_mdlc_frame(timeout_s=timeout_s)
+        t_after_tx = time.perf_counter()
+        resp_code, resp_payload, _, read_calls = self._read_next_mdlc_frame(timeout_s=timeout_s)
+        t_end = time.perf_counter()
+        self.last_mdlc_timing = {
+            "cmd": cmd,
+            "frame_bytes": len(frame),
+            "resp_payload_bytes": len(resp_payload),
+            "tx_write_flush_ms": round((t_after_tx - t_start) * 1000.0, 3),
+            "rx_wait_ms": round((t_end - t_after_tx) * 1000.0, 3),
+            "total_ms": round((t_end - t_start) * 1000.0, 3),
+            "read_calls": read_calls,
+            "read_mode": self._read_mode,
+        }
         if resp_code not in (mdl_proto.RESP_OK, mdl_proto.RESP_ERROR, mdl_proto.RESP_STATUS):
             raise ProtocolError(
                 f"Unknown MDLC response code 0x{resp_code:02X} for cmd 0x{cmd:02X} "
@@ -1006,7 +1151,16 @@ class ByteStreamKernelSession:
 class SerialKernelSession(ByteStreamKernelSession):
     """Real UART0 session; sets DTR=False & RTS=False BEFORE opening port to prevent board reset."""
 
-    def __init__(self, port: str = "COM7", baud: int = 921600) -> None:
+    def __init__(
+        self,
+        port: str = "COM7",
+        baud: int = 921600,
+        *,
+        read_mode: str = "adaptive",
+        adaptive_slice_s: float = ADAPTIVE_READ_SLICE_S,
+    ) -> None:
+        if read_mode not in VALID_READ_MODES:
+            raise ValueError(f"Unsupported read_mode={read_mode!r}; expected one of {VALID_READ_MODES}")
         import serial  # type: ignore
 
         self.port = port
@@ -1014,13 +1168,13 @@ class SerialKernelSession(ByteStreamKernelSession):
         ser = serial.Serial()
         ser.port = port
         ser.baudrate = baud
-        ser.timeout = 0.2
+        ser.timeout = LEGACY_READ_TIMEOUT_S if read_mode == "legacy" else float(adaptive_slice_s)
         ser.dtr = False
         ser.rts = False
         ser.open()
         time.sleep(0.1)
         ser.reset_input_buffer()
-        super().__init__(ser)
+        super().__init__(ser, read_mode=read_mode, adaptive_slice_s=adaptive_slice_s)
 
 
 @dataclass

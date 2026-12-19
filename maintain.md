@@ -642,6 +642,13 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-19 antigravity（K5.9-L 串口短回复固定等待根因消除、同板 K01 RAM A/B 框架与 J/K 实板证据补录）
+
+- **补录 K5.9-J / K5.9-K 实板验收证据与限制（`docs/mdl_audit.md` §51）**：记录 `783d749` 在 `COM7`（`hil-20261219T031213Z-ae4fa6d0`、`SAFE_BOOT de28a8063aaf766a`）重跑 L0 17/17、L1 25/25 后，J（20/20 `touch_led`、RPC +40、TIMER ISR/投递/槽位各 +246）与 K（10/10 熄灯探针、RMT_TX 同路由 ISR/投递/槽位/模块 `bh` 各 +10、`task/sim/drop=0`）双双实板通过、堆一致、卸载清零且三原应用 CRC 不变，并列明未证明项（GDMA/GPIO IRQ/物理效果/故障恢复/完整 L2）。
+- **消除串口短回复 200ms 固定等待并新增隔离式同板 K01 A/B 测速（零固件改动）**：
+  - `hil_common.py` 新增 `read_mode={"adaptive","legacy"}`（默认 `adaptive`，保留 `legacy` 供同板 A/B）：以 `in_waiting` 即时排空 + `min(0.01s, remaining)` 有界阻塞 `read(1)` 消除 `read(4096)` 配 `ser.timeout=0.2` 造成的短回复固定等满，字节级行首严格匹配 `_ends_with_console_prompt()` 防 `->`/拆包伪匹配与 UTF-8 损坏，保护绝对超时、分片、混合日志、尾帧、短读、CRC 与 `DTR/RTS=False` 先于 `open()`；`run_hil_ram1000.py` 兼容新增 `--read-mode` 与 `--out-dir`。
+  - 新增 `mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_k01_load_ab.py`（只读复用 L1 证据、每次隔离新目录、严格区分传输/板端 `load_us`/保存到生效）与离线回归 `mdl/tools/harness/test_k5_9l_serial_read_speed.py`（**8/8 PASS**），全量 Python 回归 **162/162 PASS**；严格离线未碰设备（`HIL_K01_LOAD_AB_NOT_RUN_ON_BOARD`），详见 `docs/mdl_audit.md` §52。
+
 ### 2026-12-19 antigravity（K5.9-K 独立动态 RMT TX 完成中断验证模块与可逆入口）
 
 - **补录 K5.9-J 离线复核与 COM7 实板阻塞记录（`docs/mdl_audit.md` §49）**：记录 `77ce0d0` 离线单测 7/7 通过、原 `ws2812_drv` 不计为 RMT 完成中断验证，以及 Codex 10:52 读 `COM7` 待机恢复后三次 `json` 返回空、未加载未复位、K5.9-J 尚无真机通过结论。

@@ -1072,3 +1072,54 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
 - **未验证项**：
   - **`HIL_L2_RMT_IRQ_NOT_RUN_ON_BOARD`**：本轮严格离线，未连接或操作 `COM7`、未在实板执行 `rmt_irq_probe`；且 §49 记录 `COM7` 待机恢复后无响应，K5.9-J 与 K5.9-K 均尚无真机通过结论。
   - **结构性未验证范围**：`gdma_hw_irq_completion`（RMT 非 DMA 模式）、`gpio_hw_irq_route`、物理灯珠光学确认、L2 看门狗 hang 注入与 L3 故障隔离恢复。
+
+---
+
+## 51. K5.9-J / K5.9-K 实板验收证据与限制补录（2026-12-19，据 Codex 复核记录）
+
+- **复核与实板前置（`783d749`、`COM7`、`SAFE_BOOT de28a8063aaf766a`，`run_id=hil-20261219T031213Z-ae4fa6d0`）**：
+  - 独立单测 **7/7 PASS**，RV32 `rmt_irq_probe.mdl` `3210 B`（SHA256 `5f95e5a2099d…`、`evt_off=392`）。
+  - `COM7` 恢复且 `uptime` 已变化，Codex 重新执行 **L0 17/17 PASS**、**L1 25/25 PASS**。
+- **K5.9-J 实板通过**：`20/20 touch_led`，`RPC +40` 且零 `late/exhausted`；`TIMER` 同路由 ISR/投递/槽位各 `+246` 无丢失。
+- **K5.9-K 实板通过**：独立熄灯探针 `10/10`，`RMT_TX` 同一路由 ISR、投递、槽位、模块 `bh` 各 `+10`，`task/sim/drop=0`。
+- **一致性与证据路径**：两项首尾堆一致，卸载后 `0` 路由、空槽空服务，三个既有用户应用 CRC 不变；本机原始证据 `.agents/hil/k59jk_01`（不入 Git，本轮未读取）。
+- **明确限制**：本次通过**未证明 GDMA、GPIO IRQ、物理灯色/触摸效果、故障恢复或完整 L2**。
+
+---
+
+## 52. K5.9-L 串口短回复固定等待根因消除与同板 K01 RAM A/B 测速框架（2026-12-19）
+
+- **根因核实**：
+  - [hil_common.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/hil_common.py) 原 `SerialKernelSession` 配置 `ser.timeout = 0.2`（`200 ms`），且 `console_cmd()` 与 `_read_next_mdlc_frame()` 均直接调用 `read(4096)`；由于 MDLC `RESP_OK`（`13–40 B`）及文本控制台短回复均 `< 4096 B`，`pyserial` 每次读都等满 `200 ms` 才返回，致使 K01 千轮上位机加载 `p50=233 ms`、单轮 3 次交换（`load`/`k01`/`unload`）平白多出约 `600 ms` 固定等待。
+- **自适应读路径改造与原路径保留（零固件/原应用改动）**：
+  - [hil_common.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/hil_common.py)：`ByteStreamKernelSession` 与 `SerialKernelSession` 新增 `read_mode={"adaptive","legacy"}`（默认 `"adaptive"`，保留 `"legacy"` 原 `read(4096)` + `ser.timeout=0.2` 供同板 A/B）：
+    - `adaptive` 模式下，当 `in_waiting > 0` 时立即 `read(min(in_waiting, 4096))` 排空；当 `in_waiting == 0` 时以 `min(0.01s, remaining)` 有界阻塞 `read(1)` 休眠等待首字节到达后立即排空余量，消除 `200 ms` 固定等待、保护绝对超时且杜绝 CPU 忙等（对非阻塞假流亦保底短睡）。
+    - 文本提示符检测升级为字节级行首严格匹配 `_ends_with_console_prompt()`（仅认 `b"> "` 或 `b"\n> "` 结尾），杜绝增量读中被行中 `->`/`-> `/`a > `、拆包 `\r\n>` 或日志内 `\n> text\r\n` 伪匹配截断，并避免多字节 UTF-8 跨块损坏。
+    - 完整保留分片、混合异步日志、粘包尾帧、短读、CRC32 异常（`FrameCrcError`）与 `open()` 前 `DTR=False`/`RTS=False`；记录 `last_mdlc_timing` / `last_console_timing`（含 `tx_write_flush_ms`/`rx_wait_ms`/`read_calls`）。
+  - [run_hil_ram1000.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_ram1000.py)：向后兼容新增 `--read-mode {adaptive,legacy}` 与可选隔离输出 `--out-dir`。
+  - 新增独立同板 K01 RAM A/B 测速脚本 [run_hil_k01_load_ab.py](../mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_k01_load_ab.py)：只读校验 `--evidence-dir` 内 L1 证据，每次运行自动创建唯一隔离目录 `--out-dir/ab_<UTC>_<id>/{legacy,adaptive}/rounds.jsonl` 与 `k01_load_ab_report.json`；严格区分三类耗时：
+    1. **传输与上位机加载往返**（`host_load_ms = host_tx_write_flush_ms + host_rx_wait_ms`，并附理论最小线传 `theoretical_min_wire_ms`）；
+    2. **板端重定位+初始化**（`board_load_us` / `board_load_ms`，直读实机 `slots[k01_bench].load_us`，缺失标 `UNVERIFIED`）；
+    3. **保存到生效**（显式标 `NOT_MEASURED_IN_RAM_LOAD_AB`，严禁与 RAM 加载混为一谈）。
+- **供 Codex 复现的同板 K01 RAM A/B 真机命令（每次隔离输出、不覆盖原 L1/千轮证据，本轮严禁执行）**：
+  ```powershell
+  # 1. 同板 A/B（legacy vs adaptive，每臂 20 轮，隔离输出至新子目录）
+  python mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_k01_load_ab.py `
+    --port COM7 --baud 921600 --rounds 20 --k01-trials 100 `
+    --run-id hil-20261219T031213Z-ae4fa6d0 --device-mac <DEVICE_MAC> --expected-elf-sha256 de28a8063aaf766a `
+    --modules-dir <BUILT_L1_RV32_DIR> --evidence-dir <L1_EVIDENCE_DIR> `
+    --out-dir <ISOLATED_AB_OUT_DIR>
+
+  # 2. 可选：以 adaptive 模式在独立目录复跑 RAM 1000 轮长稳
+  python mdl/tests/hil/esp32s31_kernel/hil_verify/run_hil_ram1000.py `
+    --port COM7 --baud 921600 --rounds 1000 --k01-trials 100 --checkpoint-every 50 `
+    --read-mode adaptive --run-id hil-20261219T031213Z-ae4fa6d0 `
+    --device-mac <DEVICE_MAC> --expected-elf-sha256 de28a8063aaf766a `
+    --modules-dir <BUILT_L1_RV32_DIR> --evidence-dir <L1_EVIDENCE_DIR> `
+    --out-dir <ISOLATED_RAM1000_ADAPTIVE_DIR>
+  ```
+- **离线验证结果（`MOCK_PASS`）**：
+  - 新增 [test_k5_9l_serial_read_speed.py](../mdl/tools/harness/test_k5_9l_serial_read_speed.py) **8/8 PASS**：覆盖仿真 `pyserial` 阻塞平铺短回复（复现 `legacy` `>=180ms` 固定等待与 `adaptive` `<90ms` 提速及零忙等）、逐字节延迟流（含 `->` 与多字节 UTF-8 拆包）、绝对超时不超到 200ms 与阻塞/非阻塞防忙等、混合日志+粘包尾帧+短读+CRC32 损坏抛 `FrameCrcError`、提示符伪匹配反例、双模式 `DTR/RTS=False` 先于 `open()`、A/B 隔离目录与三口径分离，以及 CLI 串口前失败关闭门控。
+  - 全量 Harness Python 离线回归：**162/162 PASS**（22 套件）。
+- **未验证项**：
+  - **`HIL_K01_LOAD_AB_NOT_RUN_ON_BOARD`**：本轮严格离线，未在 `COM7` 实板执行 `legacy` vs `adaptive` 同板 A/B 测速，亦未测量 `watch-e2e` 端到端保存到生效延迟。
