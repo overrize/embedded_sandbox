@@ -642,6 +642,11 @@ REPL 真正提供的是三样东西，现在三样都有答案：
 
 > 新条目加在最上面。格式：`### YYYY-MM-DD 名字/agent id` + 简短条目列表。
 
+### 2026-12-19 antigravity（K5.9-M1 离线证据汇总四类退修反例与非有限值加固）
+
+- **返修 K5.9-M 四类漏检并加固统计/非有限值门控（`docs/mdl_audit.md` §56）**：修改 `mdl/tests/bench/k01_cross_runtime/summarize_k01_evidence.py`，强制 `legacy`/`adaptive` 双臂齐全且 `rounds_jsonl_sha256` 有效匹配、逐行校验 `arm`/`module_name == "k01_bench"`/合法 `0xXXXXXXXX` `module_crc32`、双臂 CRC 一致（不硬编码实测 CRC）、`rounds_completed` 与 `host_load_ms`/`board_load_ms`/`cmd_ms`/`unload_ms`/`round_core_ms`/`comparison` 关键统计与 JSONL 重算一致，并全链路拒绝 `NaN`/`Infinity` 非有限值与缺字段，坏输入拒绝且不出倍数。
+- **基于真实 A/B 生产器格式补齐回归**：扩展 `mdl/tools/harness/test_k5_9m_k01_comparability.py`（**9/9 PASS**，含 `run_hil_k01_load_ab.run_k01_load_ab()` 真实格式产物复现 Codex 全部 4 例退修、缺字段、统计失配与非有限值），全量 Python 回归 **173/173 PASS**；严格离线未读 `.agents/`、未碰设备。
+
 ### 2026-12-19 antigravity（K5.9-M K01 同负载可比性审计、离线证据汇总入口与 K5.9-L1 实板复测补录）
 
 - **补录 K5.9-L1 实板复测结果（`docs/mdl_audit.md` §54）**：记录 `249b112` 独立单测 10/10 与逐字节复现全通过，Codex 同设备固件复测 `legacy`/`adaptive` 各 20/20 通过，加载 `p50` `233.885 / 30.017 ms`、板端 `load_us` 中位数 `1261.5 / 1260 us`，零堆漂移、空槽、三应用 CRC 未变。

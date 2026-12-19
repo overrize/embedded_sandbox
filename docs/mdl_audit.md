@@ -1199,3 +1199,21 @@ python -B docs/esp32s31_audit.py COM7 $gcc "docs/retest-$(Get-Date -Format yyyyM
   - 全量 Harness Python 离线回归：**171/171 PASS**（23 套件）。
 - **未验证项**：
   - **`LUATOS_MCU_NOT_MEASURED` / `MICROPYTHON_MCU_NOT_MEASURED` / `CROSS_RUNTIME_RATIO_NOT_EVALUATED`**：本轮严格离线，未读 `.agents/`、未开设备、未刷写 LuatOS / MicroPython，尚无实板双解释器基线，不输出跨运行时倍数或达标结论。
+
+---
+
+## 56. K5.9-M1 离线证据汇总四类退修反例与完整性加固（2026-12-19）
+
+- **前轮复核补记（`9d7af51`，据 Codex 复核记录）**：
+  - 单测 7/7 通过，导入两组实板 A/B 数据均通过；`SAFE_BOOT de28a8063aaf766a` 对应 `sdkconfig.h` 默认 `320 MHz`，自适应臂 `185597` 周期折算 `579.991 us`（明确为配置主频折算，非独立硬件测频）；两外部基线缺失时正确未输出倍数。
+  - **独立复现 4 类漏检退修**：① 删除 `arms.adaptive.rounds_jsonl_sha256`；② `adaptive` 每行 `module_crc32` 改为 `0x12345678` 与 `legacy` 不同（同步重算 SHA）；③ `adaptive` 每行 `arm` 改为 `legacy`（同步重算 SHA）；④ `adaptive` 每行 `module_name` 改为 `not_k01`（同步重算 SHA）。原实现四例均误报 `VERIFIED_BOARD_MCU`。
+- **精准修复（[summarize_k01_evidence.py](../mdl/tests/bench/k01_cross_runtime/summarize_k01_evidence.py)）**：
+  1. **各臂强制 SHA256**：要求 `legacy` 与 `adaptive` 双臂齐全且 `rounds_jsonl_sha256` 必须为有效 64 位十六进制并严格匹配实际文件 SHA256，缺失/空串/格式错即失败关闭。
+  2. **逐行身份与双臂 CRC 一致性**：强制逐行校验 `arm == arm_name`、`module_name == "k01_bench"`、`module_crc32` 为合法 `0xXXXXXXXX`、单臂内唯一且 `legacy` 与 `adaptive` 两臂 CRC 一致（若报告含 `ab_k01_mdl_verified.header_crc32` 亦同步互证；**严禁硬编码任何实测 CRC 作为通用条件**）。
+  3. **样本数与全量关键统计一致**：强制核对 `read_mode == arm_name`、`rounds_completed == rounds_per_arm == len(rows)`、逐行 `board_load_ms` 与 `round_core_ms` 数值一致性，并逐项校验 `host_load_ms`、`board_load_ms`、`cmd_ms`、`unload_ms`、`round_core_ms`（及存在时的 `host_tx_write_flush_ms`/`host_rx_wait_ms`、`comparison` 差值）的 `count`/`min`/`p50`/`p95`/`p99`/`max` 均与 JSONL 重算一致，兼容原两批由 `run_hil_k01_load_ab.py` 生成的完整数据。
+  4. **拒绝非有限值与坏输入不出倍数**：新增 `_loads_strict_json` 拒绝 JSON/JSONL 中 `NaN`/`Infinity`/`-Infinity`，`_is_num` 增加 `math.isfinite`，API 入参非有限或非正 `cpu_mhz` 失败关闭；坏输入一律判无效且 `comparable=false`、`speedup_ratio_other_over_mdl=null`。
+- **离线验证结果（`MOCK_PASS`）**：
+  - [test_k5_9m_k01_comparability.py](../mdl/tools/harness/test_k5_9m_k01_comparability.py) 扩展至 **9/9 PASS**：新增 `test_08`（直接调用真实 `run_hil_k01_load_ab.run_k01_load_ab()` 生成非硬编码 CRC 产物并逐一复现 Codex 4 例退修反例，均拒绝且不出倍数）与 `test_09`（覆盖缺臂、缺统计块、错 `rounds_completed`、关键统计失配、非法 CRC 格式、行缺字段及 JSONL/报告/解释器/参数 `NaN`/`Infinity`）。
+  - 全量 Harness Python 离线回归：**173/173 PASS**（23 套件）。
+- **未验证项**：
+  - **`REAL_AGENTS_AB_REIMPORT_DEFERRED_TO_CODEX` / `LUATOS_MCU_NOT_MEASURED` / `MICROPYTHON_MCU_NOT_MEASURED`**：本轮严格离线未读 `.agents/`、未开设备；既有两批实板 A/B 数据复导待 Codex 离线复核，实板 LuatOS / MicroPython 基线仍未采集。

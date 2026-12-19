@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import sys
 from datetime import datetime, timezone
@@ -61,6 +62,18 @@ K01_EXPECTED = [59650, 18762, 47994, 21952]
 MIN_COMPARABLE_WARMUP = 10
 MIN_COMPARABLE_TRIALS = 100
 DESKTOP_PLATFORMS = {"win32", "linux", "darwin", "cygwin", "windows", "macos", "unix"}
+EXPECTED_MDL_MODULE_NAME = "k01_bench"
+HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+CRC32_HEX_RE = re.compile(r"^0x[0-9a-fA-F]{8}$")
+REQUIRED_SUMMARY_KEYS = ("min", "p50", "p95", "max")
+
+
+def _reject_non_finite_json(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant rejected: {token!r}")
+
+
+def _loads_strict_json(text: str) -> Any:
+    return json.loads(text, parse_constant=_reject_non_finite_json)
 
 
 def _sha256_file(path: Path) -> str:
@@ -72,7 +85,7 @@ def _sha256_file(path: Path) -> str:
 
 
 def _is_num(v: Any) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
 
 
 def _is_int(v: Any) -> bool:
@@ -251,9 +264,12 @@ def _extract_json_object_from_text(text: str) -> dict[str, Any]:
     s = text.strip()
     if s.startswith("{"):
         try:
-            obj = json.loads(s)
+            obj = _loads_strict_json(s)
             if isinstance(obj, dict):
                 return obj
+        except ValueError as exc:
+            if "Non-finite JSON constant" in str(exc):
+                raise
         except Exception:
             pass
     # Scan lines from bottom up for a JSON object emitted by bench driver on serial console
@@ -261,9 +277,12 @@ def _extract_json_object_from_text(text: str) -> dict[str, Any]:
         ln = line.strip()
         if ln.startswith("{") and ln.endswith("}"):
             try:
-                obj = json.loads(ln)
+                obj = _loads_strict_json(ln)
                 if isinstance(obj, dict):
                     return obj
+            except ValueError as exc:
+                if "Non-finite JSON constant" in str(exc):
+                    raise
             except Exception:
                 continue
     raise ValueError("No valid JSON object found in input file")
@@ -283,6 +302,37 @@ def _resolve_arm_jsonl(report_path: Path, arm_dict: dict[str, Any], arm_name: st
     return None
 
 
+def _verify_summary_block(
+    *,
+    arm_name: str,
+    metric_name: str,
+    reported: Any,
+    recomputed: dict[str, Any],
+    expected_count: int,
+    errors: list[str],
+    tol: float = 0.002,
+) -> None:
+    if not isinstance(reported, dict):
+        errors.append(f"{arm_name} missing or malformed summary dict '{metric_name}'")
+        return
+    rep_cnt = reported.get("count")
+    if not _is_int(rep_cnt) or rep_cnt != expected_count:
+        errors.append(f"{arm_name}.{metric_name}.count ({rep_cnt!r}) != expected {expected_count}")
+    check_keys = list(REQUIRED_SUMMARY_KEYS)
+    if "p99" in reported:
+        check_keys.append("p99")
+    for k in check_keys:
+        rv = reported.get(k)
+        cv = recomputed.get(k)
+        if not _is_num(rv):
+            errors.append(f"{arm_name}.{metric_name}.{k} missing or non-finite ({rv!r})")
+            continue
+        if _is_num(cv) and abs(float(rv) - float(cv)) > tol:
+            errors.append(
+                f"{arm_name}.{metric_name}.{k} ({rv}) != recomputed JSONL value ({cv})"
+            )
+
+
 def ingest_mdl_ab_evidence(
     report_path: Path,
     *,
@@ -292,13 +342,15 @@ def ingest_mdl_ab_evidence(
     cpu_mhz: float | None = None,
     clock_source: str = "esp_cpu_get_cycle_count",
 ) -> dict[str, Any]:
-    """Ingest and independently verify a `k01_load_ab_report.json` + arm JSONL files."""
+    """Ingest and independently verify a `k01_load_ab_report.json` + both arm JSONL files."""
     errors: list[str] = []
+    if cpu_mhz is not None and (not _is_num(cpu_mhz) or float(cpu_mhz) <= 0.0):
+        errors.append(f"Invalid non-finite or non-positive mdl_cpu_mhz={cpu_mhz!r}")
     if not report_path.is_file():
         return {"status": "INVALID_MISSING_FILE", "valid": False, "is_board_mcu": False, "errors": [f"Not found: {report_path}"]}
 
     try:
-        rep = json.loads(report_path.read_text(encoding="utf-8-sig"))
+        rep = _loads_strict_json(report_path.read_text(encoding="utf-8-sig"))
     except Exception as exc:
         return {"status": "INVALID_JSON", "valid": False, "is_board_mcu": False, "errors": [str(exc)]}
     if not isinstance(rep, dict) or rep.get("stage") != "K01_LOAD_AB":
@@ -319,17 +371,37 @@ def ingest_mdl_ab_evidence(
         errors.append(f"k01_trials={k01_trials!r} < required {MIN_COMPARABLE_TRIALS}")
 
     arms_raw = rep.get("arms")
-    if not isinstance(arms_raw, dict) or "adaptive" not in arms_raw:
-        errors.append("Missing 'arms.adaptive' in A/B report")
+    if not isinstance(arms_raw, dict):
+        errors.append("Missing 'arms' dict in A/B report")
         return {"status": "INVALID_SCHEMA", "valid": False, "is_board_mcu": False, "errors": errors}
+    for req_arm in ("legacy", "adaptive"):
+        if not isinstance(arms_raw.get(req_arm), dict):
+            errors.append(f"Missing required arm '{req_arm}' in A/B report")
+
+    # Optional cross-check against report's own ab_k01_mdl_verified header_crc32 (never hardcoded!)
+    report_header_crc32: str | None = None
+    for chk in rep.get("checks") or []:
+        if isinstance(chk, dict) and chk.get("name") == "ab_k01_mdl_verified" and chk.get("passed") is True:
+            detail = chk.get("detail")
+            if isinstance(detail, dict) and isinstance(detail.get("header_crc32"), str):
+                hc = detail["header_crc32"].strip()
+                if CRC32_HEX_RE.match(hc):
+                    report_header_crc32 = "0x" + hc[2:].upper()
+            break
 
     recomputed_arms: dict[str, Any] = {}
-    for arm_name, explicit_p in (("adaptive", adaptive_jsonl), ("legacy", legacy_jsonl)):
+    for arm_name, explicit_p in (("legacy", legacy_jsonl), ("adaptive", adaptive_jsonl)):
         arm_obj = arms_raw.get(arm_name)
         if not isinstance(arm_obj, dict):
-            if arm_name == "adaptive":
-                errors.append("Missing adaptive arm object")
             continue
+
+        if arm_obj.get("read_mode") != arm_name:
+            errors.append(f"{arm_name} arm read_mode={arm_obj.get('read_mode')!r} != {arm_name!r}")
+        if _is_int(rounds_expected) and arm_obj.get("rounds_completed") != rounds_expected:
+            errors.append(
+                f"{arm_name} rounds_completed={arm_obj.get('rounds_completed')!r} != rounds_per_arm={rounds_expected}"
+            )
+
         jp = _resolve_arm_jsonl(report_path, arm_obj, arm_name, explicit_p)
         if jp is None or not jp.is_file():
             errors.append(f"Missing {arm_name} rounds.jsonl (required for independent sample recomputation)")
@@ -337,7 +409,9 @@ def ingest_mdl_ab_evidence(
 
         actual_sha = _sha256_file(jp)
         expected_sha = arm_obj.get("rounds_jsonl_sha256")
-        if isinstance(expected_sha, str) and expected_sha and actual_sha.lower() != expected_sha.lower():
+        if not isinstance(expected_sha, str) or not HEX64_RE.match(expected_sha.strip()):
+            errors.append(f"{arm_name} missing or invalid 64-hex rounds_jsonl_sha256: {expected_sha!r}")
+        elif actual_sha.lower() != expected_sha.strip().lower():
             errors.append(f"{arm_name} rounds.jsonl SHA256 mismatch: report={expected_sha} actual={actual_sha}")
 
         rows: list[dict[str, Any]] = []
@@ -345,7 +419,11 @@ def ingest_mdl_ab_evidence(
             if not line.strip():
                 continue
             try:
-                rows.append(json.loads(line))
+                parsed_row = _loads_strict_json(line)
+                if not isinstance(parsed_row, dict):
+                    errors.append(f"{arm_name} JSONL line {idx} is not a JSON object")
+                else:
+                    rows.append(parsed_row)
             except Exception as exc:
                 errors.append(f"{arm_name} JSONL line {idx} parse error: {exc}")
 
@@ -356,6 +434,7 @@ def ingest_mdl_ab_evidence(
         tx_ms_l: list[float] = []
         rx_ms_l: list[float] = []
         board_us_l: list[float] = []
+        board_ms_l: list[float] = []
         cmd_ms_l: list[float] = []
         unload_ms_l: list[float] = []
         core_ms_l: list[float] = []
@@ -363,35 +442,85 @@ def ingest_mdl_ab_evidence(
         crcs: set[str] = set()
 
         for expected_r, row in enumerate(rows, start=1):
+            if row.get("arm") != arm_name:
+                errors.append(f"{arm_name} round {expected_r} arm={row.get('arm')!r} != {arm_name!r}")
             if row.get("round") != expected_r:
                 errors.append(f"{arm_name} non-contiguous round number: expected {expected_r}, got {row.get('round')!r}")
+            if row.get("module_name") != EXPECTED_MDL_MODULE_NAME:
+                errors.append(
+                    f"{arm_name} round {expected_r} module_name={row.get('module_name')!r} != {EXPECTED_MDL_MODULE_NAME!r}"
+                )
+            mcrc = row.get("module_crc32")
+            if not isinstance(mcrc, str) or not CRC32_HEX_RE.match(mcrc.strip()):
+                errors.append(f"{arm_name} round {expected_r} invalid/missing module_crc32={mcrc!r}")
+            else:
+                crcs.add("0x" + mcrc.strip()[2:].upper())
+
             if row.get("ok") is not True:
                 errors.append(f"{arm_name} round {expected_r} ok={row.get('ok')!r}")
             if row.get("persist") is not False:
                 errors.append(f"{arm_name} round {expected_r} persist={row.get('persist')!r} (expected False)")
-            mcrc = row.get("module_crc32")
-            if isinstance(mcrc, str):
-                crcs.add(mcrc)
+
             hl = row.get("host_load_ms")
-            if _is_num(hl) and hl > 0:
+            if _is_num(hl) and float(hl) > 0.0:
                 host_loads.append(float(hl))
             else:
-                errors.append(f"{arm_name} round {expected_r} invalid host_load_ms={hl!r}")
-            if _is_num(row.get("host_tx_write_flush_ms")):
-                tx_ms_l.append(float(row["host_tx_write_flush_ms"]))
-            if _is_num(row.get("host_rx_wait_ms")):
-                rx_ms_l.append(float(row["host_rx_wait_ms"]))
+                errors.append(f"{arm_name} round {expected_r} missing/invalid host_load_ms={hl!r}")
+
+            txv = row.get("host_tx_write_flush_ms")
+            if txv is not None:
+                if _is_num(txv) and float(txv) >= 0.0:
+                    tx_ms_l.append(float(txv))
+                else:
+                    errors.append(f"{arm_name} round {expected_r} invalid host_tx_write_flush_ms={txv!r}")
+
+            rxv = row.get("host_rx_wait_ms")
+            if rxv is not None:
+                if _is_num(rxv) and float(rxv) >= 0.0:
+                    rx_ms_l.append(float(rxv))
+                else:
+                    errors.append(f"{arm_name} round {expected_r} invalid host_rx_wait_ms={rxv!r}")
+
             bu = row.get("board_load_us")
             if _is_int(bu) and bu > 0:
                 board_us_l.append(float(bu))
+                b_ms_calc = round(bu / 1000.0, 3)
+                bm = row.get("board_load_ms")
+                if not _is_num(bm) or float(bm) <= 0.0:
+                    errors.append(f"{arm_name} round {expected_r} missing/invalid board_load_ms={bm!r}")
+                elif abs(float(bm) - b_ms_calc) > 0.002:
+                    errors.append(
+                        f"{arm_name} round {expected_r} board_load_ms ({bm}) inconsistent with board_load_us ({bu})"
+                    )
+                else:
+                    board_ms_l.append(float(bm))
             else:
                 errors.append(f"{arm_name} round {expected_r} missing/invalid board_load_us={bu!r}")
-            if _is_num(row.get("cmd_ms")):
-                cmd_ms_l.append(float(row["cmd_ms"]))
-            if _is_num(row.get("unload_ms")):
-                unload_ms_l.append(float(row["unload_ms"]))
-            if _is_num(row.get("round_core_ms")):
-                core_ms_l.append(float(row["round_core_ms"]))
+
+            cm = row.get("cmd_ms")
+            if _is_num(cm) and float(cm) >= 0.0:
+                cmd_ms_l.append(float(cm))
+            else:
+                errors.append(f"{arm_name} round {expected_r} missing/invalid cmd_ms={cm!r}")
+
+            um = row.get("unload_ms")
+            if _is_num(um) and float(um) >= 0.0:
+                unload_ms_l.append(float(um))
+            else:
+                errors.append(f"{arm_name} round {expected_r} missing/invalid unload_ms={um!r}")
+
+            rm = row.get("round_core_ms")
+            if _is_num(rm) and float(rm) > 0.0:
+                core_ms_l.append(float(rm))
+                if _is_num(hl) and _is_num(cm) and _is_num(um):
+                    expected_core = float(hl) + float(cm) + float(um)
+                    if abs(float(rm) - expected_core) > 0.005:
+                        errors.append(
+                            f"{arm_name} round {expected_r} round_core_ms ({rm}) != host_load+cmd+unload ({expected_core:.3f})"
+                        )
+            else:
+                errors.append(f"{arm_name} round {expected_r} missing/invalid round_core_ms={rm!r}")
+
             kc = row.get("k01_p50_cyc")
             if _is_int(kc) and kc > 0:
                 k01_cyc_l.append(float(kc))
@@ -399,14 +528,74 @@ def ingest_mdl_ab_evidence(
                 errors.append(f"{arm_name} round {expected_r} missing/invalid k01_p50_cyc={kc!r}")
 
         if len(crcs) != 1:
-            errors.append(f"{arm_name} inconsistent module_crc32 across rows: {sorted(crcs)!r}")
+            errors.append(f"{arm_name} missing or inconsistent module_crc32 across rows: {sorted(crcs)!r}")
 
         recomp_host_load = summarize_values(host_loads)
-        rep_p50 = (arm_obj.get("host_load_ms") or {}).get("p50")
-        if _is_num(rep_p50) and recomp_host_load["p50"] is not None:
-            if abs(float(rep_p50) - float(recomp_host_load["p50"])) > 0.01:
-                errors.append(
-                    f"{arm_name} report host_load_ms.p50 ({rep_p50}) != recomputed JSONL p50 ({recomp_host_load['p50']})"
+        recomp_board_ms = summarize_values(board_ms_l)
+        recomp_cmd_ms = summarize_values(cmd_ms_l)
+        recomp_unload_ms = summarize_values(unload_ms_l)
+        recomp_core_ms = summarize_values(core_ms_l)
+        recomp_tx_ms = summarize_values(tx_ms_l)
+        recomp_rx_ms = summarize_values(rx_ms_l)
+
+        if _is_int(rounds_expected) and rounds_expected >= 1:
+            _verify_summary_block(
+                arm_name=arm_name,
+                metric_name="host_load_ms",
+                reported=arm_obj.get("host_load_ms"),
+                recomputed=recomp_host_load,
+                expected_count=rounds_expected,
+                errors=errors,
+            )
+            _verify_summary_block(
+                arm_name=arm_name,
+                metric_name="board_load_ms",
+                reported=arm_obj.get("board_load_ms"),
+                recomputed=recomp_board_ms,
+                expected_count=rounds_expected,
+                errors=errors,
+            )
+            _verify_summary_block(
+                arm_name=arm_name,
+                metric_name="cmd_ms",
+                reported=arm_obj.get("cmd_ms"),
+                recomputed=recomp_cmd_ms,
+                expected_count=rounds_expected,
+                errors=errors,
+            )
+            _verify_summary_block(
+                arm_name=arm_name,
+                metric_name="unload_ms",
+                reported=arm_obj.get("unload_ms"),
+                recomputed=recomp_unload_ms,
+                expected_count=rounds_expected,
+                errors=errors,
+            )
+            _verify_summary_block(
+                arm_name=arm_name,
+                metric_name="round_core_ms",
+                reported=arm_obj.get("round_core_ms"),
+                recomputed=recomp_core_ms,
+                expected_count=rounds_expected,
+                errors=errors,
+            )
+            if isinstance(arm_obj.get("host_tx_write_flush_ms"), dict) and arm_obj["host_tx_write_flush_ms"].get("count"):
+                _verify_summary_block(
+                    arm_name=arm_name,
+                    metric_name="host_tx_write_flush_ms",
+                    reported=arm_obj.get("host_tx_write_flush_ms"),
+                    recomputed=recomp_tx_ms,
+                    expected_count=rounds_expected,
+                    errors=errors,
+                )
+            if isinstance(arm_obj.get("host_rx_wait_ms"), dict) and arm_obj["host_rx_wait_ms"].get("count"):
+                _verify_summary_block(
+                    arm_name=arm_name,
+                    metric_name="host_rx_wait_ms",
+                    reported=arm_obj.get("host_rx_wait_ms"),
+                    recomputed=recomp_rx_ms,
+                    expected_count=rounds_expected,
+                    errors=errors,
                 )
 
         recomputed_arms[arm_name] = {
@@ -415,14 +604,52 @@ def ingest_mdl_ab_evidence(
             "row_count": len(rows),
             "module_crc32": next(iter(crcs)) if len(crcs) == 1 else "INCONSISTENT",
             "serial_host_load_ms": recomp_host_load,
-            "host_tx_write_flush_ms": summarize_values(tx_ms_l),
-            "host_rx_wait_ms": summarize_values(rx_ms_l),
+            "host_tx_write_flush_ms": recomp_tx_ms,
+            "host_rx_wait_ms": recomp_rx_ms,
             "board_load_us": summarize_values(board_us_l),
-            "cmd_ms": summarize_values(cmd_ms_l),
-            "unload_ms": summarize_values(unload_ms_l),
-            "round_core_ms": summarize_values(core_ms_l),
+            "board_load_ms": recomp_board_ms,
+            "cmd_ms": recomp_cmd_ms,
+            "unload_ms": recomp_unload_ms,
+            "round_core_ms": recomp_core_ms,
             "k01_p50_cyc": summarize_values(k01_cyc_l),
         }
+
+    # Cross-arm CRC32 & comparison consistency checks (NEVER hardcode any measured CRC!)
+    if "legacy" in recomputed_arms and "adaptive" in recomputed_arms:
+        leg_crc = recomputed_arms["legacy"]["module_crc32"]
+        adp_crc = recomputed_arms["adaptive"]["module_crc32"]
+        if leg_crc != adp_crc:
+            errors.append(f"Cross-arm module_crc32 mismatch: legacy={leg_crc!r} != adaptive={adp_crc!r}")
+        if report_header_crc32 is not None:
+            if leg_crc != report_header_crc32 or adp_crc != report_header_crc32:
+                errors.append(
+                    f"Arm module_crc32 ({leg_crc!r}, {adp_crc!r}) != report ab_k01_mdl_verified header_crc32 ({report_header_crc32!r})"
+                )
+
+        cmp_rep = rep.get("comparison")
+        if cmp_rep is not None:
+            if not isinstance(cmp_rep, dict):
+                errors.append("Malformed 'comparison' field in A/B report")
+            else:
+                leg_lp = recomputed_arms["legacy"]["serial_host_load_ms"]["p50"]
+                adp_lp = recomputed_arms["adaptive"]["serial_host_load_ms"]["p50"]
+                leg_cp = recomputed_arms["legacy"]["round_core_ms"]["p50"]
+                adp_cp = recomputed_arms["adaptive"]["round_core_ms"]["p50"]
+                expected_cmp = {
+                    "host_load_p50_legacy_ms": leg_lp,
+                    "host_load_p50_adaptive_ms": adp_lp,
+                    "host_load_p50_delta_ms": (adp_lp - leg_lp) if (_is_num(adp_lp) and _is_num(leg_lp)) else None,
+                    "round_core_p50_legacy_ms": leg_cp,
+                    "round_core_p50_adaptive_ms": adp_cp,
+                    "round_core_p50_delta_ms": (adp_cp - leg_cp) if (_is_num(adp_cp) and _is_num(leg_cp)) else None,
+                }
+                for ck, exp_v in expected_cmp.items():
+                    if ck in cmp_rep:
+                        rv = cmp_rep.get(ck)
+                        if not _is_num(rv):
+                            errors.append(f"comparison.{ck} missing or non-finite ({rv!r})")
+                        elif _is_num(exp_v) and abs(float(rv) - float(exp_v)) > 0.003:
+                            errors.append(f"comparison.{ck} ({rv}) != recomputed ({exp_v:.3f})")
 
     adp = recomputed_arms.get("adaptive")
     board_exec_us: dict[str, Any] = {"status": "UNVERIFIED_CPU_MHZ_NOT_DECLARED"}
@@ -443,7 +670,7 @@ def ingest_mdl_ab_evidence(
     fw = rep.get("firmware") if isinstance(rep.get("firmware"), dict) else {}
     fw_id = fw.get("app_elf_sha256") or ""
     metadata_complete = bool(soc and _is_num(cpu_mhz) and float(cpu_mhz) > 0 and fw_id and clock_source)
-    valid = (len(errors) == 0) and hil_verified and ("adaptive" in recomputed_arms)
+    valid = (len(errors) == 0) and hil_verified and ("legacy" in recomputed_arms) and ("adaptive" in recomputed_arms)
 
     return {
         "status": (
@@ -525,6 +752,8 @@ def ingest_interpreter_evidence(
         }
 
     errors: list[str] = []
+    if cpu_mhz is not None and (not _is_num(cpu_mhz) or float(cpu_mhz) <= 0.0):
+        errors.append(f"Invalid non-finite or non-positive {runtime_kind} cpu_mhz={cpu_mhz!r}")
     # 1. Strict workload & digest checks
     if data.get("batch_n") != K01_BATCH_N:
         errors.append(f"batch_n={data.get('batch_n')!r} != {K01_BATCH_N}")
