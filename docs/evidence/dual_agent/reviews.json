@@ -151,7 +151,12 @@
   },
   {
     "commit": "4ab696c88565315465cdecb30d1fee6b245e3faf",
-    "status": "REVIEW",
+    "status": "REJECTED",
     "title": "k5.9-q: fix README serial RPC claim and add reversible dual-consumer service concurrency verifier"
+  },
+  {
+    "commit": "4d48d356672f765e947972509ce33d326fb36a4f",
+    "status": "REVIEW",
+    "title": "k5.9-q1: fix multi-route GPTimer internal DRAM callback context and lifecycle cleanup"
   }
 ]

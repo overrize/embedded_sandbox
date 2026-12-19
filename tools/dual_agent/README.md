@@ -66,5 +66,5 @@ git diff $state.base $state.end
 
 - `python -B tools/dual_agent/cycle.py poll` 刷新本机 `.agents/dual-agent-progress.html`。本地卡片来自交接目录，归档卡片来自历史样本。页面每分钟重读文件，未运行 poll 时不会产生新数据。
 - [仓库快照](../../docs/dual-agent-progress.html) 可下载后用浏览器打开。执行 `python -B tools/dual_agent/progress.py --snapshot` 从[归档数据](../../docs/evidence/dual_agent/)重算。不会采集本机新记录。新增归档前独立审核和脱敏。
-- reviews.json 保存截至 4ab696c 的 31 个非模拟交接及当轮裁决。JSONL 是重新序列化的逐轮数据，不含会话上下文，文件哈希与原始日志不同。p95 用线性插值。设备为 ESP32-S31 SAFE_BOOT，ELF 前缀 de28a8063aaf766a。
+- reviews.json 保存截至 4d48d35 的 32 个非模拟交接及当轮状态。JSONL 是重新序列化的逐轮数据，不含会话上下文，文件哈希与原始日志不同。p95 用线性插值。设备为 ESP32-S31 SAFE_BOOT，ELF 前缀 de28a8063aaf766a。
 - ram1000 对应 K5.9-I。adaptive 和 legacy 对应 K5.9-L1 的 20+20 轮。save_exec 对应 K5.9-N 默认预算的 20 轮，N1 后续修复自定义预算统计。范围见[审计](../../docs/mdl_audit.md)。

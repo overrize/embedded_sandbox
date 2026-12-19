@@ -82,10 +82,10 @@ table{{width:100%;font-variant-numeric:tabular-nums;text-align:right;border-coll
 th,td,li{{padding:8px;border-bottom:1px solid #dbe5ea}}td:first-child,th:first-child{{text-align:left}}
 ul{{padding:0;list-style:none}}code{{color:#52637c}}h1,h2{{line-height:1.25}}</style>
 <main><b>MDL / ESP32-S31 · Codex × Antigravity</b><h1>双 Agent 开发与验收</h1>{panel}
-<p>归档至 2026-12-19 · 4ab696c · SAFE_BOOT de28a8063aaf766a。历史实测，页面不连接设备。</p>
+<p>归档至 2026-12-19 · 4d48d35 · 自动化已暂停。历史实测使用 SAFE_BOOT de28a8063aaf766a，页面不连接设备。</p>
 <section><h2>端到端与加载耗时</h2><table><tr><th>样本明细</th><th>轮数</th><th>p50</th><th>p95</th><th>最大</th></tr>{rows}</table>
 <p>单位为毫秒。临时源码自动保存后执行新逻辑，20 次均在 2 秒内正确应答。串口两组为同板 K01，921600 baud。千轮检查点的堆指标一致。</p></section>
-<section><h2>验收边界</h2>通过了 RAM 热替换、初始化失败回滚、定时器与 RMT 中断、串行 RPC。双消费者并发仅通过离线测试。缺少 LuaTOS / MicroPython 同平台实测，尚未证明硬件隔离或破坏性故障恢复。</section>
+<section><h2>验收边界</h2>通过了 RAM 热替换、初始化失败回滚、单路定时器与 RMT 中断、串行 RPC。第二路 GPTimer 在旧固件上注册失败。修复后主机回归 4/4，新 ELF 9a37dfb0c1300a38 未刷板，双消费者并发待复测。缺少 LuatOS / MicroPython 同平台实测，尚未证明硬件隔离或破坏性故障恢复。</section>
 <a href="{prefix}GOAL.md">启动提示词</a> · <a href="{prefix}mdl_audit.md">审计记录</a> · <a href="../mdl/tools/harness/README.md">开发指南</a>
 <section><h2>归档交接 · {len(jobs)} 轮</h2>每项保留当轮判定，返修后另列新提交。<ul>{history}</ul></section></main></html>"""
     dest = ROOT / "docs/dual-agent-progress.html" if snapshot else local / "dual-agent-progress.html"

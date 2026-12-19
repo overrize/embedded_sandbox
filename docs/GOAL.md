@@ -46,4 +46,35 @@ Goal <阶段号> · <一项可以观察的结果>
 
 ## 当前接力点
 
-归档到 `4ab696c`。首要核实双消费者 RPC 是否真的同时在途。先读 K5.9-Q 代码与审计。此前 40 次串行 RPC 不能证明并发。若已有更新，改以最新证据为准。详见[进度与交接记录](dual-agent-progress.html)。
+以下为可直接复制的接手 Prompt。它只启动本轮复核，长期自动化保持暂停。
+
+```text
+Goal K5.9-Q2 · 在 ESP32-S31 上验证两路 GPTimer 可独立工作，并用本轮证据证明两个消费者的 RPC 同时在途。
+
+你是接手的 Codex，负责独立验收。先运行 git status -sb、git log -5 --oneline、git show --stat 4d48d35。
+阅读 docs/mdl_audit.md §63–64、maintain.md、mdl/AGENTS.md、docs/mdl_framework_design.md 和 tools/dual_agent/README.md。
+检查当前 HEAD 是否已有后续修复。不要清除 STOP、恢复定时任务或自动派工。用户明确恢复协作后，才复用绑定的空闲 agy 会话做离线实现。
+
+已知事实
+旧 SAFE_BOOT 的 ELF 前缀为 de28a8063aaf766a。A 路注册成功，B 路报 user context not in internal RAM，cmd_ret=-2。
+4d48d35 将路由上下文改放内部 DRAM。主机回归 4/4，隔离构建的 ELF 前缀为 9a37dfb0c1300a38，未刷板。
+不要把服务器历史高水位、40 次串行 RPC、模拟输出或编译成功算成并发验收。
+
+先做离线复核
+1. 在 mdl/tests/hil/esp32s31_kernel 中复跑 host_tests/test_k5_9q1_gptimer_ctx.c，检查失败逆序清理、卸载和路由复用。
+2. 从仓库根运行 python -B -m unittest mdl.tools.harness.test_k5_9q_svc_concurrency -q。
+3. 参照 §64 用独立输出目录构建 SAFE_BOOT，保留旧产物。核对 cache-safe、只读存储配置、ELF/BIN SHA256、上下文 DRAM 与 ISR IRAM 段。重编后按本次实际产物核对。
+
+仅在获得本次明确上板和刷写授权后
+确认设备身份、串口独占、已验证的备份与恢复方案。禁止全盘擦除、改写存储、修改原有三个应用或注入破坏性故障。
+按本次固件重新运行 hil_verify/run_hil_l0.py 和 run_hil_l1.py。不得沿用旧 ELF 的通过记录。
+再用 run_hil_svc_concurrency.py --help 核对参数，使用同一设备、同一 ELF、同一 run_id，A/B 各 8 次，保持默认重叠门槛。
+核查两路定时器注册、响应归属、调用区间和严格排队重叠。要求无丢失、无超时，卸载后槽位、服务、IRQ、RPC 和堆回基线，心跳连续，三个原应用 CRC 不变。
+只卸载本轮确认归属的测试模块。若授权或设备不足，交付离线结果，明确标记真机未验，不自行刷写。
+
+交付
+用中文列出提交、命令、结果、证据路径、失败复现和未测项，更新审计与进度。不得自动推送。
+通过后再规划 LuatOS 执行性能和 MicroPython 加载速度的同平台 K01 对标，不宣称已达标。
+```
+
+[进度与交接记录](dual-agent-progress.html) · [原始审计](mdl_audit.md) · [控制器说明](../tools/dual_agent/README.md)
