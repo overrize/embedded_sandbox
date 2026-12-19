@@ -1,0 +1,157 @@
+[
+  {
+    "commit": "1c6938d69efdd6a308bc47f7119f9e281c703895",
+    "status": "REJECTED",
+    "title": "chore(audit): K5.7-E full preflight verification, HIL byte-stream simulation, and preflight_report.json"
+  },
+  {
+    "commit": "ad1b9031aa9397fdd33079ceee4758c0524f5b3c",
+    "status": "ACCEPTED",
+    "title": "fix(kernel): K5.8-A guarantee reclaim ownership & unload state when table is full"
+  },
+  {
+    "commit": "9a6087cd230036e3fee56844b479d56204b760f5",
+    "status": "REJECTED",
+    "title": "fix(hil): K5.8-B handle PowerShell UTF-8 BOM, enforce production backup evidence chain & pre-serial gates"
+  },
+  {
+    "commit": "02b79cb0a73bbace48a792aac9ef7b10e8759f90",
+    "status": "ACCEPTED",
+    "title": "fix(hil,safe_boot): K5.8-B1 enforce 3-way trusted reference partition table binding"
+  },
+  {
+    "commit": "fb15cecfd49029abda8f53b299751ffe2ae8dbb8",
+    "status": "ACCEPTED",
+    "title": "chore(audit): K5.8-C clean 02b79cb offline preflight, dual isolated builds, and blocker report"
+  },
+  {
+    "commit": "7b2305249389b0f2f4925d3e15f8c9499b81932b",
+    "status": "ACCEPTED",
+    "title": "chore(audit): K5.8-D refresh preflight evidence after clean 767688b default-dir rebuild"
+  },
+  {
+    "commit": "452f669a45ff2fa97ce12ebc1e49b333b3c5e0b4",
+    "status": "ACCEPTED",
+    "title": "feat(bench): P1 add ESP32-S31 offline PC performance benchmark tool & evidence"
+  },
+  {
+    "commit": "bf77890b28f16a446e25e9900d4ccbf7bd88ef46",
+    "status": "ACCEPTED",
+    "title": "perf(mock_host): P2 optimize PC mock_host hot path with verified host object & probe cache"
+  },
+  {
+    "commit": "52ed04ce7a11a98ae24ef742e0b057b777c092b6",
+    "status": "REJECTED",
+    "title": "feat(harness): P3 add ESP32-S31 7-node save-to-effective measurement path & mock regression"
+  },
+  {
+    "commit": "82d57968742f1572422b8d37bf94d615c4090c13",
+    "status": "ACCEPTED",
+    "title": "fix(harness): P3.1 enforce synthetic/serial boundary and event-driven serial-open telemetry"
+  },
+  {
+    "commit": "1501a9cec2dc41c7d1fa06214a035c74af30439f",
+    "status": "ACCEPTED",
+    "title": "feat(bench): P4 add K01 cross-runtime samples (Static C/LuatOS/MicroPython) & offline verifier"
+  },
+  {
+    "commit": "b0ae232168bdb74e2df8c948f663dd863522cdf0",
+    "status": "REJECTED",
+    "title": "fix(kernel): K5.9-A gate forget behind typed unload decision policy"
+  },
+  {
+    "commit": "da2329a8f55b826c903e39aab20a166a07466d3d",
+    "status": "ACCEPTED",
+    "title": "fix(kernel): K5.9-A1 block forget while any same-name generation remains unreclaimed"
+  },
+  {
+    "commit": "6adde9106ff58af81a01e1a408d72dc3441fa5f6",
+    "status": "ACCEPTED",
+    "title": "chore(preflight): K5.9-B rebuild da2329a normal+SAFE_BOOT & refresh offline audit evidence"
+  },
+  {
+    "commit": "b7cc3919105694642b28b5e8bca9308c430cb4b3",
+    "status": "ACCEPTED",
+    "title": "fix(safe_boot): K5.9-C lock cross-process no-reset ROM backup to initial 115200 baud"
+  },
+  {
+    "commit": "37d83769b0c8544cfe8cf0503e55e73d3e755d04",
+    "status": "ACCEPTED",
+    "title": "chore(preflight): K5.9-F rebuild 28cef87 normal+SAFE_BOOT & refresh audit evidence"
+  },
+  {
+    "commit": "dc16bdbe69765d37194c6594300aa95bb6aba052",
+    "status": "ACCEPTED",
+    "title": "fix(hil): K5.9-H enforce strict L1 k01/touch_led criteria, named failure cleanup & RV32 builder"
+  },
+  {
+    "commit": "60b29650f2edbf40af890f4ba60b890e27d994e4",
+    "status": "ACCEPTED",
+    "title": "feat(hil): K5.9-I add standalone non-destructive RAM 1000-round acceptance & audit L1 review"
+  },
+  {
+    "commit": "77ce0d08101d48c56d50e38d24c3dd1bb8fc096b",
+    "status": "ACCEPTED",
+    "title": "K5.9-J: add reversible L2 IRQ/RPC entrypoint, offline tests, and K5.9-I audit record"
+  },
+  {
+    "commit": "783d74941507ec91f9327ecc283a002b4bed62a8",
+    "status": "ACCEPTED",
+    "title": "K5.9-K: add reversible RMT TX-done IRQ probe module, verifier, and offline tests"
+  },
+  {
+    "commit": "8b4eb2bf9a954501b69016c0d7907c259c110df5",
+    "status": "REJECTED",
+    "title": "K5.9-L: eliminate 200ms short-reply serial stall, add isolated K01 RAM A/B benchmark, and record J/K HIL results"
+  },
+  {
+    "commit": "249b112a5775ffc939cdb76c29d069c41db316bf",
+    "status": "ACCEPTED",
+    "title": "K5.9-L1: fix adaptive console fake-prompt truncation with semantic + bounded quiet disambiguation"
+  },
+  {
+    "commit": "9d7af51a7ecd2100efb7e379ba00c2fb4a9ceee8",
+    "status": "REJECTED",
+    "title": "K5.9-M: add K01 cross-runtime comparability audit, offline evidence aggregator, and K5.9-L1 HIL record"
+  },
+  {
+    "commit": "0081c277575853faafb7f754fe5ccb2b8b2d77ce",
+    "status": "ACCEPTED",
+    "title": "K5.9-M1: enforce per-arm SHA256, row arm/module/CRC parity, full summary consistency, and non-finite rejection"
+  },
+  {
+    "commit": "31de97ee24a8ad7329e2688d8926a24f29578fdb",
+    "status": "REJECTED",
+    "title": "k5.9-n: add behavioral save-to-verified-answer watch hot-swap verification"
+  },
+  {
+    "commit": "506b7514ff1185cb87c9f6caabb687294fdc829a",
+    "status": "ACCEPTED",
+    "title": "k5.9-n1: enforce strict raw <2000ms 2s gates and isolate custom budget"
+  },
+  {
+    "commit": "3ea5507c24427b644056642cecde34561e3b6684",
+    "status": "REJECTED",
+    "title": "k5.9-o: add ESP32-S31 continuous developer watch hot-reload CLI"
+  },
+  {
+    "commit": "ade18ca8b5199312eee60ef8853f6358bb494a16",
+    "status": "ACCEPTED",
+    "title": "k5.9-o1: fix watch GBK output safety, path collision guards, and full-cycle ownership checks"
+  },
+  {
+    "commit": "a2e4686248add03e5fa9ef80e49b1138a8cf5181",
+    "status": "REJECTED",
+    "title": "k5.9-p: add ESP32-S31 RAM hot-reload one-page quickstart and sync K5.9-O1 audit"
+  },
+  {
+    "commit": "e23865358b96693c86764e303ad58cfca387e51b",
+    "status": "ACCEPTED",
+    "title": "k5.9-p1: harden quickstart GUID workspaces, independent ELF precheck, and boundary wording"
+  },
+  {
+    "commit": "4ab696c88565315465cdecb30d1fee6b245e3faf",
+    "status": "REVIEW",
+    "title": "k5.9-q: fix README serial RPC claim and add reversible dual-consumer service concurrency verifier"
+  }
+]
